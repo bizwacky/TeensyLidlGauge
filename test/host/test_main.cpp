@@ -186,6 +186,18 @@ int main()
         }
 
     // ------------------------------------------------------------------------------
+    section("which chips the driver accepts");
+        {
+        // ST's register drivers for the two differ only in this ID
+        // (lsm6dsv320x-pid vs lsm6dsk320x-pid, compared Dec 2026).
+        CHECK(imuPartName(0x75) && strcmp(imuPartName(0x75), "LSM6DSK320X") == 0);
+        CHECK(imuPartName(0x73) && strcmp(imuPartName(0x73), "LSM6DSV320X") == 0);
+        CHECK(imuPartName(0x74) == nullptr);   // an ID not in the table is refused
+        CHECK(imuPartName(0x00) == nullptr);   // a bus reading all zeros
+        CHECK(imuPartName(0xFF) == nullptr);   // ...or all ones
+        }
+
+    // ------------------------------------------------------------------------------
     section("boot on a blank chip; at rest, level");
     newChip();
     CHECK(g_data.fram.mounted);

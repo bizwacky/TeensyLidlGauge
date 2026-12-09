@@ -1,6 +1,6 @@
 # IMU: g, attitude, jumps and impact captures
 
-The gauge carries an ST **LSM6DSV320X** (U3): a ±16 g accelerometer, a
+The gauge carries an ST **LSM6DSK320X** (U3): a ±16 g accelerometer, a
 gyroscope, and a second accelerometer that reads to **±320 g**. The firmware
 does four things with it:
 
@@ -19,16 +19,41 @@ mean), `src/fram_events.h/.cpp` (the captures), the IMU section of
 `src/config.h` (every number below), `docs/rusefi_imu.lua` (the ECU side),
 `test/host/` (the PC-side tests).
 
-**Status, Nov 2026: none of this has run on hardware.** The board is not
+**Status, Dec 2026: none of this has run on hardware.** The board is not
 built. What has been checked: the firmware compiles for the MicroMod Teensy;
 the register addresses, bit positions and sensitivities are from ST's own
-driver source and the datasheet (DS14623 rev 3); the motion maths, the
+driver sources (the same for both candidate chips, below) and the
+LSM6DSV320X datasheet (DS14623 rev 3); the motion maths, the
 capture store and the black-box changes pass a PC test harness that feeds
 the real code synthetic sensor data; the Lua script runs in Lua 5.4 against
 frames packed the way the firmware packs them; the screens were rendered on
 a PC with the real drawing code. What has not: anything involving the actual
 chip, the I2C bus, or a car. The bench checklist at the end is the list of
 things to prove first.
+
+## Which chip
+
+The board was drawn for the **LSM6DSV320X** and is built with its sibling,
+the **LSM6DSK320X**, which ST sells on better vibration immunity (a
+redesigned, fully differential gyroscope). For this firmware the two are
+interchangeable:
+
+- Same LGA-14L 2.5 × 3.0 mm package, same pinout and the same axis drawing
+  (DSK data brief DB5732 rev 1, figures 1 and 3, against the DSV320X
+  datasheet DS14623 rev 3, figure 5).
+- ST's register drivers for the two (`lsm6dsv320x-pid` and `lsm6dsk320x-pid`
+  on ST's GitHub, compared December 2026) are identical, sensitivities
+  included, except for the chip ID in register 0Fh (WHO_AM_I): **0x75** for
+  the DSK, 0x73 for the DSV.
+
+The firmware accepts either ID (`IMU_PARTS` in `config.h`) and prints which
+part it found at boot. Any other ID shows as `unknown WHO_AM_I` and the IMU
+stays off: a different part needs its register map checked against
+`imu.cpp` before its ID goes in the list.
+
+The DSK's data brief has no characteristics table, so the noise and offset
+figures quoted below are the DSV320X's. The firmware does not depend on
+them being exact: the high-g offset is measured and trimmed continuously.
 
 ## Sign conventions
 
@@ -55,7 +80,7 @@ sample is ready. Instead the chip samples on its own clock into its FIFO
 every 5 ms over I2C (LPI2C2, pins 41/40, 1 MHz), without blocking the
 superloop. Nothing between two looks is missed.
 
-Three datasheet numbers shape the processing:
+Three numbers from the DSV320X datasheet shape the processing:
 
 - The high-g channel's zero is only good to **±1.5 g** (typical). The low-g
   channel's is ±12 mg. So the firmware continuously measures the difference
@@ -69,15 +94,22 @@ Three datasheet numbers shape the processing:
 ## Mounting: the axis map
 
 `IMU_AXIS_FORWARD / LEFT / UP` in `config.h` say which sensor axis points
-which way in the car. The defaults come from the datasheet's figure 5 and
-the PCB (U3 is on the front copper, rotated −90°), assuming the board lies
-flat, front side up, with J2 toward the front of the car and the displays
-toward the driver, as the enclosure renders show:
+which way in the car. The gauge is mounted with the board face up, J2 (the
+Superseal) toward the windshield and the displays toward the driver
+(confirmed December 2026).
+
+How that becomes the map. In ST's axis drawing, seen from the top with pin 1
+at the top-left, +X points right along the 3 mm side and +Y points up along
+the 2.5 mm side. On the board U3 is turned −90°: with J2 at the top, its
+pin-1 mark is at the footprint's top-right corner. So sensor +X points at
+the displays (the driver), +Y at the board's right edge (the car's right),
+and +Z up:
 
     forward = −X      left = −Y      up = +Z
 
-**Check it on the bench before anything else** (see the checklist). If the
-gauge ends up mounted another way round (under the bar, for instance),
+The mounting is confirmed. The reading of ST's drawing is what is left to
+prove, and checks 3 and 4 of the bench checklist do that in a minute. If the
+gauge is ever mounted another way round (under the bar, for instance),
 change the three entries; they must form a right-handed set, and the
 firmware complains at boot if they do not.
 
@@ -277,8 +309,12 @@ The format, the slot rules and what a power loss costs are in
        rate=960Hz fifo=9 bus=0 ovr=0 tag=0 | level=set hgTrim=+0.41/-0.23/+1.10g | jumps=2 last 310ms/5.2g | impact #3 12.3g
 ```
 
-- `OK` / `STALE` / `MISSING`: samples arriving / stopped / the chip never
-  answered. A missing or stalled chip is retried every 5 s.
+- `OK` / `STALE` / `MISSING`: samples arriving / stopped / no working chip.
+  `MISSING` says why: `no answer at 0x6A` (nothing on the bus),
+  `unknown chip, WHO_AM_I 0x..` (a part not in `IMU_PARTS`), or
+  `LSM6DSK320X answers but its setup failed` (the boot log names the
+  register that would not take its value). A missing or stalled chip is
+  retried every 5 s.
 - `rate` should read about 960. The chip's clock is not exact; a few percent
   either way is normal.
 - `fifo` is the deepest the FIFO was found in the last second. A few dozen
@@ -296,9 +332,12 @@ The format, the slot rules and what a power loss costs are in
 ## Bench checklist
 
 1. Flash and open the monitor. Boot prints
-   `IMU: LSM6DSV320X online, high-g +-320 g at 960 Hz ...`. If it prints
+   `IMU: LSM6DSK320X online, high-g +-320 g at 960 Hz ...` (or
+   `LSM6DSV320X`, if that part was fitted). If it prints
    `no answer at 0x6A`, check the chip, its 3.3 V and the two pull-ups. If
-   it prints `setup did not stick`, it also prints which register.
+   it prints `unknown WHO_AM_I 0x..`, a part other than these two is fitted
+   (see "Which chip"). If it prints `setup did not stick`, it also prints
+   which register.
 2. Gauge flat on the bench, display edge toward you: `vert=+1.00`, lon and
    lat near 0, `peak 1.0g`, `rate=960Hz`, `bus=0 ovr=0 tag=0`. If vert reads
    −1 the up axis is wrong.

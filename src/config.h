@@ -37,7 +37,7 @@
 //   * each display's DC sits on its SPI bus's hardware CS0 (ILI9341_T4's
 //     fast path needs it).
 // The three TE lines are inputs parked on the SPI MISO pads (1, 12, 34);
-// nothing reads them yet. The IMU on 40/41 is the LSM6DSV320X (imu.cpp); its
+// nothing reads them yet. The IMU on 40/41 is the LSM6DSK320X (imu.cpp); its
 // INT1/INT2 pins are not routed, so it is polled through its FIFO.
 //
 // Checked Nov 2026 against the KiCad netlist, the routed PCB and the Teensy
@@ -1369,7 +1369,7 @@ static const uint32_t LOG_NOMINAL_EVERY_S = 2;
 static const uint32_t LOG_ALARM_EVERY_S   = 1;
 static const uint32_t LOG_GRACE_MS        = 30000;
 
-// --- IMU: ST LSM6DSV320X ---------------------------------------------------------------
+// --- IMU: ST LSM6DSK320X (or LSM6DSV320X) -------------------------------------------------
 // Three sensors in one 2.5 x 3 mm package (U3): a +-16 g "low-g"
 // accelerometer, a gyroscope, and a second "high-g" accelerometer that reads
 // to +-320 g - the one for jumps, bashes and crashes. Wiring (KiCad sheet
@@ -1378,7 +1378,18 @@ static const uint32_t LOG_GRACE_MS        = 30000;
 // INT1 and INT2 are NOT routed, so nothing can wake us: the chip collects
 // samples in its own FIFO and imu.cpp drains it every few milliseconds.
 //
-// Three numbers from the datasheet (DS14623 rev 3) shape the design:
+// WHICH CHIP. The board was drawn for the LSM6DSV320X; the build carries its
+// sibling, the LSM6DSK320X (Dec 2026), which ST sells on "enhanced vibration
+// immunity" (a redesigned, fully differential gyroscope). Same package,
+// pinout and axis drawing (DSK data brief DB5732 rev 1, figures 1 and 3),
+// and ST's register drivers for the two (github.com/STMicroelectronics/
+// lsm6dsv320x-pid and lsm6dsk320x-pid, compared Dec 2026) are identical,
+// sensitivities included, except for the WHO_AM_I value. So the firmware
+// runs either; IMU_PARTS below is the list imu.cpp accepts.
+//
+// Three numbers from the LSM6DSV320X datasheet (DS14623 rev 3) shape the
+// design. The DSK's data brief has no characteristics table, so for the DSK
+// these are the sibling's figures, not its own:
 //   * the high-g channel's zero offset is +-1.5 g (typical!) and its noise
 //     1 mg/rtHz; the low-g channel's are +-12 mg and 0.06 mg/rtHz. So angles
 //     and the g-meter come from the low-g channel, and the high-g channel is
@@ -1392,7 +1403,21 @@ static const uint32_t IMU_I2C_HZ   = 1000000; // fast mode plus, the chip's limi
                                               // real board: if bus= errors show on the debug
                                               // line, drop to 400000 (everything still fits)
 static const uint8_t  IMU_I2C_ADDR = 0x6A;    // 110101 + SA0, SA0 strapped low
-static const uint8_t  IMU_WHO_AM_I = 0x73;    // register 0Fh of an LSM6DSV320X
+
+// The chips imu.cpp accepts, by the WHO_AM_I value (register 0Fh) each one
+// answers with. Any other answer shows as "unknown WHO_AM_I" on the serial
+// monitor and the IMU stays off: a chip not on this list needs its register
+// map checked against imu.cpp before it is added.
+struct ImuPart
+    {
+    uint8_t     whoAmI;
+    const char* name;
+    };
+static const ImuPart IMU_PARTS[] =
+    {
+    { 0x75, "LSM6DSK320X" }, // the part fitted
+    { 0x73, "LSM6DSV320X" }, // the part the board was drawn for
+    };
 
 // High-g full scale: 32, 64, 128, 256 or 320 (g). Resolution scales with it
 // (1 to 10.4 mg per count - never the limit; the channel's noise is ~20 mg
@@ -1426,20 +1451,25 @@ static const uint32_t IMU_RETRY_MS         = 5000; // how often a missing/stalle
 // MOUNTING: which way the sensor's axes point in the car. The vehicle frame
 // used everywhere is X forward, Y left, Z up.
 //
-// From the datasheet's figure 5 and the PCB: U3 sits on the front copper,
-// rotated -90 degrees, which puts sensor +X toward the board's display edge
-// and sensor +Y toward the board's right edge (front side up, J2 at the
-// top), +Z out of the front side. The enclosure renders show the board
-// lying flat, front side up, J2 toward the front of the car and the
-// displays toward the driver. Hence:
+// As mounted (confirmed Dec 2026): the board lies face up, J2 (the Superseal)
+// toward the windshield, the displays toward the driver.
+//
+// On the board U3 sits on the front copper rotated -90 degrees: in a top
+// view with J2 at the top, its pin-1 mark is at the footprint's top-right
+// corner. ST's axis drawing (DSK data brief figure 1, the same drawing as
+// the DSV320X datasheet's figure 5) has, in a top view with pin 1 top-left,
+// +X pointing right along the 3 mm side and +Y up along the 2.5 mm side.
+// Turned -90 (clockwise seen from above), that is +X toward the displays,
+// +Y toward the board's right edge, +Z out of the front side. Hence:
 //
 //      forward = -X      left = -Y      up = +Z
 //
-// CHECK ON THE BENCH before trusting any of it (docs/IMU_SETUP.md has the
-// procedure): the debug line prints the three vehicle-frame values, and
-// tipping the gauge's nose up must raise "lon", tipping its right side down
-// must raise "lat". The three entries must form a right-handed set
-// (forward x left = up); imu.cpp checks and complains at boot if not.
+// The mounting is confirmed; what is left to prove is the reading of ST's
+// drawing, and the bench check in docs/IMU_SETUP.md does that in a minute:
+// the debug line prints the three vehicle-frame values, and tipping the
+// gauge's nose up must raise "lon", tipping its right side down must raise
+// "lat". The three entries must form a right-handed set (forward x left =
+// up); motion.cpp checks and complains at boot if not.
 //
 // This map only has to be right to the nearest axis. The exact angle - the
 // gauge sits wherever its clamps were tightened on a round bar - is taken

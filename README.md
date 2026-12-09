@@ -210,7 +210,8 @@ given in each footprint's 3D model settings (most are under `Parts/`).
   waveform around each hard hit, in eight 4 KB slots at the top of the FRAM,
   written while the hit happens so a capture survives the kill switch. The
   two hardest hits are never overwritten.
-- `src/imu.h/.cpp` - the LSM6DSV320X driver: the chip samples into its own
+- `src/imu.h/.cpp` - the LSM6DSK320X driver (it runs the LSM6DSV320X the
+  board was drawn for as well): the chip samples into its own
   FIFO (high-g at 960 Hz, low-g and gyro at 120 Hz) and the driver drains it
   every few milliseconds over its own I2C bus, without blocking. Register
   facts and their sources at the top of the .cpp.

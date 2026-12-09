@@ -1,15 +1,17 @@
 // ---------------------------------------------------------------------------
-// Rally CAN Gauge - LSM6DSV320X IMU driver implementation
+// Rally CAN Gauge - LSM6DSK320X / LSM6DSV320X IMU driver implementation
 // ---------------------------------------------------------------------------
 // Design rationale in imu.h. Chip specifics this file encodes, from the
-// LSM6DSV320X datasheet (ST DS14623 rev 3) and ST's own register driver
-// (github.com/STMicroelectronics/lsm6dsv320x-pid, the source for every
-// register address and bit position below):
+// LSM6DSV320X datasheet (ST DS14623 rev 3) and ST's own register drivers
+// (github.com/STMicroelectronics/lsm6dsv320x-pid and lsm6dsk320x-pid, the
+// source for every register address and bit position below). The two
+// drivers are identical apart from the WHO_AM_I value, which is why this one
+// file runs either chip (config.h, IMU_PARTS):
 //
 //   * Three sensors, three clocks. The low-g accelerometer and the gyroscope
 //     are configured in CTRL1/CTRL2, the high-g accelerometer in its own
 //     CTRL1_XL_HG. The high-g channel only runs while the low-g one is in
-//     high-performance (or high-accuracy) mode - datasheet table 21.
+//     high-performance (or high-accuracy) mode - DSV320X datasheet table 21.
 //   * The FIFO stores 7-byte WORDS: one tag byte saying which sensor the
 //     word is from, then X, Y, Z as little-endian int16. The three sensors'
 //     words arrive interleaved, in the order they were sampled.
@@ -167,6 +169,8 @@ static uint8_t s_fifoBuf[FIFO_MAX_READ];
 static uint32_t s_rateLastCount;
 static uint32_t s_rateLastMs;
 
+static const char* s_partName = "IMU"; // what answered at the last bring-up
+
 // --- blocking register access (setup and re-configuration only) ----------------------
 
 static bool waitFinished(uint32_t budgetMs)
@@ -203,9 +207,22 @@ static bool regRead(uint8_t reg, uint8_t* dst, size_t len)
 // short reason on failure.
 static bool configureChip(const char*& why)
     {
+    // Who answers decides everything after: a chip not in IMU_PARTS may have
+    // a different register map, and writing this file's setup into it would
+    // be a guess. g_data keeps the answer for the debug line.
     uint8_t id = 0;
+    g_data.imu.whoAmI = 0;
     if (!regRead(REG_WHO_AM_I, &id, 1)) { why = "no answer at 0x6A"; return false; }
-    if (id != IMU_WHO_AM_I)             { why = "wrong WHO_AM_I";    return false; }
+    g_data.imu.whoAmI = id;
+    const char* part = imuPartName(id);
+    if (!part)
+        {
+        static char s_why[64];
+        snprintf(s_why, sizeof(s_why), "unknown WHO_AM_I 0x%02X (see IMU_PARTS in config.h)", id);
+        why = s_why;
+        return false;
+        }
+    s_partName = part;
 
     // Software reset, ST's sequence: everything to power-down first (after a
     // warm restart of the Teensy the chip is still running its old setup),
@@ -280,8 +297,8 @@ static bool bringUp(bool announce)
     g_data.imu.present = true;
     s_consecErrors     = 0;
     s_state            = PUMP_START;
-    Serial.printf("IMU: LSM6DSV320X online, high-g +-%u g at %u Hz, low-g + gyro at %u Hz, I2C at %lu kHz\n",
-                  IMU_HG_FULL_SCALE_G, IMU_HG_RATE_HZ, IMU_LG_RATE_HZ,
+    Serial.printf("IMU: %s online, high-g +-%u g at %u Hz, low-g + gyro at %u Hz, I2C at %lu kHz\n",
+                  s_partName, IMU_HG_FULL_SCALE_G, IMU_HG_RATE_HZ, IMU_LG_RATE_HZ,
                   (unsigned long)(IMU_I2C_HZ / 1000));
     return true;
     }
@@ -298,6 +315,7 @@ static void transferFailed(const char* what)
         Serial.printf("IMU: %u consecutive bus errors (last: %s) - standing down\n",
                       s_consecErrors, what);
         g_data.imu.present = false;
+        g_data.imu.whoAmI  = 0;  // it stopped answering; the retry will ask again
         s_state        = PUMP_OFF;
         s_sinceRetryMs = 0;
         motionOnDataGap();

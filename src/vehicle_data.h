@@ -432,7 +432,7 @@ struct PdmEventData
     };
 
 // --- IMU: motion, attitude, impacts ------------------------------------------------
-// From the LSM6DSV320X (imu.cpp drains its FIFO; motion.cpp turns samples
+// From the IMU, an LSM6DSK320X (imu.cpp drains its FIFO; motion.cpp turns samples
 // into everything below). The vehicle frame is X forward, Y left, Z up, and
 // every acceleration is what an accelerometer feels ("specific force"), in
 // g: parked on level ground the car reads lon 0, lat 0, vert +1.
@@ -469,6 +469,8 @@ struct ImuData
     {
     // -- the chip (imu.cpp) --
     bool     present;       // answered WHO_AM_I and took its configuration
+    uint8_t  whoAmI;        // what the chip answered at the last bring-up attempt:
+                            //  0 = nothing answered (for the debug line)
     uint32_t lastDataMs;    // millis() of the last sample batch (0 = never)
     uint32_t hgSamples;     // high-g samples received since boot
     float    hgRateHz;      // measured over the last second: should read ~960

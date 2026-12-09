@@ -238,7 +238,18 @@ static void debugPrint()
     // should all sit at 0 (docs/IMU_SETUP.md says what each one means).
     ImuData& u = g_data.imu;
     if (!u.present)
-        Serial.printf("[IMU ] MISSING (no motion data; retrying)\n");
+        {
+        // Why: nothing on the bus, a chip this firmware does not know, or a
+        // known chip that refused its setup (the boot log names the register).
+        const char* part = imuPartName(u.whoAmI);
+        if (u.whoAmI == 0)
+            Serial.printf("[IMU ] MISSING (no answer at 0x%02X; retrying)\n", IMU_I2C_ADDR);
+        else if (!part)
+            Serial.printf("[IMU ] MISSING (unknown chip, WHO_AM_I 0x%02X - see IMU_PARTS in config.h)\n",
+                          u.whoAmI);
+        else
+            Serial.printf("[IMU ] MISSING (%s answers but its setup failed; retrying)\n", part);
+        }
     else
         {
         Serial.printf("[IMU ] %s lon=%+.2f lat=%+.2f vert=%+.2fg roll=%+.1f pitch=%+.1fdeg yaw=%+.1fdps%s%s | "

@@ -1,5 +1,5 @@
 // ---------------------------------------------------------------------------
-// Rally CAN Gauge - LSM6DSV320X IMU driver (non-blocking FIFO drain)
+// Rally CAN Gauge - LSM6DSK320X / LSM6DSV320X IMU driver (non-blocking FIFO drain)
 // ---------------------------------------------------------------------------
 // The low-level layer: getting samples out of the chip. What the samples
 // MEAN - which way is forward, roll and pitch, peaks, jumps, impact captures
@@ -44,6 +44,15 @@ static constexpr float IMU_HG_G_PER_COUNT =
      : IMU_HG_FULL_SCALE_G == 128 ? 3.904e-3f
      : IMU_HG_FULL_SCALE_G == 256 ? 7.808e-3f
      :                              10.417e-3f);
+
+// The name of the part that answers with this WHO_AM_I value, or nullptr if
+// it is not one imu.cpp knows (IMU_PARTS in config.h).
+static inline const char* imuPartName(uint8_t whoAmI)
+    {
+    for (const ImuPart& p : IMU_PARTS)
+        if (p.whoAmI == whoAmI) return p.name;
+    return nullptr;
+    }
 
 // Bring up the bus, identify and configure the chip. Call once from setup(),
 // before motionInit(). Sampling starts with the first imuPump() call, so the
