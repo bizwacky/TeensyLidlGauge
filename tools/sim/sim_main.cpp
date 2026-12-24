@@ -29,6 +29,7 @@
 //   bench:N   N seconds as on a bare bench: no CAN, dial and sender open
 //   event:BOX:OUT:VERDICT:AMPS   a PDM output event for the next record
 //   key:TEXT  the host sends these bytes     pump:MS  run the loop MS ms
+//   stall:MS  MS ms go by with the loop not running (one slow pass)
 //             (the console only takes a key that comes alone: one character
 //             per key step, and a pump of 100 ms or more after it)
 //   host:N    the host takes N bytes per loop pass (0 = stopped reading)
@@ -417,6 +418,7 @@ int main(int argc, char** argv)
         else if (verb == "alarm") { s_profile = PROFILE_ALARM; runMs(num * 1000); }
         else if (verb == "bench") { s_profile = PROFILE_BENCH; runMs(num * 1000); }
         else if (verb == "pump")  { runMs(num); }
+        else if (verb == "stall") { g_simMillis += num; } // gauge time passes, the superloop does not run: one slow pass
         else if (verb == "key")   { Serial.rx += arg; }
         else if (verb == "host")  { s_hostRate = arg.empty() ? (size_t)-1 : (size_t)num; }
         else if (verb == "txbuf") { Serial.txLimit = num; }

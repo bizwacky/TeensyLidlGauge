@@ -540,7 +540,9 @@ void framLogTick1s()
 //     line waits until the port drains - sent sooner it would be the very
 //     write that blocks.)
 //   * QUIET. main.cpp skips its 1 Hz debug snapshot while
-//     framLogDumpActive(), so nothing lands between two rows.
+//     framLogDumpActive(). Other modules may still print a line of their
+//     own (audio, a fuel fill): it lands between two payload lines, a reader
+//     skips whatever is not payload, and the checksum does not cover it.
 //
 // The wire format, for anyone writing a tool: docs/FRAM_BLACKBOX.md.
 
@@ -585,7 +587,8 @@ static_assert(FRAM_SIZE_BYTES % RAW_LINE_BYTES == 0, "the raw dump sends whole l
 static bool     s_formatArmed;   // 'X' was the last key...
 static uint32_t s_formatArmedMs; // ...at this time; 'Y' within FORMAT_ARM_MS formats
 static char     s_keyHeld;       // a key waiting out KEY_ALONE_MS to prove it came alone (0 = none)
-static uint32_t s_keyAtMs;       // when the last byte that was not a line end arrived
+static uint32_t s_keyAtMs;       // when the last byte that was not a line end was read
+static bool     s_keysWaiting;   // the last pass stopped at KEYS_PER_PASS with bytes still queued
 
 // CRC-32 as zlib, PNG and Ethernet compute it (reflected, polynomial
 // 0xEDB88320), so the other end checks a capture with one library call -
@@ -781,7 +784,13 @@ static void csvStep()
 
     const uint32_t idx = (s_logIdx + LOG_CAPACITY - s_dumpCount + s_dumpStep) % LOG_CAPACITY;
     LogRecord      r;
-    if (!framRead(logSlotAddr(idx), &r, sizeof(r)))
+    // COUNTING vouched for this record a moment ago - its CRC, its number -
+    // and nothing has written to the log since: the recorder waits while a
+    // dump runs. If it reads differently now, the bus handed over a bad byte,
+    // and a row built from that would go out under a checksum that says "ok".
+    if (!framRead(logSlotAddr(idx), &r, sizeof(r))
+        || framCrc16(&r, sizeof(r) - 2) != r.crc
+        || r.seq != s_logSeq - s_dumpCount + s_dumpStep)
         {
         dumpStop("read-error", "ABORTED (read error)");
         return;
@@ -1023,14 +1032,27 @@ void framLogPoll()
     // KEYS_PER_PASS is the second half: whatever the host sends, this
     // function takes a bounded bite and the superloop goes on. The rest
     // waits in the USB receive buffers, which is what slows the sender down.
+    //
+    // All this loop can know is when a byte was READ, not when it arrived,
+    // and the superloop is not always quick. So "alone" is judged the careful
+    // way round: a byte also fails if the one before it is still waiting out
+    // its 50 ms (the two may have arrived together and been read a slow pass
+    // apart - then both go), or if the last pass left bytes in the queue (it
+    // is the next piece of that burst, however long ago that pass was). A
+    // slow pass can cost a real key; it cannot turn noise into one. And any
+    // byte that fails calls off an armed FORMAT, like a key would.
     for (uint8_t n = 0; n < KEYS_PER_PASS && Serial.available(); n++)
         {
         const char c = Serial.read();
         if (c == '\r' || c == '\n') continue;
-        const uint32_t now = millis();
-        s_keyHeld = (now - s_keyAtMs >= KEY_ALONE_MS) ? c : 0;
+        const uint32_t now   = millis();
+        const bool     alone = !s_keysWaiting && !s_keyHeld && (now - s_keyAtMs >= KEY_ALONE_MS);
+        s_keysWaiting = false;
+        s_keyHeld     = alone ? c : 0;
+        if (!alone) s_formatArmed = false;
         s_keyAtMs = now;
         }
+    s_keysWaiting = Serial.available() > 0;
     if (s_keyHeld && millis() - s_keyAtMs >= KEY_ALONE_MS)
         {
         const char c = s_keyHeld;
