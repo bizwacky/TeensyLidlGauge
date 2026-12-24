@@ -19,7 +19,7 @@
 // And the gauge sends: the BMS's PCS heartbeat (1 Hz), the roof panel's
 // switches and pots for the PDMs (10 Hz + on change) - docs/PDM_CAN_SETUP.md
 // - and four IMU frames (g, attitude, jumps, impacts; 65 frames/s in all) on
-// ids that lose arbitration to everything else - docs/IMU_SETUP.md.
+// ids that lose arbitration to everything that matters - docs/IMU_SETUP.md.
 // Change the config on any device, change the matching doc + config.h.
 // ---------------------------------------------------------------------------
 

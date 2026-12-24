@@ -711,7 +711,8 @@ static void drawMotionColumn(tgx::Image<tgx::RGB565>& im, const Theme& t, const 
     }
 
 // One line of text in the bottom-right box (where the banner goes on its
-// home panel). Nine characters fit.
+// home panel). NINE CHARACTERS FIT; a tenth runs over the divider on the left
+// and off the glass on the right.
 static void drawMotionNote(tgx::Image<tgx::RGB565>& im, const char* text, tgx::RGB565 col)
     {
     im.drawTextEx(text, {342, 120}, FONT_LABEL, tgx::Anchor::CENTER, false, false, col);
@@ -815,7 +816,8 @@ static void renderGMeter(tgx::Image<tgx::RGB565>& im, const Theme& t, bool live)
         }
 
     char buf[16];
-    snprintf(buf, sizeof(buf), "%.2f", sqrtf(u.lonG * u.lonG + u.latG * u.latG));
+    const float g = sqrtf(u.lonG * u.lonG + u.latG * u.latG);
+    snprintf(buf, sizeof(buf), (g < 9.995f) ? "%.2f" : "%.1f", g); // four characters fit
     drawMotionColumn(im, t, "G", buf, live);
     }
 
@@ -856,7 +858,7 @@ void gaugeRenderMotion(uint16_t* fb, uint8_t page, bool bannerHome)
                 {
                 // The LEVEL SET gesture reports here.
                 if (u.levelSetDone)         drawMotionNote(im, "LEVEL SET", t.green);
-                else if (u.levelSetWaiting) drawMotionNote(im, live ? "HOLD STILL" : "NO IMU", t.info);
+                else if (u.levelSetWaiting) drawMotionNote(im, live ? "NOT STILL" : "NO IMU", t.info);
                 else
                     {
                     snprintf(note, sizeof(note), "HOLD %u%%", u.levelSetPct);
@@ -865,7 +867,8 @@ void gaugeRenderMotion(uint16_t* fb, uint8_t page, bool bannerHome)
                 }
             else if (live && u.lastAirMs > 0)
                 {
-                snprintf(note, sizeof(note), "AIR %.2fS", u.lastAirMs / 1000.0f); // the last jump
+                const float air = u.lastAirMs / 1000.0f; // the last jump
+                snprintf(note, sizeof(note), (air < 9.995f) ? "AIR %.2fS" : "AIR %.1fS", air);
                 drawMotionNote(im, note, t.green);
                 }
             break;
@@ -873,7 +876,9 @@ void gaugeRenderMotion(uint16_t* fb, uint8_t page, bool bannerHome)
         case 2:
             if (live)
                 {
-                snprintf(note, sizeof(note), "HIT %.1fG", u.maxPeakG); // hardest hit since the maxima were reset
+                // The hardest hit since the maxima were reset. A knuckle on
+                // the enclosure can pass 100 g: drop the decimal to fit.
+                snprintf(note, sizeof(note), (u.maxPeakG < 99.95f) ? "HIT %.1fG" : "HIT %.0fG", u.maxPeakG);
                 drawMotionNote(im, note, t.green);
                 }
             break;

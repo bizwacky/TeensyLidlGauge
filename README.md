@@ -168,7 +168,7 @@ given in each footprint's 3D model settings (most are under `Parts/`).
   carry the roof switches and pots to the PDMs (10 Hz + on change; every
   switch is sent as an on bit and an off bit so the PDM config can make
   lamps fail ON), and four IMU frames on ids that lose arbitration to
-  everything else. Every frame is counted as decoded, ignored (expected
+  everything that matters. Every frame is counted as decoded, ignored (expected
   traffic we don't use) or unknown, so a misconfigured bus shows up as
   `unk=`.
 - `src/pdm.h/.cpp` - what the PDM status means: a verdict per output (OK /
@@ -264,9 +264,9 @@ given in each footprint's 3D model settings (most are under `Parts/`).
 - `docs/rusefi_imu.lua` - the rusEFI Lua script that records the IMU frames
   in the ECU's SD card log (eight Lua gauges).
 - `test/host/` - PC-side tests of the IMU code (`./run.sh`): the real
-  motion, capture-store, black-box and rendering sources built with g++
-  against synthetic sensor data and a RAM model of the FRAM. Not part of the
-  firmware build.
+  motion, capture-store, black-box, CAN and rendering sources built with g++
+  against synthetic sensor data, a RAM model of the FRAM and a model of the
+  CAN bus. Not part of the firmware build.
 - `lib/ILI9341_T4/` - vindar's ILI9341_T4 DMA display library, modified for
   the NV3007 controller. **Read `lib/ILI9341_T4/PORTING_NV3007.md`** for a
   walkthrough of every change and why it was needed. It is vendored from

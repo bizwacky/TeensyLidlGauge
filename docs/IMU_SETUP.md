@@ -4,9 +4,9 @@ The gauge carries an ST **LSM6DSK320X** (U3): a ±16 g accelerometer, a
 gyroscope, and a second accelerometer that reads to **±320 g**. The firmware
 does four things with it:
 
-1. **Broadcasts it on CAN**, on ids that lose arbitration to everything else
-   on the bus. A Lua script on the ECU puts eight values in rusEFI's SD card
-   log.
+1. **Broadcasts it on CAN**, on ids that lose arbitration to everything on
+   the bus that matters. A Lua script on the ECU puts eight values in
+   rusEFI's SD card log.
 2. **Captures hard hits to the FRAM**: five seconds of high-g waveform around
    each one, written while it happens. See `FRAM_BLACKBOX.md`.
 3. **Adds g to the black box**: every record carries the average lon/lat g
@@ -23,8 +23,8 @@ mean), `src/fram_events.h/.cpp` (the captures), the IMU section of
 built. What has been checked: the firmware compiles for the MicroMod Teensy;
 the register addresses, bit positions and sensitivities are from ST's own
 driver sources (the same for both candidate chips, below) and the
-LSM6DSV320X datasheet (DS14623 rev 3); the motion maths, the
-capture store and the black-box changes pass a PC test harness that feeds
+LSM6DSV320X datasheet (DS14623 rev 3); the motion maths, the capture store,
+the black-box changes and the CAN frames pass a PC test harness that feeds
 the real code synthetic sensor data; the Lua script runs in Lua 5.4 against
 frames packed the way the firmware packs them; the screens were rendered on
 a PC with the real drawing code. What has not: anything involving the actual
@@ -125,7 +125,7 @@ were tightened at. To zero it:
 2. Turn the dial to position 8. The screens show the inclinometer pages.
 3. Keep the car still. The pitch screen counts `HOLD 0%` to `100%` over
    5 seconds, then shows `LEVEL SET`. If anything moves it shows
-   `HOLD STILL` and starts again.
+   `NOT STILL` and starts again.
 
 The result is stored in the FRAM and survives power cycles. Until it has
 been done the roll screen says `NOT LEVEL` and roll/pitch include the
@@ -175,6 +175,15 @@ wire at the same moment, the IMU frame waits. Only the BMS's 1 Hz
 version/serial/statistics frames (0x700, 0x750) rank lower. A frame already
 on the wire is never interrupted, so the worst an IMU frame can do to
 anything is delay it by one frame time, under 0.3 ms.
+
+The ids only settle the wire. Inside the gauge the IMU frames share the CAN
+controller's eight transmit mailboxes with the roof-switch frames, which are
+the car's light switches. So an IMU frame is only handed to the controller
+while at least four mailboxes stay free after it; otherwise it is dropped,
+and a fresher one follows. Without that, a bus flooded by some other node
+would leave every mailbox holding an IMU frame that cannot win, and the
+light switches locked out behind them (`sendIfIdle()` in `can_bus.cpp`;
+`test/host/test_can.cpp` floods the bus and checks it).
 
 | Id | Every | Bytes | Content | Scale |
 |---|---|---|---|---|
@@ -235,9 +244,9 @@ Setup:
 The three per-axis peak channels take the largest reading in each 0.2 s, so
 they ride on top of whatever vibration there is; on a smooth road that is
 within about 0.1 g of the true lon/lat/vert, close enough to double as
-g-meter channels. To log the smoothed low-g values, yaw rate, jump count, landing g or the
-capture's peak and delta-v instead, edit the `setLuaGauge` lines: the script
-has a handler for every frame. Eight is all rusEFI offers.
+g-meter channels. To log the smoothed low-g values, yaw rate, jump count,
+landing g or the capture's peak and delta-v instead, edit the `setLuaGauge`
+lines: the script has a handler for every frame. Eight is all rusEFI offers.
 
 Facts this rests on, read from rusEFI's source (master, Nov 2026):
 `LUA_GAUGE_COUNT` is 8 and the gauges are output channels named

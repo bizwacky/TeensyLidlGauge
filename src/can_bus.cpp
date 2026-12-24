@@ -45,6 +45,13 @@
 // magnitude more than the superloop ever needs between drains.
 static FlexCAN_T4<CAN3, RX_SIZE_256, TX_SIZE_16> s_can;
 
+// The controller's mailboxes: the receive FIFO and its filters take MB0-MB7,
+// which leaves eight for transmitting.
+static const uint8_t CAN_MAILBOXES   = 16;
+static const uint8_t CAN_FIRST_TX_MB = 8;
+// How many of those eight the IMU frames must leave free (sendIfIdle()).
+static const uint8_t CAN_TX_RESERVED = 4;
+
 // --- 16-bit field extraction ---------------------------------------------------
 // CAN gives us raw bytes. Everything this gauge decodes - both rusEFI
 // broadcasts and the BMS - is little-endian (low byte first). We never just
@@ -413,7 +420,7 @@ void canBusInit()
     {
     s_can.begin();
     s_can.setBaudRate(CAN_BITRATE);
-    s_can.setMaxMB(16);            // plenty: FIFO + a few TX mailboxes
+    s_can.setMaxMB(CAN_MAILBOXES); // plenty: FIFO + eight TX mailboxes
     s_can.enableFIFO();            // hardware receive FIFO, accepts all ids
                                    // (no hardware filtering: the unknown /
                                    // ignored counters are how we see the bus)
@@ -562,6 +569,33 @@ static inline int32_t scaledU16(float v, float perUnit) // unsigned, saturating
     return (int32_t)lroundf(constrain(v * perUnit, 0.0f, 65535.0f));
     }
 
+// KEEPING OUT OF THE LIGHT SWITCHES' WAY. The ids settle who wins the wire,
+// but first a frame needs one of the controller's eight transmit mailboxes,
+// and those are handed out first come, first served. A frame that loses
+// every arbitration can hold its mailbox for a long time: on a bus some
+// other node is flooding, IMU frames would fill all eight within 0.12 s, and
+// the switch frames - which would have won the wire - could not get in. So
+// an IMU frame is handed over only while CAN_TX_RESERVED mailboxes stay free
+// after it and nothing waits in the software queue. Otherwise it is dropped:
+// a fresher one is never more than a period away. (test/host/test_can.cpp
+// floods the bus and checks this.)
+//
+// Do not swap this for FlexCAN_T4's mailbox-specific write() or msg.seq,
+// which look made for the job. While a frame meant for one mailbox heads the
+// library's queue, its interrupt handler leaves the flag of any OTHER
+// mailbox that finishes uncleared, so the interrupt re-enters until that
+// first frame gets out - on a flooded bus, never. The loop stops and the
+// watchdog resets the gauge.
+static void sendIfIdle(const CAN_message_t& msg)
+    {
+    uint8_t freeMailboxes = 0;
+    for (uint8_t mb = CAN_FIRST_TX_MB; mb < CAN_MAILBOXES; mb++)
+        if (FLEXCAN_get_code(FLEXCANb_MBn_CS(CAN3, mb)) == FLEXCAN_MB_CODE_TX_INACTIVE)
+            freeMailboxes++;
+    if (freeMailboxes > CAN_TX_RESERVED && s_can.getTXQueueCount() == 0)
+        s_can.write(msg);
+    }
+
 static_assert(IMU_CAN_FAST_MS % TICK_FAST_MS == 0 && IMU_CAN_ATTITUDE_MS % TICK_FAST_MS == 0
               && IMU_CAN_EVENT_MS % TICK_FAST_MS == 0,
               "the IMU frame periods must be multiples of the 20 ms tick");
@@ -588,7 +622,7 @@ static void sendImuFrames()
         put16(msg.buf + 2, scaledS16(imu.peakLonG,  100.0f));
         put16(msg.buf + 4, scaledS16(imu.peakLatG,  100.0f));
         put16(msg.buf + 6, scaledS16(imu.peakVertG, 100.0f));
-        s_can.write(msg);
+        sendIfIdle(msg);
         }
     else if (s_tick % fastN == 1)
         {
@@ -597,7 +631,7 @@ static void sendImuFrames()
         put16(msg.buf + 2, scaledS16(imu.latG,       1000.0f));
         put16(msg.buf + 4, scaledS16(imu.vertG,      1000.0f));
         put16(msg.buf + 6, scaledS16(imu.yawRateDps, 10.0f));
-        s_can.write(msg);
+        sendIfIdle(msg);
         }
 
     if (s_tick % attN == attN / 2)
@@ -614,7 +648,7 @@ static void sendImuFrames()
                              | (imu.event.active    ? 0x10 : 0)
                              | (imu.still           ? 0x20 : 0)
                              | (imu.fifoOverruns    ? 0x40 : 0));
-        s_can.write(msg);
+        sendIfIdle(msg);
         }
 
     if (s_tick % eventN == eventN / 2)
@@ -627,7 +661,7 @@ static void sendImuFrames()
         put16(msg.buf + 2, scaledU16(e.peakG,       100.0f));
         put16(msg.buf + 4, scaledU16(dv,            100.0f));
         put16(msg.buf + 6, scaledU16(imu.lastLandG, 100.0f));
-        s_can.write(msg);
+        sendIfIdle(msg);
         }
     }
 

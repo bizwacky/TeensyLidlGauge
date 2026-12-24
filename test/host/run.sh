@@ -1,7 +1,8 @@
 #!/bin/sh
 # PC-side checks of the IMU code: the real motion.cpp, fram_events.cpp,
-# fram_log.cpp and gauge_render.cpp, built with g++ against a stand-in
-# Arduino.h, a RAM model of the FRAM and synthetic sensor samples.
+# fram_log.cpp, can_bus.cpp and gauge_render.cpp, built with g++ against a
+# stand-in Arduino.h, a RAM model of the FRAM, a model of the CAN bus and
+# synthetic sensor samples.
 #
 #   ./run.sh           logic tests (+ the Lua script test if 'lupa' is installed)
 #   ./run.sh render    also draw the inclinometer pages to build/pages.png
@@ -20,6 +21,10 @@ g++ -std=gnu++17 -O1 -Wall -Wextra -Wformat=2 -Wno-unused-parameter -Wno-missing
     $SRC/motion.cpp $SRC/fram_events.cpp $SRC/fram_log.cpp $SRC/vehicle_data.cpp \
     fram_fake.cpp test_main.cpp -o build/test_host
 ./build/test_host
+
+g++ -std=gnu++17 -O1 -Wall -Wextra -Wno-unused-parameter -Wno-missing-field-initializers \
+    -I fake -I $SRC $SRC/can_bus.cpp $SRC/vehicle_data.cpp test_can.cpp -o build/test_can
+./build/test_can
 
 if python3 -c "import lupa.lua54" 2>/dev/null; then
     python3 test_lua.py
