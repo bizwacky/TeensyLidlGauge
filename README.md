@@ -228,10 +228,10 @@ given in each footprint's 3D model settings (most are under `Parts/`).
   and the procedures for getting the log out.
 - `docs/blackbox/` - **the black-box reader as a web page**: plug a phone
   (Android, Chrome) or a laptop (Chrome/Edge) into the gauge's USB socket,
-  press Grab, and it takes the log, verifies it, shows it and saves it. One
-  self-contained HTML file; works offline once visited. Serve it from
-  GitHub Pages (`main`, `/docs`) for the phone, or run
-  `python3 tools/blackbox.py serve` on the laptop.
+  press Grab, and it takes the log, verifies it and shows it; one more
+  press saves the files. One self-contained HTML file; works offline once
+  visited. Serve it from GitHub Pages (`main`, `/docs`) for the phone, or
+  run `python3 tools/blackbox.py serve` on the laptop.
 - `tools/blackbox.py` - the same from the command line on macOS/Linux
   (`grab`), plus the offline side: decode a raw chip image (including
   records the gauge's own dump cannot reach), check a terminal's session

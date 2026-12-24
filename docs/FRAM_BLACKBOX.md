@@ -166,6 +166,22 @@ written. Each raises a yellow or red alarm, so the 1 s cadence is already
 running when it lands. If several happen inside one second the worst one is
 kept: this is a backup log, not a sequence-of-events recorder.
 
+**The engine columns are what the gauge last received, not a measurement of
+its own.** rpm, oil, coolant, MAP, throttle, lambda, battery and injector
+duty come from the engine computer over CAN, and a record carries them as
+they stand. If the computer goes quiet while the gauge stays powered - a
+cut harness, a dead feed - the recorder runs on for its 30 s (longer while
+a yellow or red alarm is up), and every one of those records repeats the
+last values received. An rpm that stands still to the digit is a computer
+that has stopped talking, not an engine holding its speed. NO CAN marks
+those records, but it takes 3 s to come up (after the 0.5 s that makes a
+frame stale), so the record or two before it are repeats with no mark of
+their own. Both tools go by this: they do not count such a record as a
+turning engine, they point at the last live one, and they say that the log
+cannot tell when the engine stopped. The BMS columns do the same under
+BATT CAN. The fuel sender level is the gauge's own measurement, and a PDM
+that stops reporting leaves its columns empty.
+
 ## Getting the log out
 
 Everything comes out of the gauge's USB-C socket as text, over the Teensy's
@@ -233,10 +249,14 @@ the bench, not at a crash.
 
 `docs/blackbox/index.html` is one self-contained page. Plug the gauge in,
 press **Connect**, pick the gauge, press **Grab**. It takes the CSV and the
-chip image, checks both against the gauge's checksums, shows the sessions,
-alarms, PDM events and the last moments - the records up to where the
-engine last turned, which is not always where the log ends - draws the
-traces, and saves three files:
+chip image, checks both against the gauge's checksums, and shows the
+sessions, alarms, PDM events, the traces and the last moments - the records
+up to where the engine last turned, which is not always where the log ends.
+
+**Grab does not put files on the device by itself.** The capture is kept in
+the browser's own storage (the last 10, under "Kept on this device"), so a
+closed tab does not lose it. Press **Save all 3 files** to write them out;
+on a phone, **Share...** hands the capture and the CSV to another app.
 
 | file | what it is |
 |---|---|
@@ -244,15 +264,23 @@ traces, and saves three files:
 | `...csv` | the log, ready for a spreadsheet |
 | `...bin` | the chip image, 131072 bytes, for `blackbox.py decode` |
 
+A dump that did not pass its check is never saved under the plain name.
+What arrived of a damaged log is `...-INCOMPLETE.csv`; a chip image that
+arrived whole except for the line with its checksum is
+`...-UNVERIFIED.bin`; half an image, or lines from two states of the chip,
+is not offered as a `.bin` at all - the `.txt` keeps every line.
+
 It can also open a capture or CSV saved earlier, so the phone that took the
 dump can show it again later with no gauge attached.
 
-The page shows the log as the gauge printed it. It also looks into the chip
-image for the one record that log cannot contain - the record written as
-the power went (see `decode` below) - and says so at the top if there is
-one, with its number and time. The readings of that record, and anything
-else that only the image holds, are read with `blackbox.py` on a computer,
-from the `.txt` the page saved.
+The log the gauge prints is not always all of it. From the chip image the
+page also reads the record written as the power went, records on the far
+side of a damaged one, and records the gauge wrote between the two dumps
+(see `decode` below: same rules, same words). They are shown in the log,
+marked "from the chip image", and the `.csv` holds them - it is the file
+`blackbox.py parse` makes from the same capture. Left to `blackbox.py
+decode` on a computer: records from before a format, and a chip whose
+header or pointers are damaged.
 
 Where it runs:
 
@@ -282,7 +310,7 @@ python3 tools/blackbox.py show FILE       # summarise a .csv, .txt capture or .b
 python3 tools/blackbox.py decode IMG.bin  # chip image -> CSV, including what the gauge's own dump cannot reach
 python3 tools/blackbox.py parse CAP.txt   # a terminal's session log -> .csv and .bin
 python3 tools/blackbox.py ports           # list the USB serial ports and say which is a Teensy
-python3 tools/blackbox.py serve           # serve the web page on http://localhost:8000
+python3 tools/blackbox.py serve           # serve the web page on http://localhost:8000 (--port N for another)
 ```
 
 `grab` writes the same three files as the web page into the current
@@ -295,8 +323,31 @@ Apple's command line tools.
 
 The `.csv` that `grab` and `parse` write is the gauge's own CSV plus the
 records that only the chip image has (below); each time they say which
-records those are. `show` on a `.txt` capture reads both the same way, and
-says when the dump it is showing is not the last one in the file.
+records those are. `show` on a `.txt` capture reads both the same way.
+
+A file can hold more than one grab - a terminal's log file used twice, two
+captures joined. The tools and the page use the newest log dump that passed
+its check, with the status line and the `#HOST` lines that stand above it,
+and say so when that is not the last dump in the file. A log and an image
+that are not the same log (a format in between, another gauge) are kept
+apart: nothing from the image is added, and the reason is given.
+
+What `show` and the page say about a log, beyond the numbers:
+
+* where the engine last turned, with the records up to there - and when
+  the readings after it are only repeats (see "When the black box
+  records");
+* sessions by power-up. Two records next to each other in the numbering
+  with the same session number are one power-up whatever the clock says:
+  the gauge cannot set its own clock, so a step back in the time of day is
+  the next day (it stayed powered past midnight, or for hours without
+  recording);
+* a record that cannot have been written where it stands: between two
+  records of one power-up, with another session number or a time that does
+  not lie between theirs. On a chip that has been formatted this is what a
+  failed write leaves behind - the slot still holds an older log's record
+  of the same number, and the gauge's own dump prints it. Such a record is
+  named and left out of the summary; the files keep it.
 
 `decode` is the forensic one. The gauge's own CSV stops at the first record
 it cannot read; the image keeps everything, and `decode` recovers what is
@@ -312,7 +363,10 @@ recoverable:
   ones overwrite them. The new log starts again at slot 0 and works
   upward over whatever the old one had there - on a ring that had gone
   round, that is not its oldest part. Each old log comes out as a run of
-  its own;
+  its own, with an empty line before the next; `show` and the page start a
+  new session there. Two old logs come out as one run where the numbers of
+  one happen to run on into the other and neither the session number nor
+  the clock speaks against it;
 * a chip whose header or pointers are damaged, or that was last formatted
   by firmware with another record layout: the records that are still
   there are read all the same, and the report says that the gauge itself
@@ -322,12 +376,22 @@ One case it cannot always settle. Every log starts again at slot 0 with
 record #1, so after a format the slot the next record goes to already holds
 a record with exactly the number an uncounted last record would have - the
 old log's. `decode` tells the two apart by what stands on either side
-(record numbers, session numbers, the clock). Where that is not enough it
-says so, prints the record, and keeps it out of the CSV.
+(record numbers, session numbers, the clock) and says on what evidence. The
+record is taken for this log's when the log has been right round the ring -
+nothing older with that number is left - or when it comes within 5 s of the
+last record, in the same power-up, and does not run on into an old log
+behind it. Where that is not enough it says so, prints the record, and
+keeps it out of the CSV. The test leans on the time of day, so a
+coincidence can fool it: the last record of an old log that happens to lie
+0-5 s after the new log's last one, under the same session number, is
+taken for the record written as the power went; and a record cut off by
+the power loss as the first of its power-up, 0-5 s before the old record
+behind it, is taken for a leftover.
 
-It says exactly what it found and what it could not use. It will not write
-over a `.csv` that already exists and holds something else: `-o FILE` names
-another.
+It says exactly what it found and what it could not use. `decode` and
+`parse` will not write over a file that already exists and holds something
+else: `-o` names another file (`decode`) or folder (`parse`). `grab` picks
+a free name by itself.
 
 ### Any serial terminal
 
@@ -380,8 +444,11 @@ Two things never to do:
 4. Look at the summary before you unplug. The last session *in which the
    engine turned* should end at the time of the incident; sessions after
    it with the engine never turning are the gauge standing powered,
-   this dump included. Note the date and the gauge-vs-phone clock
-   difference it reports - records carry a time of day, not a date.
+   this dump included. If the harness or the engine computer's feed was
+   cut, the gauge logged on for about half a minute with the last readings
+   it had received: both tools mark those records and point at the last
+   live one. Note the date and the gauge-vs-phone clock difference it
+   reports - records carry a time of day, not a date.
 5. Power the gauge down again.
 6. **Keep the `.txt` and the `.bin`.** Copy them somewhere else.
 
@@ -418,7 +485,7 @@ One-character commands.
 | `r` | the **whole chip, raw**, as hex lines |
 | `f` | the 16 fuel slots (the persistence machinery, visible) |
 | any key during a dump | abort it (`q` by convention; `q` with nothing running does nothing) |
-| `X`, then `Y` within 5 s | **format**: erases the fuel record and restarts the log numbering (the old records stay on the ring until new ones overwrite them). Any other byte in between - a key, or noise - calls it off. For bench use; a layout-version bump formats automatically |
+| `X`, then `Y` within 5 s | **format**: erases the fuel record and restarts the log numbering (the old records stay on the ring until new ones overwrite them). Any other byte in between - a key, or noise - calls it off; CR and LF do not (`X`, Enter, `Y` formats). For bench use; a layout-version bump formats automatically |
 | anything else | help |
 
 **A key only counts if it comes alone**: no other byte within 50 ms before
@@ -457,7 +524,7 @@ as it stands.
 | `pdme_C`, `pdml_C`, `pdme_A`, `pdml_A` | each PDM's board temperature and total current; empty = that box was not reporting |
 | `pdm_event`, `event_A` | a PDM output event since the previous record, as `PDME:PUMP:TRP` (box : load : TRP tripped / OPN open load / FLT fault), and its current; empty = none |
 | `roof_sw` | roof switches as a number: 1 = SW1, 2 = SW2, 4 = SW3 ... 32 = SW6, added up |
-| `alarm_hex` | the 40-bit alarm mask, `0x` and ten hex digits; bit n = alarm n of the catalogue in `vehicle_data.h` |
+| `alarm_hex` | the 40-bit alarm mask, `0x` and ten hex digits; bit n = `AlarmId` n in `vehicle_data.h`, counted from 0 - the catalogue's row n+1 (bit 0 = row 1, OIL LOW red) |
 | `alarms` | the same as names joined by `+`. Several names occur twice in the catalogue, once red and once yellow (OIL LOW, CLT HOT ...) - the mask tells them apart. The PDM rows have no fixed text, so they print as their class - `(ENGINE)`, `(FAN)`, `(VISION)`, `(BODY)`, `(PDM)HOT`, `(PDM)CAN`; `pdm_event` says which load it was |
 
 ### Wire format, for tool writers
@@ -548,6 +615,11 @@ tools/sim/build/sim --save car.bin clock:14:20:00 drive:600 alarm:30
 tools/sim/build/sim --image car.bin key:l pump:3000 # what the gauge would print
 python3 tools/tests/run_tests.py                    # the whole suite
 ```
+
+The steps a run can be made of are listed at the top of
+`tools/sim/sim_main.cpp`: a drive, an alarm, a bare bench, an engine
+computer that goes quiet (`lost:N`), a PDM event, a write that fails or is
+cut off by a power loss, keys from the host.
 
 The suite checks the tables `blackbox.py` copies against the firmware
 source, the decoder against the firmware's own CSV, torn and damaged
