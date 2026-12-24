@@ -974,6 +974,30 @@ def _duration(secs):
     return "%d min %02d s" % (secs // 60, secs % 60) if secs >= 60 else "%d s" % secs
 
 
+def recorder_state(info):
+    """What a gauge's status line says its recorder is doing, in a sentence - or None when it is at rest.
+
+    With the engine not turning the firmware records for offmax seconds at most (LOG_ENGINE_OFF_MAX_S) and then
+    stops until the engine turns: held=1 says that this is where it stands. Firmware from before that limit sends
+    neither field, and keeps recording for as long as an alarm is up."""
+    limit = _int(info.get("offmax"))
+    words = None
+    if limit:
+        words = "%d minute%s" % (limit // 60, "" if limit == 60 else "s") if limit % 60 == 0 else "%d s" % limit
+    if info.get("held") == "1":
+        return ("the gauge has stopped recording by itself: an alarm is up, but with the engine not turning it "
+                "records %s at most, and that is used up. It starts again when the engine turns"
+                % (words or "for a limited time"))
+    if info.get("logging") != "1":
+        return None
+    if words:
+        return ("the gauge is recording right now (the engine is turning, or an alarm is up). With the engine not "
+                "turning it stops by itself after %s of recording" % words)
+    return ("the gauge is recording right now (the engine is turning, or an alarm is up), and this firmware goes on "
+            "for as long as an alarm stays up: once its memory is full, each record goes over the oldest one. "
+            "Switch the gauge off when the files are saved")
+
+
 def _gap(secs):
     """'3 s', '4 min 10 s', '7 h 0 min' - how far apart two records are."""
     h, m, sec = secs // 3600, secs // 60 % 60, secs % 60
@@ -1701,6 +1725,9 @@ def converse(gauge, args, say):
             info.get("rtc")))
         if info.get("present") != "1" or info.get("mounted") != "1":
             raise Problem("the gauge says its FRAM is not available - there is no log to read")
+        state = recorder_state(info)
+        if state:
+            say(state)
 
     if args.csv:
         total = _int(info.get("records"))

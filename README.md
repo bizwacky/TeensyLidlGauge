@@ -197,7 +197,9 @@ given in each footprint's 3D model settings (most are under `Parts/`).
 - `src/fram_log.h/.cpp` - what the FRAM stores: the persistent fuel record
   (16 rotating CRC'd slots - kill-switch-proof) and the black-box flight
   recorder (~1.8 h circular log of every gauge field, PDM temperatures and
-  output events, roof switches + active alarms), plus
+  output events, roof switches + active alarms; it runs while the engine
+  turns or a yellow/red alarm is up - with the engine stopped for five
+  minutes at most, so a parked car cannot write over the last drive), plus
   the serial console (`h` in the monitor: status line, CSV dump, raw chip
   dump, fuel slots, format). The dumps are framed and checksummed so a
   program can take them over USB and know it got all of it.

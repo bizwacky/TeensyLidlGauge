@@ -149,22 +149,41 @@ Cadence: every 2 s nominal, every 1 s while an alarm is up
 therefore holds **~1.8 h of nominal running**, ~54 min of continuous-alarm
 running, oldest overwritten first.
 
-**An alarm keeps the recorder going for as long as the gauge has power,
-engine or no engine.** Two things follow, and both matter when the log is
-wanted:
+**With the engine not turning, the recorder runs for five minutes at
+most** (`LOG_ENGINE_OFF_MAX_S`, 300 s). An alarm that stays up - FUEL LOW,
+a tripped output, the open dial input of a gauge powered by itself - would
+otherwise keep it writing a record a second for as long as the power
+lasts, and 54 minutes of that is the whole ring, the last drive included.
+So every second recorded with the engine stopped counts against one
+allowance - the 30 s of grace included, however many alarms come and go.
+When it is used up the recorder stops, and the `[FRAM]` debug line says
+`held`. The allowance is whole again the moment the engine turns, and at
+every power-up. A turning engine is never limited. What follows:
 
-* A car left switched on with a yellow or red alarm showing writes a record
-  a second. Once the ring is full, each one goes over the oldest record:
-  54 minutes of that and nothing from before is left.
-* **A gauge powered on its own records too.** Out of the car, or with only
-  +12 V and ground connected, its mode dial input is open: DIALFAIL comes up
-  after 2 s (`ROTARY_OPEN_MS`) and the recorder starts. So does a gauge in
-  the car whenever any other alarm is up with the engine stopped.
+* A stall or a crash keeps its aftermath: up to five minutes of it, a
+  record a second while an alarm is up. That is at most 300 of the ring's
+  3251 records (9 %) for each time the engine stops.
+* **A gauge powered on its own still records, for those five minutes.**
+  Out of the car, or with only +12 V and ground connected, its mode dial
+  input is open: DIALFAIL comes up after 2 s (`ROTARY_OPEN_MS`) and the
+  recorder starts. Every power-up has a whole allowance, so every one can
+  add up to 300 records.
+* Once the allowance is used up, **nothing is recorded until the engine
+  turns again**: not a new alarm, not a PDM output event. The price of a
+  limit that a failing car cannot talk its way round.
+* "Engine turning" is the recorder's own test: the engine computer's rpm
+  message arriving, with an rpm above zero. An engine that runs while that
+  message does not reach the gauge counts as stopped. With an alarm up
+  the recorder now gives that five minutes; without one it has always
+  stopped after the 30 s of grace.
 
 A PDM output event (a trip, an open load, a fault) rides in the next record
 written. Each raises a yellow or red alarm, so the 1 s cadence is already
 running when it lands. If several happen inside one second the worst one is
-kept: this is a backup log, not a sequence-of-events recorder.
+kept: this is a backup log, not a sequence-of-events recorder. An event
+that arrives while the recorder is stopped by the five-minute limit is not
+recorded at all - it is dropped rather than kept for the first record of
+the next drive, which would show it at the wrong time.
 
 **The engine columns are what the gauge last received, not a measurement of
 its own.** rpm, oil, coolant, MAP, throttle, lambda, battery and injector
@@ -209,8 +228,8 @@ the bench, not at a crash.
   pin 5, 8 or 13 (GND) from a jump pack, a bench supply or a spare
   battery. The regulator wants 6.5 V or more; give it 9-16 V. Fed like
   that, with the rest of the harness off, the gauge starts recording after
-  2 s (DIALFAIL, see "When the black box records") - read the last point
-  of this list before you do it.
+  2 s (DIALFAIL, see "When the black box records") and goes on for five
+  minutes - read the last point of this list before you do it.
 * **A USB-A port at the far end is the safe cable.** With the Adafruit 6153
   panel-mount lead, each CC line has *two* 5.1 kΩ pull-downs - one inside
   the lead (Adafruit's product page says so), one on the board (R24, R25) -
@@ -226,24 +245,30 @@ the bench, not at a crash.
   wires out of the J1 plug. Or try your own phone and cable once, on the
   bench - if the port shows up, it works. (The cable the gauge is flashed
   through evidently works with that computer.)
-* **Every powered minute can cost history.** The ring holds the last 3251
-  records. A stopped engine does not stop the recorder if a yellow or red
-  alarm is still up - FUEL LOW, DIALFAIL, a tripped PDM output - and it
-  then writes one record a second: over the oldest ones once the ring is
-  full, and 54 minutes later the ring has gone right round. So after an
+* **A powered gauge can still cost history - five minutes' worth at a
+  time.** The ring holds the last 3251 records. With the engine stopped
+  and a yellow or red alarm up - FUEL LOW, DIALFAIL, a tripped PDM output -
+  the recorder writes a record a second, over the oldest ones once the
+  ring is full, and stops by itself after five minutes: 300 records at
+  most. Every power-up starts the five minutes afresh. So after an
   incident: power the gauge down, and power it up again only to take the
-  dump. A dump itself is safe: the recorder waits while one runs.
-* **Powering up to take the dump can itself add records**, for the same
-  reason - certainly on a gauge fed on its own (DIALFAIL), possibly in the
-  car. What that costs: on a ring that is not full, nothing but the one
-  record a power cut may have left uncounted (the first new record goes on
-  top of it); on a full ring, also one of the oldest records for every
-  second. The new records are a session of their own at the end of the
-  log, with the engine never turning; both tools say so and point at the
-  last record where it did turn. To keep the cost down: leave the gauge
-  plugged into the car's harness if you can, have the cable in and the
-  tool open **before** you switch on, grab at once, switch off when the
-  files are saved.
+  dump. A dump itself is safe: the recorder waits while one runs, and the
+  wait does not count against the five minutes.
+  (A gauge whose status line has no `offmax=` runs firmware from before
+  this limit. That one records for as long as the alarm stays up, and 54
+  minutes of it takes the ring right round. Both tools say which kind they
+  are talking to.)
+* **Powering up to take the dump adds records too**, for the same reason -
+  certainly on a gauge fed on its own (DIALFAIL), possibly in the car.
+  What that costs: on a ring that is not full, nothing but the one record
+  a power cut may have left uncounted (the first new record goes on top of
+  it); on a full ring, also one of the oldest records for every second,
+  300 at most. The new records are a session of their own at the end of
+  the log, with the engine never turning; both tools say so and point at
+  the last record where it did turn. To keep the cost down: leave the
+  gauge plugged into the car's harness if you can, have the cable in and
+  the tool open **before** you switch on, grab at once, switch off when
+  the files are saved.
 
 ### The web page (Mac, PC, Android phone)
 
@@ -444,7 +469,8 @@ Two things never to do:
 4. Look at the summary before you unplug. The last session *in which the
    engine turned* should end at the time of the incident; sessions after
    it with the engine never turning are the gauge standing powered,
-   this dump included. If the harness or the engine computer's feed was
+   this dump included (five minutes of records each, at most). If the
+   harness or the engine computer's feed was
    cut, the gauge logged on for about half a minute with the last readings
    it had received: both tools mark those records and point at the last
    live one. Note the date and the gauge-vs-phone clock difference it
@@ -472,7 +498,8 @@ must run firmware with the same record layout (`layout=4` in its `i`
 line): any other formats the chip the moment it boots - the records stay
 on the ring, and `decode` still reads them, but the fuel record and the
 numbering are gone. And it will mount the chip and record onto it like any
-gauge (on a bench: DIALFAIL after 2 s), so dump it at once.
+gauge (on a bench: DIALFAIL after 2 s, then a record a second for five
+minutes), so dump it at once.
 
 ## The serial console
 
@@ -535,7 +562,8 @@ appear between blocks at any time. Payload lines end in a bare LF.
 
 ```
 i   ->  #BBX INFO proto=1 layout=4 recsize=40 capacity=3251 chip=131072 present=1 mounted=1
-        records=61 nextseq=62 nextidx=61 session=3 logging=0 rtc=09:05:32 uptime=3      (one line)
+        records=61 nextseq=62 nextidx=61 session=3 logging=0 rtc=09:05:32 uptime=3
+        held=0 offrec=0 offmax=300                                                  (one line)
 
 l   ->  log: scanning ring (send 'q' to abort)...
         log: 61 readable records, oldest first:
@@ -556,8 +584,14 @@ r   ->  raw: the whole chip as hex, 4096 lines (send 'q' to abort)
   the ring holds by the gauge's count; the CSV can have fewer rows when the
   history is broken by a damaged record - the image then has the rest.
   `session` is the number this power-up's records carry. `rtc` is the
-  gauge's clock now, or `unset`. `uptime` is in seconds. Firmware older
-  than this format answers `i` with its help text (`FRAM console: ...`).
+  gauge's clock now, or `unset`. `uptime` is in seconds. `logging=1`: a
+  record is being written every second or two. `offmax` is the
+  five-minute limit in seconds, `offrec` how many of them are used up
+  since the engine last turned, and `held=1` says the recorder would be
+  running - an alarm is up - but that allowance is spent. Firmware from
+  before the limit sends none of the three; a program must not expect
+  them. Firmware older than this format answers `i` with its help text
+  (`FRAM console: ...`).
 * `status` is `ok`, `aborted` (a key was pressed), `read-error` (the chip
   did not answer, or a record no longer read as it had a moment before
   when the dump counted it) or `stalled` (the reader took nothing for 5 s; this END
@@ -617,9 +651,10 @@ python3 tools/tests/run_tests.py                    # the whole suite
 ```
 
 The steps a run can be made of are listed at the top of
-`tools/sim/sim_main.cpp`: a drive, an alarm, a bare bench, an engine
-computer that goes quiet (`lost:N`), a PDM event, a write that fails or is
-cut off by a power loss, keys from the host.
+`tools/sim/sim_main.cpp`: a drive, an alarm, a bare bench, a parked car
+with an alarm up (`parked:N`), an engine computer that goes quiet
+(`lost:N`), a PDM event, a write that fails or is cut off by a power loss,
+keys from the host.
 
 The suite checks the tables `blackbox.py` copies against the firmware
 source, the decoder against the firmware's own CSV, torn and damaged
@@ -640,7 +675,10 @@ headless browser with a virtual gauge behind a fake USB port.
 4. Fake an alarm and watch the `[FRAM]` line flip to `REC` at 1 s cadence.
    Unplugging the mode dial does it: DIALFAIL after 2 s. (Unplugging the
    fuel sender does not - FUEL LOW is only raised by a sender reading that
-   is trusted, or by the calculated level.)
+   is trusted, or by the calculated level.) With the engine stopped the
+   line must change from `REC` to `held` after five minutes, the record
+   count must stop climbing, and `i` must then print `held=1 offrec=300`.
+   Power off and on: it records again.
 5. `python3 tools/blackbox.py grab` - it should report both dumps verified
    and show the session you just made. Then the same from the phone, over
    the cable you mean to carry.

@@ -519,6 +519,45 @@ test('empty log: rows=0 is a verified, empty log - not an error', async () => {
   await rules(s);
 });
 
+test('the recorder\'s engine-off limit: the page says when the gauge has stopped recording by itself, and when it is still recording', async () => {
+  // a parked car with an alarm up, switched on for longer than the 5 minutes the recorder gives a stopped engine
+  let s = await session(new SimGauge({ image: image('blank'), steps: ['clock:07:00:00', 'parked:330'] }), { fake: {} });
+  await connect(s);
+  let facts = (await state(s.page)).facts;
+  has(facts, 'It holds 300 records', 'records after 330 s parked with an alarm');
+  has(facts, 'It has stopped recording by itself.', 'held');
+  has(facts, 'records 5 minutes at most, and that is used up', 'held, the limit in words');
+  has(facts, 'It starts again when the engine turns.', 'held, what ends it');
+  eq(/recording right now/.test(facts), false, 'a held gauge is not called recording');
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.rows], ['good', 'verified', 'verified', '300'], 'verdict');
+  await rules(s);
+  s.gauge.kill();
+  await s.context.close();
+
+  // the same car 20 s after it was switched on: still recording, and the page says how long that can go on
+  s = await session(new SimGauge({ image: image('blank'), steps: ['clock:07:00:00', 'parked:20'] }), { fake: {} });
+  await connect(s);
+  facts = (await state(s.page)).facts;
+  has(facts, 'It is recording right now', 'recording');
+  has(facts, 'With the engine not turning it stops by itself after 5 minutes of recording', 'recording, the limit in words');
+  eq(/stopped recording by itself/.test(facts), false, 'a recording gauge is not called held');
+  await rules(s);
+  s.gauge.kill();
+  await s.context.close();
+
+  // firmware from before the limit: no held=, no offmax= on its status line. There an alarm records for as long as it is up.
+  const info = '#BBX INFO proto=1 layout=4 recsize=40 capacity=3251 chip=131072 present=1 mounted=1 records=61 nextseq=62 nextidx=61 session=3 logging=1 rtc=12:00:00 uptime=7\n';
+  s = await session(new ScriptedGauge({ answers: { i: info } }), { fake: {} });
+  await connect(s);
+  facts = (await state(s.page)).facts;
+  has(facts, 'It is recording right now', 'older firmware, recording');
+  has(facts, 'every second it stays on writes over the oldest record', 'older firmware: no limit to speak of');
+  eq(/stops by itself|stopped recording by itself/.test(facts), false, 'older firmware is not said to stop by itself');
+  await rules(s);
+});
+
 test('wrapped ring: 3251 records in a sane time, and the page stays light', async () => {
   const gauge = new SimGauge({ image: image('wrapped'), steps: ['clock:11:00:00'] });
   const s = await session(gauge, { fake: {} });

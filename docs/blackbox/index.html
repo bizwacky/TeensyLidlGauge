@@ -2756,7 +2756,17 @@ function gaugeFacts(who) {
       const clock = /^\d\d:\d\d:\d\d$/.test(f.rtc) ? 'Its clock reads ' + f.rtc + ', ' + gapWords(clockGap(f.rtc, who.at)) + '.' : 'Its clock is not set.';
       kids.push(h('p', null, h('b', null, 'Gauge found.'), ' It holds ' + plural(+f.records, 'record')
         + (f.capacity ? ' (room for ' + group(f.capacity) + ')' : '') + '. ' + clock));
-      if (f.logging === '1') {
+      // With the engine not turning the firmware records for offmax seconds at most and then stops until the engine
+      // turns (held=1). Firmware from before that limit sends neither field and records for as long as an alarm is up.
+      const limit = /^\d+$/.test(f.offmax || '') && +f.offmax > 0 ? +f.offmax : 0;
+      const limitWords = !limit ? '' : limit % 60 === 0 ? plural(limit / 60, 'minute') : limit + ' s';
+      if (f.held === '1') {
+        kids.push(h('p', null, h('b', null, 'It has stopped recording by itself.'), ' An alarm is up, but with the engine not turning the gauge records '
+          + (limitWords || 'for a limited time') + ' at most, and that is used up. It starts again when the engine turns.'));
+      } else if (f.logging === '1' && limit) {
+        kids.push(h('p', null, h('b', null, 'It is recording right now'), ' - the engine is turning or an alarm is up. With the engine not turning it stops by itself after '
+          + limitWords + ' of recording; until then, once its memory is full, each record goes over the oldest one. Grab the log, then switch the gauge off.'));
+      } else if (f.logging === '1') {
         kids.push(h('p', null, h('b', null, 'It is recording right now'), ' - the engine is turning or an alarm is up. Once its memory is full, every second it stays on writes over the oldest record: grab the log, then switch the gauge off.'));
       }
     }

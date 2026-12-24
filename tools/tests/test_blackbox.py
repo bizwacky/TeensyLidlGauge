@@ -1327,6 +1327,26 @@ class Recorder(SimCase):
         self.assertEqual([(r.cells["pdm_event"], r.time[:7]) for r in hit], [("PDME:PUMP:TRP", "10:01:4")])
 
 
+    def test_the_tool_says_in_words_what_the_recorder_is_doing(self):
+        words = blackbox.recorder_state
+        self.assertIsNone(words({"logging": "0", "held": "0", "offrec": "0", "offmax": "300"}))
+        self.assertIsNone(words({"logging": "0"}))
+        held = words(self.status("clock:10:00:00", "parked:%d" % (self.LIMIT + 5)))
+        self.assertIn("has stopped recording by itself", held)
+        self.assertIn("records 5 minutes at most", held)
+        self.assertIn("starts again when the engine turns", held)
+        going = words(self.status("clock:10:00:00", "parked:20"))
+        self.assertIn("is recording right now", going)
+        self.assertIn("stops by itself after 5 minutes of recording", going)
+        # firmware from before the limit sends neither field: there an alarm records for as long as it is up
+        old = words({"logging": "1", "records": "61"})
+        self.assertIn("for as long as an alarm stays up", old)
+        self.assertIn("Switch the gauge off", old)
+        self.assertNotIn("stops by itself", old)
+        self.assertIn("records 90 s at most", words({"logging": "0", "held": "1", "offmax": "90"}))
+        self.assertIn("after 1 minute of recording", words({"logging": "1", "held": "0", "offmax": "60"}))
+
+
 class Grab(SimCase):
     ALLOWED_KEYS = {b"i", b"l", b"r", b"f", b"q"}
 
@@ -1352,6 +1372,17 @@ class Grab(SimCase):
     def serve(self, image, *steps):
         self.after = self.path("after.bin")
         return bench.SimGauge(["--image", image, "--save", self.after, "clock:16:30:00"] + list(steps) + ["serve"])
+
+    def test_grab_says_when_the_gauge_has_stopped_recording_by_itself(self):
+        # A parked car with an alarm up, on for longer than the engine-off allowance: the recorder has stopped.
+        # The grab says so, takes everything, and adds no record to the chip.
+        blank = self.make("blank.bin", "clock:09:00:00")
+        out, err = self.grab(self.serve(blank, "parked:330"))
+        self.assertIn("has stopped recording by itself", err)      # (the progress lines go to stderr)
+        self.assertNotIn("is recording right now", out + err)
+        self.assertEqual(self.saved("csv").count(b"\n") - 1, 300)
+        self.assertEqual(blackbox.Image(read(self.after)).csv(), self.saved("csv").decode())
+        self.assertIn("Cross-check: the chip image decodes to exactly the gauge's CSV.", out)
 
     def test_grab(self):
         car = self.car()
