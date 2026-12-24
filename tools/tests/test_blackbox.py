@@ -203,6 +203,24 @@ class Console(SimCase):
         # ...and a key a moment after a burst is a key again
         self.assertIn(b"#BBX INFO", said("key:xyz", "pump:100", "key:i"))
 
+    def test_a_slow_pass_cannot_turn_noise_into_a_key(self):
+        # The console only knows when it READ a byte. When the superloop is held
+        # up, bytes that arrived together are read far apart; that must cost a
+        # key at worst, never make one.
+        car = self.car()
+        quiet = bench.sim("pump:400", image=car)[0]
+
+        def said(*steps):
+            return bench.sim(*(list(steps) + ["pump:400"]), image=car)[0][len(quiet):]
+
+        # one key, read, and then the loop stalls: it is still that one key
+        self.assertIn(b"#BBX INFO", said("key:i", "pump:1", "stall:200"))
+        # a second byte turns up while the first is still waiting: both go
+        self.assertEqual(said("key:i", "pump:1", "stall:200", "key:l"), b"")
+        # a burst longer than one pass reads, its last byte read 200 ms later
+        self.assertEqual(said("key:" + "x" * 64 + "i", "pump:1", "stall:200"), b"")
+        self.assertEqual(said("key:" + "x" * 128 + "l", "pump:1", "stall:200", "pump:1", "stall:200"), b"")
+
     def test_format_takes_x_then_y_and_nothing_else(self):
         car = self.car()
         before = read(car)
@@ -218,6 +236,8 @@ class Console(SimCase):
                       ["key:X", "pump:300", "key:FORMAT ARMED: send 'Y' within 5 s to erase the FRAM",
                        "pump:500"],                                         # its own prompt, echoed
                       ["key:X", "pump:300", "key:i", "pump:300", "key:Y", "pump:500"],  # a key between
+                      ["key:X", "pump:300", "key:ab", "pump:300", "key:Y", "pump:500"], # noise between
+                      ["key:X", "pump:300", "key:" + "x" * 65, "pump:1", "stall:300", "key:Y", "pump:500"],
                       ["key:X", "pump:5200", "key:Y", "pump:500"],          # too late
                       ["key:Y", "pump:500"]):
             image, said = after(*steps)
@@ -360,6 +380,90 @@ class Decoder(SimCase):
         img = blackbox.Image(bytes(data))
         self.assertTrue(img.pointer_inferred)
         self.assertEqual(img.csv(), whole.csv())
+        # ...but that is this tool's reading. The gauge would restart its log.
+        self.assertFalse(img.gauge_sees)
+        self.assertEqual(img.csv(strict=True), blackbox.CSV_HEADER + "\n")
+        self.assertIn("the gauge itself would show none of it", "\n".join(img.report()))
+
+    def test_lost_pointers_on_a_chip_that_was_formatted(self):
+        # 40 records, a format, 10 new ones: the numbers run on from the new log into
+        # what is left of the old one, and the highest number on the chip is the OLD log's.
+        old = self.make("o.bin", "clock:10:00:00", "alarm:40")
+        new = self.make("n.bin", "key:X", "pump:300", "key:Y", "pump:500", "clock:16:00:00", "alarm:10", image=old)
+        whole = blackbox.Image(read(new))
+        self.assertEqual((len(whole.history), len(whole.leftovers)), (10, 30))
+        data = bytearray(read(new))
+        data[blackbox.ADDR_LOGPTR:blackbox.ADDR_LOGPTR + 32] = b"\xA5" * 32
+        img = blackbox.Image(bytes(data))
+        self.assertEqual([r.seq for r in img.history], list(range(1, 11)))
+        self.assertEqual(img.csv(), whole.csv())
+        self.assertEqual(img.csv(records=img.leftovers), whole.csv(records=whole.leftovers))
+
+    def test_the_last_record_after_a_format(self):
+        # Every log starts again at slot 0 with #1, so after a format the slot the next
+        # record goes to already holds a record with exactly that number: the old log's.
+        fmt = ["key:X", "pump:300", "key:Y", "pump:500"]
+        old = self.make("o.bin", "clock:10:00:00", "alarm:30")
+
+        # the power goes as a record is written: it is the new log's, and it is found
+        torn = self.make("t.bin", *(fmt + ["clock:12:00:00", "alarm:6", "tear:40", "alarm:3"]), image=old)
+        img = blackbox.Image(read(torn))
+        self.assertIsNotNone(img.tail)
+        self.assertEqual((img.tail.seq, img.tail.idx), (img.next_seq, img.next_idx))
+        self.assertTrue(img.tail.csv().split(",")[2].startswith("12:00:"), img.tail.csv())
+        self.assertEqual(img.csv().splitlines()[-1], img.tail.csv())
+        self.assertTrue(all(r.csv().split(",")[2].startswith("10:00:") for r in img.leftovers))
+        self.assertEqual(len(img.leftovers), 30 - img.next_seq)
+
+        # no power was lost: the same slot holds the old log's record, and that is all it is
+        clean = self.make("c.bin", *(fmt + ["clock:12:00:00", "alarm:6"]), image=old)
+        img = blackbox.Image(read(clean))
+        self.assertEqual((img.tail, img.doubt), (None, None))
+        self.assertEqual(len(img.leftovers), 31 - img.next_seq)
+
+        # the old log ended exactly one record further on: nothing behind it to compare
+        # with, but the clock says it does not belong to this log
+        six = self.make("6.bin", "clock:10:00:00", "alarm:6")
+        five = self.make("5.bin", *(fmt + ["clock:17:30:00", "alarm:5"]), image=six)
+        img = blackbox.Image(read(five))
+        self.assertEqual(len(img.history) + 1, len(blackbox.Image(read(six)).history))
+        self.assertEqual((img.tail, img.doubt), (None, None))
+        self.assertEqual(len(img.leftovers), 1)
+
+        # one record, a format, nothing since: it could be either, and that is what is said
+        one = self.make("1.bin", "clock:10:00:00", "alarm:1")
+        self.assertEqual(len(blackbox.Image(read(one)).history), 1)
+        none = self.make("0.bin", *fmt, image=one)
+        img = blackbox.Image(read(none))
+        self.assertEqual((img.tail, img.history, img.leftovers), (None, [], []))
+        self.assertEqual(img.doubt.seq, 1)
+        self.assertEqual(img.csv(), blackbox.CSV_HEADER + "\n")
+        out, _ = self.tool("show", none)
+        self.assertIn("the chip does not say which", out)
+        self.assertIn(img.doubt.csv(), out)
+        self.assertIn("The log is empty.", out)
+
+    def test_leftovers_of_two_formats_are_kept_apart(self):
+        fmt = ["key:X", "pump:300", "key:Y", "pump:500"]
+        a = self.make("a.bin", "clock:08:00:00", "alarm:30")
+        b = self.make("b.bin", *(fmt + ["clock:11:00:00", "alarm:20"]), image=a)
+        c = self.make("c.bin", *(fmt + ["clock:15:00:00", "alarm:8"]), image=b)
+        img = blackbox.Image(read(c))
+        self.assertEqual([(run[0].seq, run[-1].seq) for run in img.leftover_runs], [(9, 20), (21, 30)])
+        out, _ = self.tool("decode", c, "-o", self.path("new.csv"), "--leftovers", self.path("old.csv"))
+        self.assertIn("22 record(s) in 2 run(s), #9 to #20 (11:00:09 to 11:00:20), #21 to #30", out)
+        # ...and read back, the file shows two logs, not one that runs 21 hours
+        out, _ = self.tool("show", self.path("old.csv"))
+        self.assertIn("in 2 session(s)", out)
+        self.assertNotIn("1260 min", out)
+
+    def test_a_full_ring_with_the_last_record_unindexed(self):
+        # The orphan sits where the oldest record was. That one is gone, not damaged.
+        full = self.make("full.bin", "clock:09:00:00", "alarm:3300", "tear:40", "alarm:3")
+        img = blackbox.Image(read(full))
+        self.assertIsNotNone(img.tail)
+        self.assertEqual((img.unreadable, img.older, img.leftovers), ([], [], []))
+        self.assertEqual(len(img.history), blackbox.CAPACITY - 1)
 
     def test_blank_chip_wrong_size_and_other_layouts(self):
         blank = blackbox.Image(b"\xFF" * blackbox.CHIP_SIZE)
@@ -370,8 +474,16 @@ class Decoder(SimCase):
         data = bytearray(read(self.car()))
         data[4:6] = (3).to_bytes(2, "little")                   # says layout 3...
         data[30:32] = blackbox.crc16(bytes(data[:30])).to_bytes(2, "little")  # ...with a valid CRC
-        with self.assertRaisesRegex(blackbox.Problem, "layout 3"):
-            blackbox.Image(bytes(data))
+        # Formatted since by firmware with another layout: its header and pointers are
+        # not ours to read, but a format does not wipe the ring.
+        other = blackbox.Image(bytes(data))
+        whole = blackbox.Image(read(self.car()))
+        self.assertTrue(other.other_layout)
+        self.assertEqual((other.history, other.tail, other.doubt, other.records(strict=True)), ([], None, None, []))
+        self.assertEqual(other.csv(records=other.leftovers), whole.csv())
+        self.assertIn("layout 3", "\n".join(other.report()))
+        out, _ = self.tool("decode", self.path("car.bin"), "-o", self.path("l3.csv"))
+        self.assertIn("Wrote 127 record(s)", out)
 
 
 # --- captures: what a terminal logged -------------------------------------------------------
@@ -452,7 +564,7 @@ class Captures(SimCase):
             # the whole is missing - so it is an image, but not one called verified
             parser = self.parsed(cap[:at])
             self.assertFalse(parser.raw_blocks[-1].verdict()[0])
-            self.assertEqual(parser.best_image(), (read(self.image), "merged"))
+            self.assertEqual(parser.best_image(), (read(self.image), "unchecked"))
         self.assertTrue(cap[csv_end:].startswith(b"#BBX CSV END rows=127 crc32="), cap[csv_end:csv_end + 60])
         # an END line that is honest about the count but not the content, and the reverse
         end = re.search(rb"#BBX CSV END rows=(\d+) crc32=([0-9A-F]{8}) status=ok", cap)
@@ -465,7 +577,7 @@ class Captures(SimCase):
             self.assertFalse(parser.raw_blocks[-1].verdict()[0])
             # (no real dump ends that way with all its lines out; here they are, so the
             # image is still built from them - and not called verified)
-            self.assertEqual(parser.best_image()[1], "merged")
+            self.assertEqual(parser.best_image()[1], "unchecked")
 
     def test_the_good_attempt_wins_whatever_surrounds_it(self):
         cap = self.capture
@@ -552,6 +664,113 @@ class Captures(SimCase):
             f.write("edited\n")
         _, err = self.tool("decode", self.path("out/hurt.bin"), expect=1)
         self.assertIn("is already there and holds something else", err)
+
+    def raw_block(self, capture, without=()):
+        """The chip-image dump out of a capture, minus the lines for the given line numbers."""
+        start = capture.index(b"#BBX RAW BEGIN")
+        stop = capture.index(b"\n", capture.index(b"#BBX RAW END")) + 1
+        gone = {b"%05X:" % (n * blackbox.RAW_LINE_BYTES) for n in without}
+        return b"".join(line + b"\n" for line in capture[start:stop].split(b"\n")[:-1]
+                        if line[:6] not in gone)
+
+    def test_lines_of_two_chip_states_do_not_make_an_image(self):
+        # The gauge records between two dumps when an alarm is up. Each line of each
+        # dump passes its own check; the two halves still do not add up to a chip.
+        later = self.make("later.bin", "clock:16:00:00", "alarm:5", image=self.image)
+        cap2 = self.dump(later)
+        one, two = read(self.image), read(later)
+        differ = [n for n in range(blackbox.RAW_LINES) if one[n * 32:n * 32 + 32] != two[n * 32:n * 32 + 32]]
+        ptr, rec = blackbox.ADDR_LOGPTR // 32, differ[-1]
+        self.assertIn(ptr, differ)
+        self.assertNotEqual(ptr, rec)
+        # each dump lost a line the other one has - but has in another state
+        parser = self.parsed(self.raw_block(self.capture, [ptr]) + self.raw_block(cap2, [rec]))
+        self.assertEqual(parser.best_image(), (None, None))
+        self.assertTrue(parser.image_in_pieces())
+        mixed = self.path("mixed.txt")
+        with open(mixed, "wb") as f:
+            f.write(self.capture[:self.capture.index(b"#BBX RAW BEGIN")]
+                    + self.raw_block(self.capture, [ptr]) + self.raw_block(cap2, [rec]))
+        out, _ = self.tool("parse", mixed, "-o", self.path("mixed"))
+        self.assertIn("different chip states", out)
+        self.assertFalse(os.path.exists(self.path("mixed/mixed.bin")))
+        out, _ = self.tool("show", mixed)
+        self.assertIn("chip image: none", out)
+        # where the hole is in a part of the chip that did not change, the other dump
+        # may fill it - and the gauge's own checksum for that dump proves the result
+        same = next(n for n in range(2000, 2100) if n not in differ)
+        parser = self.parsed(self.raw_block(self.capture, [ptr]) + self.raw_block(cap2, [same]))
+        self.assertEqual(parser.best_image(), (two, "merged"))
+        # ...and an older state proven is still said to be the older one
+        parser = self.parsed(self.raw_block(self.capture, [same]) + self.raw_block(cap2, [ptr]))
+        self.assertEqual(parser.best_image(), (one, "merged"))
+        self.assertIn("taken before it", " ".join(blackbox.capture_notes(parser, None, "merged")))
+
+    def test_an_older_dump_is_not_passed_off_as_the_log(self):
+        later = self.make("later.bin", "clock:16:00:00", "alarm:5", image=self.image)
+        cap2 = self.dump(later)
+        rows = [m.start() for m in re.finditer(rb"^\d+,\d+,", cap2, re.M)]
+        broken = cap2[:rows[5]] + cap2[rows[6]:cap2.index(b"#BBX RAW BEGIN")]    # newest dump: a row lost
+        both = self.path("both.txt")
+        with open(both, "wb") as f:
+            f.write(self.capture[:self.capture.index(b"#BBX RAW BEGIN")] + broken)
+        out, _ = self.tool("show", both)
+        self.assertIn("NOTE: the last log dump in this file did not come through", out)
+        self.assertIn("dump 1 of 2", out)
+        out, _ = self.tool("parse", both, "-o", self.path("both"))
+        self.assertIn("NOTE: the last log dump in this file did not come through", out)
+
+    def test_files_that_are_not_what_they_seem(self):
+        # a capture that happens to be exactly as long as a chip image is still a capture
+        head = self.capture[:self.capture.index(b"#BBX RAW BEGIN")]
+        chatter = b"[SCRN] draw max 2140us, skipped=0\r\n" * 4000
+        exact = head + chatter[:blackbox.CHIP_SIZE - len(head) - 1] + b"\n"
+        self.assertEqual(len(exact), blackbox.CHIP_SIZE)
+        self.assertFalse(blackbox.looks_like_image(exact))
+        self.assertFalse(blackbox.looks_like_image(chatter[:blackbox.CHIP_SIZE]))
+        self.assertTrue(blackbox.looks_like_image(read(self.image)))
+        self.assertTrue(blackbox.looks_like_image(b"\xFF" * blackbox.CHIP_SIZE))
+        self.assertTrue(blackbox.looks_like_image(b"\x00" * blackbox.CHIP_SIZE))
+        path = self.path("exact.txt")
+        with open(path, "wb") as f:
+            f.write(exact)
+        out, _ = self.tool("show", path)
+        self.assertIn("127 records, #1 to #127", out)
+        # a CSV whose first line of data is cut short; a record number no integer will take
+        self.assertEqual(blackbox.load_rows(blackbox.CSV_HEADER + "\n1,2,3\n"), [])
+        legacy = read(LEGACY_CAPTURE)
+        huge = legacy.replace(b"\n1,", b"\n" + b"9" * 5000 + b",", 1)
+        self.assertIsNone(self.parsed(huge).best_csv())
+        # a megabyte of digits where a row should be costs no time worth mentioning
+        started = time.monotonic()
+        self.parsed(b"#BBX CSV BEGIN rows=1\n" + b"7" * 300000 + b"\n")
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_one_session_number_two_power_ups(self):
+        # The session number is one byte: after 256 power-ups it comes round again.
+        row = self.csv.splitlines()[1].split(",")
+
+        def rows(first, session, clock, count=3):
+            out = []
+            for i in range(count):
+                cells = list(row)
+                cells[0], cells[1], cells[2] = str(first + i), str(session), "%s:%02d" % (clock, i + 1)
+                out.append(",".join(cells))
+            return out
+
+        text = "\n".join([blackbox.CSV_HEADER] + rows(13, 5, "06:05") + rows(16, 6, "06:10")
+                          + rows(781, 5, "10:21") + rows(784, 6, "10:30")) + "\n"
+        path = self.path("wrap.csv")
+        with open(path, "w") as f:
+            f.write(text)
+        out, _ = self.tool("show", path, "--session", "5")
+        self.assertIn("6 records, #13 to #783, in 2 session(s)", out)
+        self.assertIn("Session 5: 3 records, #13 to #15, 06:05:01 to 06:05:03", out)
+        self.assertIn("Session 5: 3 records, #781 to #783, 10:21:01 to 10:21:03", out)
+        _, err = self.tool("show", path, "--session", "99", expect=1)
+        self.assertIn("no session 99 in this log (it has 5, 6)", err)
+        _, err = self.tool("show", path, "--last", "-3", expect=2)
+        self.assertIn("must be 0 or more", err)
 
     def test_summary_points_at_the_engine_not_at_the_end_of_the_log(self):
         rows = blackbox.load_rows(self.csv)
@@ -730,6 +949,46 @@ class Grab(SimCase):
         self.assertEqual(self.saved("csv").decode(), firmware_csv(self.dump(car)))
         self.assertIsNone(self.saved("bin"))
         self.assertIn(b"#BBX RAW BEGIN", self.saved("txt"))     # what did arrive is kept
+
+    def test_a_lost_key_is_not_waited_on_for_minutes(self):
+        # The gauge's once-a-second status text carries on when a key never arrives.
+        # Bytes are not progress: the tool has to notice that no dump began.
+        car = self.car()
+        seen = {"l": 0}
+
+        def wire(to_host, data, b):
+            if not to_host and data == b"l":
+                seen["l"] += 1
+                if seen["l"] == 1:
+                    return b""
+            return data
+
+        started = time.monotonic()
+        out, err = self.grab(self.serve(car), wire=wire)
+        self.assertLess(time.monotonic() - started, 30)
+        self.assertIn("log: attempt 1 failed", err)
+        self.assertEqual(self.saved("csv").decode(), firmware_csv(self.dump(car)))
+        self.assertEqual(self.saved("bin"), read(car))
+
+    def test_what_is_asked_for_and_where_it_goes(self):
+        car = self.car()
+        out, err = self.grab(self.serve(car), args=["--no-raw"])
+        self.assertEqual([k for _t, k in self.bench.keys()], [b"i", b"l", b"f"])
+        self.assertIsNone(self.saved("bin"))
+        # a folder that cannot be written to is found out before the gauge is asked anything
+        locked = self.path("locked")
+        os.mkdir(locked)
+        os.chmod(locked, 0o500)
+        self.addCleanup(os.chmod, locked, 0o700)
+        if not os.access(locked, os.W_OK):                      # (root writes anywhere)
+            with bench.Bench(self.serve(car)) as b:
+                done = subprocess.run([sys.executable, TOOL, "grab", "-p", b.path, "-o", locked],
+                                      stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("cannot write files into", done.stderr.decode())
+            self.assertEqual(b.keys(), [])
+        _, err = self.tool("grab", "-p", "/dev/null", "--attempts", "0", expect=2)
+        self.assertIn("must be 1 or more", err)
 
     def test_nothing_on_the_port(self):
         out, err = self.grab(bench.FakeGauge({}), expect=1)
