@@ -1,0 +1,1399 @@
+#!/usr/bin/env node
+'use strict';
+// The web page's test suite:   node tools/tests/web/run.js   (from the repository root)
+//
+// Every test drives the real page (docs/blackbox/index.html, opened from disk in headless Chromium) against a
+// real gauge console: the virtual gauge (tools/sim - this firmware's own logger and console) runs in "serve" mode
+// as a child process, and the page's navigator.serial / navigator.usb are stand-ins whose bytes go to that
+// process. Nothing is mocked above the cable.
+//
+//   fakes.js      the stand-in browser APIs (run inside the page)
+//   bridge.js     the cable between the page and a gauge, and the record of everything that crossed it
+//   gauge.js      the gauges: the virtual gauge, a gauge on the previous firmware, a scripted one
+//   reference.js  an independent reading of the gauge's bytes, to check the page against
+//
+// Options:  --only TEXT   run only the tests whose name contains TEXT
+//           --shots DIR   where the screenshots go (default: a folder in the system's temp directory)
+//           --list        list the tests and stop
+//
+// Exit code 0 when every test passes. Without Playwright it prints one "SKIP:" line and exits 0.
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const http = require('http');
+
+let chromium;
+try {
+  ({ chromium } = require('playwright'));
+} catch (e) {
+  console.log('SKIP: Playwright is not installed, so the web page tests were not run (npm i -D playwright && npx playwright install chromium).');
+  process.exit(0);
+}
+
+const { REPO, FIXTURES, ensureSim, makeImage, SimGauge, LegacyGauge, ScriptedGauge } = require('./gauge.js');
+const { Bridge } = require('./bridge.js');
+const ref = require('./reference.js');
+
+const PAGE_DIR = path.join(REPO, 'docs', 'blackbox');
+const PAGE_URL = 'file://' + path.join(PAGE_DIR, 'index.html');
+const ARGS = process.argv.slice(2);
+const argOf = (name) => { const i = ARGS.indexOf(name); return i >= 0 ? ARGS[i + 1] : null; };
+const ONLY = argOf('--only');
+const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'bbx-web-'));
+const SHOTS = argOf('--shots') || path.join(os.tmpdir(), 'bbx-web-shots');
+const ANDROID_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36';
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// ---- a very small test runner ---------------------------------------------------------------------------
+const tests = [];
+const test = (name, fn) => tests.push({ name, fn });
+
+class Failure extends Error {}
+const ok = (cond, what) => { if (!cond) throw new Failure(what); };
+const eq = (got, want, what) => {
+  const a = JSON.stringify(got), b = JSON.stringify(want);
+  if (a !== b) throw new Failure(what + ': got ' + (a && a.length > 300 ? a.slice(0, 300) + '…' : a) + ', expected ' + (b && b.length > 300 ? b.slice(0, 300) + '…' : b));
+};
+const sameBytes = (got, want, what) => {
+  if (Buffer.compare(Buffer.from(got), Buffer.from(want)) === 0) return;
+  let i = 0;
+  while (i < got.length && i < want.length && got[i] === want[i]) i++;
+  throw new Failure(what + ': ' + got.length + ' bytes against ' + want.length + ' expected, first difference at byte ' + i);
+};
+const has = (text, part, what) => { if (!String(text).includes(part)) throw new Failure(what + ': ' + JSON.stringify(part) + ' not found in ' + JSON.stringify(String(text).slice(0, 400))); };
+const lacks = (text, part, what) => { if (String(text).includes(part)) throw new Failure(what + ': ' + JSON.stringify(part) + ' should not be in ' + JSON.stringify(String(text).slice(0, 400))); };
+
+// ---- chip images, made by the virtual gauge on first use ---------------------------------------------------
+const FORMAT = ['key:X', 'pump:300', 'key:Y', 'pump:500'];
+const RECIPES = {
+  // three outings: a clean one, one with a spell of low oil pressure, one that ends with a pump trip and the oil light on
+  multi: [
+    ['clock:08:12:00', 'drive:420'],
+    ['clock:09:40:10', 'drive:300', 'alarm:25', 'drive:120'],
+    ['clock:11:05:30', 'drive:500', 'event:0:4:1:38', 'drive:20', 'alarm:40']
+  ],
+  unset: [['clock:unset', 'drive:60', 'alarm:10']],
+  wrapped: [['clock:10:00:00', 'alarm:3400']],      // more records than the ring holds: 3251 stay
+  blank: [[]],                                      // one boot on an erased chip: formatted, nothing logged
+  // a drive, then the car stands with the oil light on; later the gauge is powered on a bench to take the dump
+  stopped: [['clock:13:00:00', 'drive:90', 'alarm:12', 'bench:40'], ['clock:16:45:00', 'bench:9']],
+  // the power goes as a record is written: the record is on the chip, the pointer that counts it is not
+  torn: [['clock:12:00:00', 'drive:30', 'alarm:6', 'tear:40', 'alarm:3']],
+  // the same after a format, on a chip that still holds a longer, older log behind the new one
+  tornFormatted: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:12:00:00', 'alarm:6', 'tear:40', 'alarm:3'])],
+  // a format and a new log, switched off normally: the next slot holds the OLD log's record of that number
+  formatted: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:12:00:00', 'alarm:6'])],
+  // one record, a format, nothing since: is it the last one written or a leftover? The chip cannot say.
+  oneThenFormat: [['clock:10:00:00', 'alarm:1'], FORMAT]
+};
+const images = {};
+function image(name) {
+  if (!images[name]) images[name] = makeImage(path.join(TMP, name + '.bin'), RECIPES[name]);
+  return images[name];
+}
+
+// ---- one page, one gauge, one cable ------------------------------------------------------------------------
+let browser;
+const open = [];        // sessions to tear down after the test
+
+async function session(gauge, opt) {
+  opt = opt || {};
+  const context = await browser.newContext(Object.assign({ viewport: { width: 1100, height: 900 }, acceptDownloads: true }, opt.context));
+  const page = await context.newPage();
+  const s = { context, page, gauge, requests: [], outside: [], errors: [], console: [] };
+  open.push(s);
+  const local = opt.allowOrigin || null;
+  await context.route((url) => /^(https?|wss?):$/.test(url.protocol) && url.origin !== local, (route) => { s.outside.push(route.request().url()); route.abort(); });
+  page.on('request', (r) => { s.requests.push(r.url()); });
+  page.on('pageerror', (e) => { s.errors.push(String(e && e.stack || e)); });
+  page.on('console', (m) => { if (m.type() === 'error') s.console.push(m.text()); });
+  if (gauge) {
+    s.bridge = await new Bridge(page, gauge, { fake: opt.fake, tamper: opt.tamper, dropKey: opt.dropKey }).attach();
+    if (gauge.start && !gauge.started) { gauge.start(); gauge.started = true; }
+  } else if (opt.fake) {
+    await page.exposeFunction('__bbxHost', () => null);
+    await page.addInitScript(require('./fakes.js'), opt.fake);
+  }
+  await page.goto(opt.url || PAGE_URL);
+  await page.waitForFunction(() => !!window.blackbox);
+  return s;
+}
+
+async function teardown() {
+  for (const s of open.splice(0)) {
+    try { if (s.gauge) s.gauge.kill(); } catch (e) { /* already gone */ }
+    try { await s.context.close(); } catch (e) { /* already closed */ }
+  }
+}
+
+const state = (page) => page.evaluate(() => ({
+  state: document.getElementById('gaugeCard').dataset.state,
+  proto: document.getElementById('gaugeCard').dataset.proto,
+  status: document.getElementById('status').textContent,
+  advice: document.getElementById('advice').hidden ? '' : document.getElementById('advice').innerText,
+  facts: document.getElementById('gaugeFacts').hidden ? '' : document.getElementById('gaugeFacts').innerText
+}));
+
+async function waitState(page, want, timeout) {
+  try {
+    await page.waitForFunction((w) => document.getElementById('gaugeCard').dataset.state === w, want, { timeout: timeout || 20000 });
+  } catch (e) {
+    throw new Failure('the page never reached "' + want + '": ' + JSON.stringify(await state(page)));
+  }
+}
+
+async function connect(s) {
+  await s.page.click('#btnConnect');
+  await waitState(s.page, 'connected');
+}
+
+// Press Grab and wait for the page to finish (verdict on screen, no longer grabbing). Returns how long it took.
+async function grab(s, timeout) {
+  const t0 = Date.now();
+  await s.page.click('#btnGrab');
+  try {
+    await s.page.waitForFunction(() => document.getElementById('gaugeCard').dataset.state !== 'grabbing', null, { timeout: timeout || 60000 });
+  } catch (e) {
+    throw new Failure('the grab did not finish: ' + JSON.stringify(await state(s.page)) + ' progress: ' + await s.page.evaluate(() => document.getElementById('progText').textContent));
+  }
+  return Date.now() - t0;
+}
+
+const result = (page) => page.evaluate(() => {
+  const r = document.getElementById('result');
+  if (r.hidden) return { hidden: true };
+  return Object.assign({}, r.dataset, {
+    label: (document.getElementById('verdictLabel') || {}).textContent || '',
+    verdict: document.getElementById('verdict').innerText,
+    heading: document.getElementById('resultH').textContent,
+    tiles: document.getElementById('tiles').hidden ? '' : document.getElementById('tiles').innerText,
+    saves: Array.from(document.querySelectorAll('#saveRow [data-save]')).map((b) => b.dataset.save),
+    saveText: document.getElementById('saveRow').innerText
+  });
+});
+
+async function saved(s, suffix) {
+  const [download] = await Promise.all([
+    s.page.waitForEvent('download', { timeout: 15000 }),
+    s.page.click('#saveRow [data-save="' + suffix + '"]')
+  ]);
+  return { name: download.suggestedFilename(), bytes: fs.readFileSync(await download.path()) };
+}
+
+async function openFile(s, name, bytes) {
+  await s.page.setInputFiles('#fileInput', { name, mimeType: name.endsWith('.csv') ? 'text/csv' : 'text/plain', buffer: Buffer.from(bytes) });
+  await s.page.waitForFunction((n) => {
+    const note = document.getElementById('fileNote'), r = document.getElementById('result');
+    return !note.hidden || (!r.hidden && document.getElementById('resultH').textContent.includes(n));
+  }, name, { timeout: 15000 });
+  return result(s.page);
+}
+
+// The "#HOST" lines the page put on top of a capture, and the gauge's bytes underneath.
+function splitCapture(bytes) {
+  const host = {};
+  let at = 0;
+  while (bytes.subarray(at, at + 6).toString('latin1') === '#HOST ') {
+    const nl = bytes.indexOf(10, at);
+    Object.assign(host, ref.fields(bytes.subarray(at + 6, nl).toString('latin1')));
+    at = nl + 1;
+  }
+  return { host, transcript: bytes.subarray(at) };
+}
+
+// The rules that hold for every test with a gauge on the line.
+async function rules(s, opt) {
+  opt = opt || {};
+  const b = s.bridge;
+  eq(b.faults, [], 'rules of the wire broken');
+  ok(/^[ilrq]*$/.test(b.keyString()), 'the page sent something other than i, l, r, q: ' + JSON.stringify(b.keyString()));
+  lacks(b.keyString(), 'X', 'keys sent');
+  lacks(b.keyString(), 'Y', 'keys sent');
+  eq(s.outside, [], 'requests that tried to leave the device');
+  const foreign = s.requests.filter((u) => !/^(file|blob|data|about):/.test(u));
+  eq(foreign, [], 'requests to anywhere but the page\'s own files');
+  const elsewhere = s.requests.filter((u) => u.startsWith('file:') && !u.startsWith('file://' + PAGE_DIR + '/'));
+  eq(elsewhere, [], 'files read from outside docs/blackbox');
+  eq(s.errors, [], 'script errors in the page');
+  if (!opt.consoleErrorsExpected) eq(s.console, [], 'errors on the page\'s console');
+  const rig = (await b.log()).filter((e) => e.api === 'rig');
+  eq(rig, [], 'things a real browser would have refused');
+}
+
+// A full, clean grab and everything that must be true of it. Used for both transports.
+async function fullGrab(kind, imageName, extra) {
+  const img = image(imageName), savedTo = path.join(TMP, kind + '-' + imageName + '-after.bin');
+  const gauge = new SimGauge({ image: img, save: savedTo, steps: ['clock:14:20:00'] });
+  const s = await session(gauge, Object.assign({ fake: {} }, extra));
+  if (kind === 'usb') { await s.page.click('#connOptions > summary'); await s.page.check('#optUsb'); }
+  await connect(s);
+  const st = await state(s.page);
+  eq(st.proto, 'bbx', 'firmware dialect');
+  has(st.facts, 'Gauge found', 'what the page says about the gauge');
+  has(st.facts, '14:20:', 'gauge clock shown after connecting');
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.label], ['good', 'verified', 'verified', 'VERIFIED'], 'verdict');
+  eq([r.logTries, r.imageTries, r.result], ['1', '1', 'ok'], 'tries');
+  eq(r.saves, ['all', '.txt', '.csv', '.bin'], 'save buttons');
+  eq(s.bridge.keyString().replace(/^i+/, 'i'), 'ilr', 'keys sent (after the hello)');
+  eq(s.bridge.opens, [kind], 'transport used');
+
+  // what the gauge really sent, read independently
+  const truth = ref.dumps(s.bridge.pageBytes());
+  const csv = truth.csv[truth.csv.length - 1], raw = truth.raw[truth.raw.length - 1];
+  ok(csv && csv.good && raw && raw.good, 'the reference reading of the gauge\'s output is not clean');
+  eq(+r.rows, csv.rows, 'records shown');
+
+  const txt = await saved(s, '.txt'), csvFile = await saved(s, '.csv'), bin = await saved(s, '.bin');
+  ok(/^blackbox-\d{8}-\d{6}\.txt$/.test(txt.name), 'capture file name: ' + txt.name);
+  eq([csvFile.name, bin.name], [txt.name.replace('.txt', '.csv'), txt.name.replace('.txt', '.bin')], 'the three files share one name');
+  sameBytes(csvFile.bytes, csv.bytes, 'saved .csv against the gauge\'s CSV payload');
+  eq(ref.crc32(csvFile.bytes), parseInt(csv.end.crc32, 16), 'CRC-32 of the saved .csv against the END line');
+  eq(bin.bytes.length, 131072, 'chip image size');
+  eq(ref.crc32(bin.bytes), parseInt(raw.end.crc32, 16), 'CRC-32 of the saved .bin against the END line');
+
+  // the capture: #HOST lines, then the gauge's bytes exactly as they came
+  const cap = splitCapture(txt.bytes);
+  eq([cap.host.tool, cap.host.transport, cap.host.result], ['blackbox-web', kind === 'usb' ? 'webusb' : 'webserial', 'ok'], '#HOST lines');
+  ok(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d[+-]\d\d:\d\d$/.test(cap.host.grabbed), '#HOST grabbed= is not a date-time with its UTC offset: ' + cap.host.grabbed);
+  ok(/^14:2\d:\d\d$/.test(cap.host.gauge_clock) && /^\d\d:\d\d:\d\d$/.test(cap.host.host_clock) && /^[+-]\d+$/.test(cap.host.gauge_minus_host_s), '#HOST clock line: ' + JSON.stringify(cap.host));
+  const hostSecs = cap.host.host_clock.split(':').reduce((a, x) => a * 60 + +x, 0), gaugeSecs = cap.host.gauge_clock.split(':').reduce((a, x) => a * 60 + +x, 0);
+  let gap = gaugeSecs - hostSecs;
+  if (gap > 43200) gap -= 86400;
+  if (gap <= -43200) gap += 86400;
+  eq(+cap.host.gauge_minus_host_s, gap, 'clock offset in the capture');
+  ok(s.bridge.pageBytes().indexOf(cap.transcript) >= 0, 'the capture is not the gauge\'s bytes verbatim');
+  const again = ref.dumps(cap.transcript);
+  eq([again.infos.length, again.csv.length, again.raw.length], [1, 1, 1], 'INFO, CSV and RAW blocks in the capture');
+  ok(again.csv[0].good && again.raw[0].good, 'the capture does not verify when read back independently');
+
+  // the cable was awkward, and the page did not notice
+  const rig = await s.bridge.rig();
+  ok(rig.sizes[1] > 20 && Object.keys(rig.sizes).length >= 10 && rig.splitCrlf >= 1, 'the rig did not deliver awkward chunks: ' + JSON.stringify(rig));
+
+  // the chip image is the chip
+  await s.page.click('#btnDisconnect');
+  await waitState(s.page, 'idle');
+  await gauge.close();
+  sameBytes(bin.bytes, fs.readFileSync(savedTo), 'saved .bin against the chip image the virtual gauge saved');
+  sameBytes(bin.bytes, fs.readFileSync(img), 'saved .bin against the chip image the virtual gauge started from');
+  await rules(s);
+  return { s, r, txt, csv: csvFile, bin, truth, cap };
+}
+
+let stock = null;       // the files of one clean grab, for the tests that open saved files
+async function stockGrab() {
+  if (!stock) {
+    const g = await fullGrab('serial', 'multi');
+    stock = { txt: g.txt, csv: g.csv, bin: g.bin };
+  }
+  return stock;
+}
+
+// ================================================ the tests ================================================
+
+test('serial: full grab, verified, three files that match the gauge byte for byte', async () => {
+  const g = await fullGrab('serial', 'multi');
+  stock = { txt: g.txt, csv: g.csv, bin: g.bin };
+  const log = await g.s.bridge.log();
+  const asked = log.filter((e) => e.op === 'requestPort');
+  eq(asked.map((e) => e.options), [{ filters: [{ usbVendorId: 0x16C0 }] }], 'device chooser filter');
+  const opened = log.filter((e) => e.api === 'serial' && e.op === 'open');
+  eq(opened.length, 1, 'port opened once');
+  eq(opened[0].options.baudRate, 115200, 'baud rate');
+  ok(log.every((e) => !(e.options && e.options.baudRate === 134)), '134 baud was used');
+  const closed = log.filter((e) => e.api === 'serial' && e.op === 'close');
+  eq(closed.map((e) => [e.readableLocked, e.writableLocked]), [[false, false]], 'port closed cleanly');
+});
+
+test('usb: full grab; control interface claimed first; line coding 115200, never 134', async () => {
+  const g = await fullGrab('usb', 'multi');
+  const log = (await g.s.bridge.log()).filter((e) => e.api === 'usb');
+  eq(log.filter((e) => e.op === 'requestDevice').map((e) => e.options), [{ filters: [{ vendorId: 0x16C0 }] }], 'device chooser filter');
+  const order = log.map((e) => e.op + (e.number !== undefined ? ':' + e.number : ''));
+  const at = (op) => order.indexOf(op);
+  ok(at('open') >= 0 && at('open') < at('claimInterface:0') && at('claimInterface:0') < at('claimInterface:1'), 'claim order was ' + order.filter((o) => /open|claim/.test(o)).join(' '));
+  ok(at('claimInterface:1') < at('controlTransferOut') && at('controlTransferOut') < at('transferIn'), 'line settings must come after claiming and before reading: ' + order.slice(0, 12).join(' '));
+  const ctl = log.filter((e) => e.op === 'controlTransferOut');
+  const coding = ctl.filter((e) => e.setup.request === 0x20);
+  eq(coding.length, 1, 'SET_LINE_CODING sent once');
+  eq(coding[0].setup, { requestType: 'class', recipient: 'interface', request: 0x20, value: 0, index: 0 }, 'SET_LINE_CODING setup');
+  eq(coding[0].bytes, [0x00, 0xC2, 0x01, 0x00, 0, 0, 8], 'SET_LINE_CODING payload (115200 8N1)');
+  for (const e of coding) ok(Buffer.from(e.bytes).readUInt32LE(0) !== 134, '134 baud was sent');
+  const lines = ctl.filter((e) => e.setup.request === 0x22);
+  eq(lines.map((e) => [e.setup.value, e.setup.index, e.setup.recipient]), [[3, 0, 'interface'], [0, 0, 'interface']], 'SET_CONTROL_LINE_STATE: DTR+RTS up on connect, down on disconnect');
+  const first = log.find((e) => e.op === 'transferIn');
+  eq([first.endpointNumber, first.length % 512], [4, 0], 'reads come from the bulk IN endpoint in whole packets');
+  ok(log.filter((e) => e.op === 'transferOut').every((e) => e.endpointNumber === 3 && e.bytes.length === 1), 'writes go to the bulk OUT endpoint one key at a time');
+  eq(order.filter((o) => o.startsWith('releaseInterface')), ['releaseInterface:1', 'releaseInterface:0'], 'interfaces released on disconnect');
+});
+
+test('what the page shows agrees with the log: sessions, extremes, alarms, PDM event, last moments', async () => {
+  const st = await stockGrab();
+  const s = await session(null, {});
+  const r = await openFile(s, st.txt.name, st.txt.bytes);
+  eq([r.level, r.csv, r.image], ['good', 'verified', 'verified'], 'verdict of the reopened capture');
+  const a = ref.analyse(st.csv.bytes);
+  eq(+r.sessions, a.sessions.length, 'session count');
+  eq(a.sessions.length, 3, 'the test log has three sessions');
+  has(r.tiles, String(a.rows.length), 'record count tile');
+  has(r.tiles, a.rows[0][2] + ' to ' + a.rows[a.rows.length - 1][2], 'clock span tile');
+  ok(/behind|ahead|the same/.test(r.tiles), 'gauge-against-phone clock tile: ' + r.tiles);
+
+  const cards = await s.page.evaluate(() => Array.from(document.querySelectorAll('#sessions article.session')).map((el) => ({
+    k: +el.dataset.session, n: +el.dataset.records, first: el.dataset.first, last: el.dataset.last,
+    stats: Object.fromEntries(Array.from(el.querySelectorAll('[data-stat]')).map((d) => [d.dataset.stat, d.dataset.value])),
+    alarms: Array.from(el.querySelectorAll('[data-alarm]')).map((d) => d.dataset.alarm + '/' + d.dataset.sev),
+    text: el.innerText
+  })));
+  eq(cards.map((c) => c.k), [2, 1, 0], 'sessions listed newest first');
+  for (const c of cards) {
+    const want = a.sessions[c.k];
+    eq([c.n, c.first, c.last], [want.n, want.first, want.last], 'session ' + want.id + ' size and times');
+    eq(c.stats, { maxRpm: String(want.maxRpm), minOilRunning: String(want.minOilRunning), maxClt: String(want.maxClt), maxOilT: String(want.maxOilT), minBatt: String(want.minBatt) }, 'session ' + want.id + ' extremes');
+    eq(c.alarms.map((x) => x.split('/')[0]).sort(), Array.from(want.alarms).sort(), 'session ' + want.id + ' alarms');
+    for (const ev of want.events) has(c.text, ev.split(',')[1] + ' A', 'session ' + want.id + ' PDM event');
+  }
+  ok(cards[0].alarms.includes('OIL LOW/red'), 'OIL LOW should be shown as a red alarm: ' + cards[0].alarms);
+  has(cards[0].text, 'PDM-E PUMP: tripped (38 A)', 'the PDM event in words');
+
+  // the last moments: the final records, newest last
+  const last = await s.page.evaluate(() => Array.from(document.querySelectorAll('#lastWrap tr.rec')).map((tr) => Array.from(tr.cells).map((c) => c.innerText.replace(/\s+/g, ' ').trim())));
+  eq(last.length, Math.min(25, a.rows.length), 'rows in the last-moments table');
+  const tail = a.rows.slice(-last.length);
+  last.forEach((cells, i) => {
+    const row = tail[i];
+    has(cells[0], row[a.col('time')], 'last-moments time, row ' + i);
+    has(cells[0], '#' + row[0], 'last-moments record number, row ' + i);
+    eq(cells[2].replace(/,/g, ''), row[a.col('rpm')], 'last-moments rpm, row ' + i);
+    eq(cells[3], row[a.col('oil_psi')], 'last-moments oil pressure, row ' + i);
+  });
+  has(last[last.length - 1][0], 'last record', 'the newest record is marked');
+  has(last[last.length - 1][1], 'OIL LOW', 'alarms in the last record');
+
+  // the timeline: every alarm that appears has an "on at" entry, and the PDM event is there
+  const line = await s.page.evaluate(() => Array.from(document.querySelectorAll('#timeline li')).map((li) => ({ kind: li.dataset.kind, name: li.dataset.name, text: li.innerText })));
+  for (const sess of a.sessions) for (const name of sess.alarms) ok(line.some((e) => e.kind === 'alarm' && e.name === name), 'no timeline entry for ' + name);
+  ok(line.some((e) => e.kind === 'event' && e.name === 'PDME:PUMP:TRP'), 'no timeline entry for the PDM event');
+  ok(line.some((e) => /still on when this session's log stops/.test(e.text)), 'an alarm that is on in the last record must say so');
+  ok(line.some((e) => /on at \d\d:\d\d:\d\d, last seen \d\d:\d\d:\d\d/.test(e.text)), 'an alarm that went off again must say when');
+  eq(s.errors, [], 'script errors');
+});
+
+test('charts: six traces on one time axis, a value at any touched point, keyboard, and the same numbers as a table', async () => {
+  const st = await stockGrab();
+  const s = await session(null, {});
+  await openFile(s, st.txt.name, st.txt.bytes);
+  const a = ref.analyse(st.csv.bytes);
+  const page = s.page;
+  const info = await page.evaluate(() => ({
+    picked: document.getElementById('sessPick').value,
+    options: document.getElementById('sessPick').options.length,
+    panels: Array.from(document.querySelectorAll('#charts figure.panel')).map((f) => ({
+      title: f.querySelector('.ptitle').textContent, lines: f.querySelectorAll('path.ln').length, refs: f.querySelectorAll('path.ref').length,
+      washes: f.querySelectorAll('rect.wred, rect.wyellow, rect.wgrey').length, cols: Array.from(f.querySelectorAll('[data-col]')).map((b) => b.dataset.col)
+    })),
+    note: document.getElementById('chartNote').textContent
+  }));
+  eq([info.picked, info.options], ['2', 3], 'the last session is shown first');
+  eq(info.panels.map((p) => p.title), ['Alarms and PDM events', 'Engine speed · rpm', 'Oil pressure · psi', 'Oil and coolant temperature · °C', 'Lambda against target', 'Battery voltage · V', 'Fuel level · %'], 'chart panels');
+  eq(info.panels.slice(1).map((p) => p.cols), [['rpm'], ['oil_psi'], ['oil_C', 'clt_C'], ['lambda', 'lambda_tgt'], ['batt_V'], ['fuel_sender', 'fuel_calc']], 'what each panel plots');
+  eq(info.panels.slice(1).map((p) => [p.lines, p.refs]), [[1, 0], [1, 0], [2, 0], [1, 1], [1, 0], [2, 0]], 'lines per panel (lambda target is a reference line)');
+  ok(info.panels.slice(1).every((p) => p.washes >= 1), 'alarm periods are marked in every panel');
+  has(info.note, 'gauge clock', 'x axis is the gauge clock when it was set');
+
+  // touch a point: the crosshair snaps to a record and every panel shows that record's values
+  const sess = a.sessions[2];
+  const plot = page.locator('#charts figure.panel svg').nth(2);
+  await plot.scrollIntoViewIfNeeded();
+  const box = await plot.boundingBox();
+  // the plot area starts 46 px in from the left of the drawing and stops 14 or 96 px short of its right edge
+  const right = box.width >= 560 ? 84 : 14;
+  await page.mouse.move(box.x + 46 + (box.width - 46 - right) * 0.4, box.y + box.height / 2);
+  const read = () => page.evaluate(() => ({
+    seq: document.getElementById('readout').dataset.seq, text: document.getElementById('readout').innerText,
+    values: Object.fromEntries(Array.from(document.querySelectorAll('#charts [data-col]')).map((b) => [b.dataset.col, b.textContent])),
+    cross: Array.from(document.querySelectorAll('#charts line.cross')).map((l) => l.getAttribute('visibility'))
+  }));
+  let now = await read();
+  const rowOf = (seq) => sess.rows.find((row) => row[0] === seq);
+  const check = (got, what) => {
+    const row = rowOf(got.seq);
+    ok(row, what + ': the readout names record ' + got.seq + ', which is not in the session shown');
+    has(got.text, row[a.col('time')], what + ': time in the readout');
+    for (const col of ['rpm', 'oil_psi', 'oil_C', 'clt_C', 'lambda_tgt', 'batt_V', 'fuel_sender', 'fuel_calc']) eq(got.values[col].replace(/,/g, ''), row[a.col(col)], what + ': ' + col);
+    eq(got.values.lambda, Number(row[a.col('lambda')]) === 0 ? '–' : row[a.col('lambda')], what + ': lambda (0.00 means no reading)');
+    ok(got.cross.every((v) => v === 'visible'), what + ': the crosshair should run through every panel');
+  };
+  check(now, 'pointer');
+  const middle = sess.rows.indexOf(rowOf(now.seq)) / sess.n;
+  ok(middle > 0.25 && middle < 0.55, 'the crosshair is not under the pointer: record at ' + middle.toFixed(2) + ' of the session for a pointer at 0.40 of the plot');
+
+  await page.focus('#charts');
+  await page.keyboard.press('End');
+  now = await read();
+  eq(now.seq, sess.rows[sess.n - 1][0], 'End goes to the last record');
+  check(now, 'End key');
+  has(now.text, 'OIL LOW', 'alarms up at the crosshair are named');
+  await page.keyboard.press('ArrowLeft');
+  eq((await read()).seq, sess.rows[sess.n - 2][0], 'ArrowLeft steps one record back');
+  await page.keyboard.press('Home');
+  eq((await read()).seq, sess.rows[0][0], 'Home goes to the first record');
+
+  // another session, by the picker
+  await page.selectOption('#sessPick', '0');
+  await page.focus('#charts');
+  await page.keyboard.press('End');
+  eq((await read()).seq, a.sessions[0].rows[a.sessions[0].n - 1][0], 'the picker changes the session the charts show');
+
+  // the table twin: all the numbers, loaded a screenful at a time
+  await page.click('#btnChartTable');
+  const shown = await page.evaluate(() => ({ rows: document.querySelectorAll('#fullTable tbody tr').length, pick: document.getElementById('tablePick').value, head: Array.from(document.querySelectorAll('#fullTable thead th')).map((th) => th.textContent) }));
+  eq(shown.pick, '0', 'the table opens on the session the charts show');
+  eq(shown.head, a.header, 'table columns');
+  eq(shown.rows, Math.min(150, a.sessions[0].n), 'rows drawn at first');
+  const firstRow = await page.evaluate(() => Array.from(document.querySelector('#fullTable tbody tr').cells).map((c) => c.textContent));
+  eq(firstRow, a.sessions[0].rows[0].map((c) => (c === '' ? '–' : c)), 'first table row (empty cells shown as a dash, not as zero)');
+  eq(s.errors, [], 'script errors');
+});
+
+test('clock unset: no times, record numbers along the charts, and the capture says so', async () => {
+  const gauge = new SimGauge({ image: image('unset'), steps: ['clock:unset'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  has((await state(s.page)).facts, 'Its clock is not set', 'what the page says after connecting');
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image], ['good', 'verified', 'verified'], 'verdict');
+  has(r.tiles, 'not set', 'clock tile');
+  const txt = await saved(s, '.txt'), csv = await saved(s, '.csv');
+  const cap = splitCapture(txt.bytes);
+  eq([cap.host.gauge_clock, cap.host.gauge_minus_host_s], ['unset', undefined], '#HOST clock line');
+  const a = ref.analyse(csv.bytes);
+  ok(a.rows.length > 20 && a.rows.every((row) => row[a.col('time')] === ''), 'the test log should have empty time cells');
+  has(await s.page.evaluate(() => document.getElementById('chartNote').textContent), 'record number', 'x axis falls back to the record number');
+  const last = await s.page.evaluate(() => document.querySelector('#lastWrap tr.rec.last th').innerText);
+  has(last, '#' + a.rows[a.rows.length - 1][0], 'records are named by number when there is no time');
+  has(await s.page.evaluate(() => document.getElementById('sessions').innerText), 'gauge clock not set', 'session card');
+  await rules(s);
+});
+
+test('empty log: rows=0 is a verified, empty log - not an error', async () => {
+  const gauge = new SimGauge({ image: image('blank'), steps: ['clock:07:00:00'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  has((await state(s.page)).facts, 'It holds 0 records', 'what the page says after connecting');
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.rows], ['good', 'verified', 'verified', '0'], 'verdict');
+  has(r.verdict, 'The log is empty', 'verdict in words');
+  const csv = await saved(s, '.csv');
+  const truth = ref.dumps(s.bridge.pageBytes());
+  eq([truth.csv[0].begin.rows, truth.csv[0].end.rows, truth.csv[0].end.crc32], ['0', '0', '6E2E7251'], 'what the gauge sent for an empty log');
+  sameBytes(csv.bytes, truth.csv[0].bytes, 'saved .csv is the header line alone');
+  eq(await s.page.evaluate(() => ['tiles', 'lastSec', 'sessSec', 'timeSec', 'chartSec', 'tableSec'].map((id) => document.getElementById(id).hidden)), [true, true, true, true, true, true], 'nothing to chart, so no empty charts');
+  await rules(s);
+});
+
+test('wrapped ring: 3251 records in a sane time, and the page stays light', async () => {
+  const gauge = new SimGauge({ image: image('wrapped'), steps: ['clock:11:00:00'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  const took = await grab(s, 90000);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.rows, r.logTries, r.imageTries], ['good', 'verified', 'verified', '3251', '1', '1'], 'verdict');
+  ok(took < 30000, 'the grab took ' + took + ' ms');
+  has(r.verdict, 'memory is full', 'the page says the ring has gone round');
+  const csv = await saved(s, '.csv');
+  sameBytes(csv.bytes, ref.dumps(s.bridge.pageBytes()).csv[0].bytes, 'saved .csv against the gauge\'s CSV payload');
+  const page = s.page;
+  const dom = await page.evaluate(() => ({ all: document.querySelectorAll('*').length, last: document.querySelectorAll('#lastWrap tr.rec').length, timeline: document.querySelectorAll('#timeline li').length }));
+  ok(dom.all < 6000, 'the page built ' + dom.all + ' elements for the summary');
+  eq(dom.last, 25, 'last-moments rows');
+  // the full table: a screenful at first, more as it is scrolled, never all 3251 at once up front
+  const t0 = Date.now();
+  await page.click('#tableBox > summary');
+  await page.waitForSelector('#fullTable tbody tr');
+  const opened = Date.now() - t0;
+  const first = await page.evaluate(() => document.querySelectorAll('#fullTable tbody tr').length);
+  ok(first >= 100 && first <= 300, 'rows drawn on opening the table: ' + first);
+  ok(opened < 3000, 'opening the table took ' + opened + ' ms');
+  await page.evaluate(() => { const w = document.getElementById('tableWrap'); w.scrollTop = w.scrollHeight; });
+  await page.waitForFunction((n) => document.querySelectorAll('#fullTable tbody tr').length > n, first, { timeout: 5000 });
+  await page.check('#tableNewest');
+  const top = await page.evaluate(() => document.querySelector('#fullTable tbody tr th').textContent);
+  const a = ref.analyse(csv.bytes);
+  eq(top, a.rows[a.rows.length - 1][0], '"Newest first" puts the last record on top');
+  eq(await page.evaluate(() => document.querySelectorAll('#fullTable tbody tr').length), 150, 'changing the order starts a fresh screenful');
+  await rules(s);
+});
+
+test('a byte damaged in transit: the page notices, asks again by itself, and ends up verified', async () => {
+  const img = image('multi');
+  const gauge = new SimGauge({ image: img, steps: ['clock:14:20:00'] });
+  const hits = [];
+  const flip = (line, from) => {             // change one digit after 'from' into another digit: nothing but a checksum can tell
+    const out = Buffer.from(line);
+    for (let i = from; i < out.length; i++) if (out[i] >= 0x30 && out[i] <= 0x39) { out[i] = out[i] === 0x37 ? 0x31 : 0x37; return out; }
+    return out;
+  };
+  const tamper = (line, ctx) => {
+    if (ctx.block === 'csv' && ctx.nth === 1 && ctx.index === 40) { hits.push('csv'); return flip(line, 12); }
+    if (ctx.block === 'raw' && ctx.nth === 1 && ctx.index === 1000) { hits.push('raw1'); return flip(line, 8); }
+    if (ctx.block === 'raw' && ctx.nth === 2 && ctx.index === 2000) { hits.push('raw2'); return flip(line, 8); }
+    return line;
+  };
+  const s = await session(gauge, { fake: {}, tamper });
+  await connect(s);
+  await grab(s);
+  const r = await result(s.page);
+  eq(hits, ['csv', 'raw1', 'raw2'], 'damage done in transit');
+  eq([r.level, r.csv, r.image, r.label], ['good', 'verified', 'verified', 'VERIFIED'], 'verdict');
+  eq([r.logTries, r.imageTries], ['2', '2'], 'tries (CSV: one damaged, one clean; image: two damaged copies that complete each other)');
+  has(r.verdict, 'put together from more than one try', 'a merged chip image is called that');
+  eq(s.bridge.keyString().replace(/^i+/, 'i'), 'illrr', 'keys sent');
+  const csv = await saved(s, '.csv'), bin = await saved(s, '.bin'), txt = await saved(s, '.txt');
+  const clean = ref.dumps(s.bridge.gaugeBytes());         // what the gauge sent, before the damage
+  sameBytes(csv.bytes, clean.csv[1].bytes, 'saved .csv against the gauge\'s CSV payload');
+  sameBytes(bin.bytes, fs.readFileSync(img), 'saved .bin against the chip image');
+  const seen = ref.dumps(splitCapture(txt.bytes).transcript);
+  eq([seen.csv.map((c) => c.good), seen.raw.map((x) => x.good)], [[false, true], [false, false]], 'the capture keeps the damaged copies as they arrived');
+  // reopened later, the capture gives the same answer
+  const again = await openFile(s, txt.name, txt.bytes);
+  eq([again.level, again.csv, again.image], ['good', 'verified', 'verified'], 'verdict when the capture is reopened');
+  await rules(s);
+});
+
+test('damage that will not go away: three tries, then the page says DAMAGED and does not pass it off as a log', async () => {
+  const gauge = new SimGauge({ image: image('unset'), steps: ['clock:14:20:00'] });
+  const tamper = (line, ctx) => {
+    if (ctx.block !== 'csv' || ctx.index !== 5) return line;
+    const out = Buffer.from(line);
+    out[out.length - 4] ^= 0x01;
+    return out;
+  };
+  const s = await session(gauge, { fake: {}, tamper });
+  await connect(s);
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.logTries, r.imageTries, r.result], ['bad', 'damaged', 'verified', '3', '1', 'log-failed'], 'verdict');
+  has(r.label, 'DAMAGED', 'the label');
+  has(r.verdict, 'checksum does not match', 'the reason, in words');
+  has(await s.page.evaluate(() => document.getElementById('lastH').textContent), 'last records that arrived', 'the last-moments heading no longer claims to be the end of the log');
+  eq(s.bridge.keyString().replace(/^i+/, 'i'), 'illlr', 'keys sent: three tries at the log, and the chip image still taken');
+  has(r.verdict, 'chip image', 'the chip image is still there');
+  await rules(s);
+});
+
+test('reader stall: the gauge gives up (status=stalled), the page asks again and gets it', async () => {
+  const gauge = new SimGauge({ image: image('wrapped'), steps: ['clock:11:00:00'], speed: 5 });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  // the moment the first CSV dump starts, the "phone" stops taking data for long enough that the gauge gives up
+  let stalled = false;
+  const watch = gauge.onData;
+  gauge.onData = (bytes) => {
+    watch(bytes);
+    if (!stalled && bytes.includes('#BBX CSV BEGIN')) { stalled = true; s.bridge.stall(2500); }
+  };
+  await grab(s, 90000);
+  ok(stalled, 'the test never stalled the reader');
+  const r = await result(s.page);
+  const seen = ref.dumps(s.bridge.pageBytes());
+  eq(seen.csv.map((c) => c.end && c.end.status), ['stalled', 'ok'], 'how the gauge ended each CSV dump');
+  ok(+seen.csv[0].end.rows < 3251, 'the stalled dump should be short');
+  eq([r.level, r.csv, r.image, r.rows, r.logTries], ['good', 'verified', 'verified', '3251', '2'], 'verdict');
+  await rules(s);
+});
+
+test('serial: gauge unplugged in the middle of the log - what arrived is kept and called incomplete', async () => {
+  const gauge = new SimGauge({ image: image('wrapped'), steps: ['clock:11:00:00'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  let seen = 0, pulled = false;
+  const watch = gauge.onData;
+  gauge.onData = (bytes) => {
+    watch(bytes);
+    if (bytes.includes('#BBX CSV BEGIN')) seen = 1;
+    if (seen && !pulled && (seen += bytes.length) > 60000) { pulled = true; s.bridge.unplug().then(() => gauge.kill()); }
+  };
+  await grab(s);
+  ok(pulled, 'the test never pulled the cable');
+  const st = await state(s.page);
+  eq(st.state, 'idle', 'the page goes back to "not connected"');
+  has(st.status, 'unplugged', 'status line');
+  has(st.advice, 'Plug it in again', 'advice');
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.result], ['bad', 'damaged', 'none', 'unplugged'], 'verdict');
+  has(r.verdict, 'unplugged', 'verdict in words');
+  has(r.verdict, 'it stops before its end line', 'verdict in words');
+  ok(+r.rows > 50 && +r.rows < 3251, 'rows that arrived before the cable came out: ' + r.rows);
+  eq(await s.page.evaluate(() => document.querySelectorAll('#keptList li').length), 1, 'the partial capture is kept');
+  ok(await s.page.isVisible('#btnConnect') && !(await s.page.isVisible('#btnGrab')), 'Connect is offered again');
+  const log = await s.bridge.log();
+  eq(log.filter((e) => e.op === 'close').map((e) => [e.readableLocked, e.writableLocked]), [[false, false]], 'the dead port is closed with its streams released');
+  eq(s.errors, [], 'script errors');
+  eq(s.bridge.faults, [], 'rules of the wire');
+});
+
+test('usb: gauge unplugged during the chip image - the verified log stands, the image is called incomplete; plug in, one tap, grab again', async () => {
+  const img = image('multi');
+  const gauge = new SimGauge({ image: img, steps: ['clock:14:20:00'] });
+  const s = await session(gauge, { fake: {}, context: { userAgent: ANDROID_UA } });
+  eq(await s.page.isChecked('#optUsb'), true, 'an Android phone starts on USB');
+  await connect(s);
+  let seen = 0, pulled = false;
+  const watch = gauge.onData;
+  gauge.onData = (bytes) => {
+    watch(bytes);
+    if (bytes.includes('#BBX RAW BEGIN')) seen = 1;
+    if (seen && !pulled && (seen += bytes.length) > 80000) { pulled = true; s.bridge.unplug().then(() => gauge.kill()); }
+  };
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.result, r.label], ['warn', 'verified', 'partial', 'unplugged', 'VERIFIED, WITH A WARNING'], 'verdict');
+  has(r.verdict, 'chip image is NOT complete', 'verdict in words');
+  has(r.saveText, 'NOT verified', 'the .bin button says what it is');
+  eq((await state(s.page)).state, 'idle', 'not connected any more');
+  eq(await s.page.isVisible('#btnChoose'), false, 'no one-tap reconnect while the gauge is unplugged');
+
+  // back in: the browser still knows the gauge, so Connect goes straight to it without the chooser
+  const gauge2 = new SimGauge({ image: img, steps: ['clock:14:25:00'] }).start();
+  gauge2.started = true;
+  s.gauge = gauge2;
+  open.push({ gauge: gauge2, context: { close: async () => {} } });
+  s.bridge.setGauge(gauge2);
+  await s.bridge.plug();
+  await s.page.waitForSelector('#btnChoose:not([hidden])', { timeout: 5000 });
+  const before = (await s.bridge.log()).filter((e) => e.op === 'requestDevice').length;
+  await connect(s);
+  eq((await s.bridge.log()).filter((e) => e.op === 'requestDevice').length, before, 'reconnecting to a known gauge must not open the chooser');
+  await grab(s);
+  const r2 = await result(s.page);
+  eq([r2.level, r2.csv, r2.image], ['good', 'verified', 'verified'], 'verdict of the second grab');
+  eq(await s.page.evaluate(() => document.querySelectorAll('#keptList li').length), 2, 'both captures are kept');
+  const log = (await s.bridge.log()).filter((e) => e.api === 'usb');
+  const claims = log.filter((e) => e.op === 'claimInterface').map((e) => e.number);
+  eq(claims, [0, 1, 0, 1], 'claim order, both times');
+  eq(s.errors, [], 'script errors');
+  eq(s.bridge.faults, [], 'rules of the wire');
+  eq((await s.bridge.log()).filter((e) => e.api === 'rig'), [], 'things a real browser would have refused');
+});
+
+test('old firmware: recognised by its help text, log rebuilt from the rows, clearly UNVERIFIED', async () => {
+  const gauge = new LegacyGauge();
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  const st = await state(s.page);
+  eq(st.proto, 'old', 'firmware dialect');
+  has(st.facts, 'older firmware', 'what the page says after connecting');
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.old, r.rows, r.sessions, r.label], ['warn', 'unverified', 'none', '1', '61', '2', 'UNVERIFIED (old firmware)'], 'verdict');
+  has(r.verdict, 'without a checksum', 'verdict in words');
+  for (const line of ['OK: the gauge announced 61 records, 61 arrived', 'OK: the record numbers run on without a gap', 'OK: every row has all 28 fields', 'OK: the dump reached its end line']) has(r.verdict, line, 'sanity checks');
+  eq(r.saves, ['all', '.txt', '.csv'], 'no chip image from old firmware');
+  eq(gauge.keys.replace(/^i+/, 'i'), 'il', 'keys sent: never r, never anything else');
+  // the saved CSV: the fixture's rows, in today's column format
+  const csv = await saved(s, '.csv');
+  const fixture = fs.readFileSync(path.join(FIXTURES, 'legacy_capture.txt'), 'latin1').split('\n').map((l) => l.replace(/\r$/, ''));
+  const rows = fixture.filter((l) => /^\d+,\d+,/.test(l));
+  eq(rows.length, 61, 'rows in the fixture');
+  const lines = csv.bytes.toString('latin1').split('\n');
+  eq(lines.length, 63, 'lines in the saved CSV (header, 61 rows, final newline)');
+  eq(lines[0], fixture.find((l) => l.startsWith('seq,session,time')), 'header');
+  rows.forEach((row, i) => {
+    const want = row.split(','), got = lines[i + 1].split(',');
+    eq(got.length, 28, 'fields in row ' + (i + 1));
+    want[2] = want[2] === '--:--:--' ? '' : want[2];
+    want[25] = String(parseInt(want[25], 16));
+    want[26] = '0x' + want[26];
+    eq(got, want, 'row ' + (i + 1));
+  });
+  // read like any other log
+  const page = s.page;
+  const text = await page.evaluate(() => document.getElementById('sessions').innerText + '\n' + document.getElementById('timeline').innerText);
+  has(text, 'PDM-E PUMP: tripped (38 A)', 'PDM events');
+  has(text, 'PDM-L HIBM: fault (9 A)', 'PDM events');
+  has(text, 'gauge clock not set', 'the session logged without a clock');
+  has(text, 'OIL LOW', 'alarms');
+  const chips = await page.evaluate(() => Array.from(document.querySelectorAll('#sessions [data-alarm]')).map((d) => d.dataset.alarm + '/' + d.dataset.sev));
+  ok(chips.includes('OIL LOW/red') && chips.includes('CLT HOT/yellow'), 'alarm colours come from the mask, not the name: ' + chips);
+  const cap = splitCapture((await saved(s, '.txt')).bytes);
+  ok(Buffer.concat(s.bridge.toPage).indexOf(cap.transcript) >= 0, 'the capture is not the gauge\'s bytes verbatim');
+  await rules(s);
+});
+
+test('old firmware that loses a row: asked again by itself; if rows stay missing it says INCOMPLETE', async () => {
+  const drop = (lines, attempt) => (attempt === 1 ? lines.filter((l) => !l.toString('latin1').startsWith('17,')) : lines);
+  let s = await session(new LegacyGauge({ mangle: drop }), { fake: {} });
+  await connect(s);
+  await grab(s);
+  let r = await result(s.page);
+  eq([r.level, r.csv, r.rows, r.logTries, r.label], ['warn', 'unverified', '61', '2', 'UNVERIFIED (old firmware)'], 'verdict after a retry');
+  await rules(s);
+  await teardown();
+
+  s = await session(new LegacyGauge({ mangle: (lines) => lines.filter((l) => !l.toString('latin1').startsWith('17,')) }), { fake: {} });
+  await connect(s);
+  await grab(s);
+  r = await result(s.page);
+  eq([r.level, r.csv, r.rows, r.logTries, r.result], ['bad', 'damaged', '60', '3', 'log-failed'], 'verdict when every try is short');
+  has(r.label, 'UNVERIFIED AND INCOMPLETE', 'the label');
+  has(r.verdict, 'FAILED: the gauge announced 61 records, 60 arrived', 'what failed');
+  has(r.verdict, 'FAILED: the record numbers jump in 1 place', 'what failed');
+  await rules(s);
+});
+
+test('no answer: the page says what to check - 12 V, the cable, another program', async () => {
+  const s = await session(new ScriptedGauge({}), { fake: {} });
+  await s.page.click('#btnConnect');
+  await s.page.waitForSelector('#advice:not([hidden])', { timeout: 15000 });
+  const st = await state(s.page);
+  eq(st.state, 'idle', 'state');
+  has(st.status, 'did not answer', 'status');
+  for (const word of ['12 V', 'cable', 'another program']) has(st.advice, word, 'advice');
+  eq(s.gauge.keys, 'iii', 'three polite tries, nothing else');
+  const log = await s.bridge.log();
+  eq(log.filter((e) => e.op === 'close').length, 1, 'the port is closed again');
+  await rules(s);
+});
+
+test('a gauge that talks but never answers: said differently from a dead one', async () => {
+  const s = await session(new ScriptedGauge({ boot: '[ECU ] OK      rpm=0\n', chatter: '[FRAM] idle log 61/3251 s3 seq=62\n' }), { fake: {} });
+  await s.page.click('#btnConnect');
+  await s.page.waitForSelector('#advice:not([hidden])', { timeout: 15000 });
+  has((await state(s.page)).advice, 'is sending, but it did not answer', 'advice');
+  await rules(s);
+});
+
+test('no FRAM: present=0 / mounted=0 is reported as "no memory chip", and Grab is not offered', async () => {
+  const info = '#BBX INFO proto=1 layout=4 recsize=40 capacity=3251 chip=131072 present=0 mounted=0 records=0 nextseq=1 nextidx=0 session=1 logging=0 rtc=unset uptime=7\n';
+  const s = await session(new ScriptedGauge({ answers: { i: info, l: 'FRAM: not available\r\n', r: 'FRAM: not available\r\n' } }), { fake: {} });
+  await connect(s);
+  const st = await state(s.page);
+  has(st.facts, 'no working memory chip (FRAM)', 'what the page says');
+  has(st.status, 'no memory chip', 'status');
+  eq(await s.page.isDisabled('#btnGrab'), true, 'Grab is disabled');
+  eq(s.gauge.keys, 'i', 'keys sent');
+  await rules(s);
+});
+
+test('old firmware with no FRAM ("FRAM: not available"): reported, nothing grabbed', async () => {
+  const s = await session(new ScriptedGauge({ answers: { i: 'FRAM: not available\r\n' } }), { fake: {} });
+  await connect(s);
+  const st = await state(s.page);
+  eq(st.proto, 'old', 'dialect');
+  has(st.facts, 'no working memory chip', 'what the page says');
+  eq(await s.page.isDisabled('#btnGrab'), true, 'Grab is disabled');
+  await rules(s);
+});
+
+test('history broken by a damaged record: INFO records > CSV rows is a warning that points at the chip image', async () => {
+  // a gauge that counts 61 records but can only walk back over 12 of them
+  const st = await stockGrab();
+  const a = ref.analyse(st.csv.bytes);
+  const payload = Buffer.from(a.header.join(',') + '\n' + a.rows.slice(-12).map((row) => row.join(',') + '\n').join(''), 'latin1');
+  const hex = (n) => ('0000000' + n.toString(16).toUpperCase()).slice(-8);
+  const info = '#BBX INFO proto=1 layout=4 recsize=40 capacity=3251 chip=131072 present=1 mounted=1 records=61 nextseq=900 nextidx=61 session=3 logging=0 rtc=12:00:00 uptime=7\n';
+  const dump = 'log: scanning ring (send \'q\' to abort)...\r\nlog: 12 readable records, oldest first:\n#BBX CSV BEGIN rows=12\n' + payload.toString('latin1')
+    + '#BBX CSV END rows=12 crc32=' + hex(ref.crc32(payload)) + ' status=ok\nlog: dump done\n';
+  const image = Buffer.alloc(131072, 0xA5);
+  let raw = 'raw: the whole chip as hex, 4096 lines (send \'q\' to abort)\n#BBX RAW BEGIN size=131072 line=32\n';
+  for (let addr = 0; addr < image.length; addr += 32) {
+    const bytes = image.subarray(addr, addr + 32);
+    const crc = ref.crc16(Buffer.concat([Buffer.from([(addr >> 16) & 255, (addr >> 8) & 255, addr & 255]), bytes]));
+    raw += ('0000' + addr.toString(16).toUpperCase()).slice(-5) + ':' + bytes.toString('hex').toUpperCase() + ':' + ('000' + crc.toString(16).toUpperCase()).slice(-4) + '\n';
+  }
+  raw += '#BBX RAW END lines=4096 crc32=' + hex(ref.crc32(image)) + ' status=ok\nraw: dump done\n';
+  const s = await session(new ScriptedGauge({ answers: { i: info, l: dump, r: raw } }), { fake: {} });
+  await connect(s);
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.rows, r.label], ['warn', 'verified', 'verified', '12', 'VERIFIED, WITH A WARNING'], 'verdict');
+  has(r.verdict, 'holds 61 records but only 12 can be read in order', 'the warning');
+  has(r.verdict, 'tools/blackbox.py decode', 'where the rest is');
+  sameBytes((await saved(s, '.bin')).bytes, image, 'saved .bin');
+  await rules(s);
+});
+
+test('the END line is lost while the gauge keeps talking: noticed in seconds, asked again, verified', async () => {
+  // The gauge's once-a-second status text does not stop when a dump goes wrong. Bytes arriving are not progress.
+  const gauge = new SimGauge({ image: image('multi'), steps: ['clock:14:20:00'] });
+  const lost = [];
+  const tamper = (line, ctx) => {
+    for (const kind of ['CSV', 'RAW']) {
+      if (ctx.text.includes('#BBX ' + kind + ' END') && !lost.includes(kind)) { lost.push(kind); return null; }
+    }
+    return line;
+  };
+  const s = await session(gauge, { fake: {}, tamper });
+  await connect(s);
+  const took = await grab(s, 90000);
+  eq(lost, ['CSV', 'RAW'], 'END lines lost in transit');
+  ok(/\[\w+\]/.test(s.bridge.pageBytes().toString('latin1')), 'the gauge\'s status text was not running: this test proves nothing without it');
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.logTries, r.imageTries], ['good', 'verified', 'verified', '2', '2'], 'verdict');
+  ok(took < 45000, 'the grab took ' + took + ' ms: the page waited on a dump that was never going to end');
+  eq(s.bridge.keyString().replace(/^i+/, 'i'), 'ilqlrqr', 'keys sent');
+  await rules(s);
+});
+
+test('a key is lost on the way to the gauge: not waited on, sent again', async () => {
+  const gauge = new SimGauge({ image: image('multi'), steps: ['clock:14:20:00'] });
+  const seen = { l: 0, r: 0 };
+  const s = await session(gauge, { fake: {}, dropKey: (key) => key in seen && ++seen[key] === 1 });
+  await connect(s);
+  const took = await grab(s, 90000);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.logTries, r.imageTries], ['good', 'verified', 'verified', '2', '2'], 'verdict');
+  ok(took < 30000, 'the grab took ' + took + ' ms for two lost keys');
+  eq(s.bridge.keys.filter((k) => k.lost).map((k) => k.key), ['l', 'r'], 'keys lost');
+  await rules(s);
+});
+
+test('the last moments are where the engine last turned, not where the log ends', async () => {
+  const gauge = new SimGauge({ image: image('stopped'), steps: ['clock:17:10:00'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image], ['good', 'verified', 'verified'], 'verdict');
+  const a = ref.analyse((await saved(s, '.csv')).bytes);
+  const rpm = a.col('rpm');
+  let stop = -1;
+  a.rows.forEach((row, i) => { if (+row[rpm] > 0) stop = i; });
+  ok(stop > 30 && stop < a.rows.length - 20, 'the test log should end with a long stretch of engine-off records: ' + stop + ' of ' + a.rows.length);
+  eq(a.sessions.length, 2, 'sessions in the test log');
+  const last = await s.page.evaluate(() => ({
+    title: document.getElementById('lastH').textContent, note: document.getElementById('lastNote').textContent,
+    rows: Array.from(document.querySelectorAll('#lastWrap tr.rec')).map((tr) => ({ seq: tr.dataset.seq, bold: tr.classList.contains('last'), head: tr.cells[0].innerText.replace(/\s+/g, ' ') })),
+    asides: Array.from(document.querySelectorAll('#lastWrap tr.brk')).map((tr) => tr.innerText)
+  }));
+  eq(last.title, 'The last moments with the engine turning', 'heading');
+  eq(last.rows.map((x) => x.seq), a.rows.slice(stop + 1 - 25, stop + 4).map((row) => row[0]), 'records shown: 25 up to the engine\'s last turn and 3 after');
+  const marked = last.rows.filter((x) => x.bold);
+  eq(marked.map((x) => x.seq), [a.rows[stop][0]], 'the row that is marked');
+  has(marked[0].head, 'engine last turning', 'its label');
+  const rest = a.rows.length - (stop + 4), later = a.sessions[1].n;
+  has(last.note, 'The engine last turns in #' + a.rows[stop][0] + ' at ' + a.rows[stop][2], 'the note says where');
+  has(last.note, 'Then ' + rest + ' more records with the engine stopped: ' + (rest - later) + ' in the same session; ' + later + ' in 1 later session', 'the note accounts for the rest');
+  has(last.asides.join(' | '), rest + ' more records with the engine stopped', 'the table says that it is not the end');
+  // the newest session never has the engine turning, and its card says so... by its numbers
+  const card = await s.page.evaluate(() => document.querySelector('#sessions article.session').dataset.records);
+  eq(+card, later, 'the newest session is the bench power-up');
+  await rules(s);
+});
+
+// What tools/blackbox.py makes of a chip image: the yardstick for the page's own reading of it.
+function pythonImage(file) {
+  const code = 'import sys, json; sys.path.insert(0, "tools"); import blackbox; i = blackbox.Image(open(sys.argv[1], "rb").read()); '
+    + 'print(json.dumps({"seq": i.next_seq, "idx": i.next_idx, "session": i.ptr_session, "formats": i.format_count, "history": len(i.history), '
+    + '"tail": i.tail.seq if i.tail else None, "doubt": i.doubt.seq if i.doubt else None, '
+    + '"tailSecs": i.tail.secs if i.tail else None, "doubtSecs": i.doubt.secs if i.doubt else None}))';
+  const done = require('child_process').spawnSync('python3', ['-c', code, file], { cwd: REPO });
+  if (done.status !== 0) throw new Failure('python: ' + done.stderr);
+  return JSON.parse(done.stdout);
+}
+
+test('the record in the next slot: the page reads the chip image as tools/blackbox.py does', async () => {
+  const s = await session(null, {});
+  const want = { multi: [null, null], wrapped: [null, null], blank: [null, null], torn: ['tail', null], tornFormatted: ['tail', null], formatted: [null, null], oneThenFormat: [null, 'doubt'] };
+  for (const name of Object.keys(want)) {
+    const file = image(name), py = pythonImage(file);
+    const js = await s.page.evaluate((b64) => {
+      const k = window.blackbox.readImage(Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)));
+      return k && { seq: k.ptr.seq, idx: k.ptr.idx, session: k.ptr.session, formats: k.formats, history: k.history.length,
+        tail: k.tail ? k.tail.seq : null, doubt: k.doubt ? k.doubt.seq : null, tailSecs: k.tail ? k.tail.secs : null, doubtSecs: k.doubt ? k.doubt.secs : null };
+    }, fs.readFileSync(file).toString('base64'));
+    eq(js, py, name + ': the page against tools/blackbox.py');
+    eq([js.tail !== null ? 'tail' : null, js.doubt !== null ? 'doubt' : null], want[name], name + ': what is in the next slot');
+  }
+  // every pointer position of a damaged or foreign chip is tools/blackbox.py's business, not the page's
+  const junk = await s.page.evaluate(() => [window.blackbox.readImage(new Uint8Array(131072)), window.blackbox.readImage(new Uint8Array(1000)), window.blackbox.readImage(new Uint8Array(131072).fill(255))]);
+  eq(junk, [null, null, null], 'a chip with no readable header');
+  eq(s.errors, [], 'script errors');
+});
+
+test('power lost as a record was written: the page says there is one more record, and where to read it', async () => {
+  const gauge = new SimGauge({ image: image('torn'), steps: ['clock:12:30:00'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  await grab(s);
+  const r = await result(s.page);
+  const py = pythonImage(image('torn'));
+  eq([r.level, r.csv, r.image, r.label], ['warn', 'verified', 'verified', 'VERIFIED, WITH A WARNING'], 'verdict');
+  eq([r.beyond, +r.rows], ['tail:' + py.tail, py.history], 'the record the log does not show');
+  has(r.verdict, 'one record more than the log: #' + py.tail + ' at 12:00:', 'said in words');
+  has(r.verdict, 'tools/blackbox.py show', 'and where its readings can be read');
+  has(await s.page.evaluate(() => document.getElementById('lastWrap').innerText), 'One more record, #' + py.tail, 'the last-moments table does not end as if nothing followed');
+  // the capture says the same when it is opened again - and so does tools/blackbox.py, which also prints the record
+  const txt = await saved(s, '.txt');
+  const again = await openFile(s, txt.name, txt.bytes);
+  eq(again.beyond, 'tail:' + py.tail, 'the capture, reopened');
+  const file = path.join(TMP, 'torn-capture.txt');
+  fs.writeFileSync(file, txt.bytes);
+  const show = require('child_process').spawnSync('python3', [path.join(REPO, 'tools', 'blackbox.py'), 'show', file], { cwd: REPO });
+  eq(show.status, 0, 'tools/blackbox.py show on the page\'s capture: ' + show.stderr);
+  ok(new RegExp('^\\s*' + py.tail + '\\s', 'm').test(show.stdout.toString()), 'tools/blackbox.py show does not list record #' + py.tail);
+  await rules(s);
+
+  // after a format the same slot holds the old log's record of that number: that is NOT one more record
+  const g2 = new SimGauge({ image: image('formatted'), steps: ['clock:12:30:00'] });
+  const s2 = await session(g2, { fake: {} });
+  await connect(s2);
+  await grab(s2);
+  const r2 = await result(s2.page);
+  eq([r2.level, r2.csv, r2.image, r2.beyond], ['good', 'verified', 'verified', ''], 'a formatted chip, switched off normally');
+  await rules(s2);
+});
+
+test('device chooser: filtered to Teensy first; "show every device" when that finds nothing; cancel is not an error', async () => {
+  const gauge = new SimGauge({ image: image('unset'), steps: ['clock:14:20:00'] });
+  const s = await session(gauge, { fake: { chooser: 'needs-all' } });
+  await s.page.click('#btnConnect');
+  await s.page.waitForSelector('#btnShowAll', { timeout: 5000 });
+  let st = await state(s.page);
+  eq(st.state, 'idle', 'state after an empty chooser');
+  has(st.advice, 'No device was chosen', 'advice');
+  has(st.advice, '12 V', 'advice');
+  await s.page.click('#btnShowAll');
+  await waitState(s.page, 'connected');
+  eq(await s.page.isChecked('#chkAll'), true, 'the "show every device" box is now ticked');
+  let asked = (await s.bridge.log()).filter((e) => e.op === 'requestPort').map((e) => e.options);
+  eq(asked, [{ filters: [{ usbVendorId: 0x16C0 }] }, {}], 'chooser options, first and second time');
+  // the other transport, and its own way of saying "everything"
+  await s.page.click('#btnDisconnect');
+  await waitState(s.page, 'idle');
+  await s.page.click('#connOptions > summary');
+  await s.page.check('#optUsb');
+  await s.page.click('#btnConnect');
+  await waitState(s.page, 'connected');
+  asked = (await s.bridge.log()).filter((e) => e.op === 'requestDevice').map((e) => e.options);
+  eq(asked, [{ filters: [] }], 'WebUSB chooser with "show every device" ticked');
+  eq(s.bridge.opens, ['serial', 'usb'], 'transports used');
+  await rules(s);
+});
+
+test('the choice of transport is remembered; a known gauge reconnects with one tap', async () => {
+  const gauge = new SimGauge({ image: image('unset'), steps: ['clock:14:20:00'] });
+  const s = await session(gauge, { fake: { granted: true } });
+  eq([await s.page.isChecked('#optSerial'), await s.page.isChecked('#optUsb')], [true, false], 'a laptop starts on the serial port');
+  await s.page.waitForSelector('#btnChoose:not([hidden])');
+  await connect(s);
+  let log = await s.bridge.log();
+  eq(log.filter((e) => e.op === 'requestPort').length, 0, 'a gauge the browser already knows needs no chooser');
+  await s.page.click('#btnDisconnect');
+  await waitState(s.page, 'idle');
+  await s.page.click('#connOptions > summary');
+  await s.page.check('#optUsb');
+  await s.page.reload();
+  await s.page.waitForFunction(() => !!window.blackbox);
+  eq(await s.page.isChecked('#optUsb'), true, 'the transport chosen by hand survives a reload');
+  await s.page.click('#btnChoose');
+  await waitState(s.page, 'connected');
+  log = await s.bridge.log();
+  eq(log.filter((e) => e.op === 'requestDevice').length, 1, '"Choose another device" opens the chooser');
+  eq(s.bridge.opens, ['serial', 'usb'], 'transports used');
+  await rules(s);
+});
+
+test('Stop during a grab: one deliberate q, the gauge is left idle, and the next grab works', async () => {
+  const gauge = new SimGauge({ image: image('wrapped'), steps: ['clock:11:00:00'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  await s.page.click('#btnGrab');
+  await s.page.waitForFunction(() => /Reading the log: [1-9]/.test(document.getElementById('progText').textContent), null, { timeout: 20000 });
+  await s.page.click('#btnStop');
+  await waitState(s.page, 'connected');
+  let r = await result(s.page);
+  eq([r.result, r.level, r.csv], ['stopped', 'bad', 'damaged'], 'verdict of the stopped grab');
+  has(r.verdict, 'stopped', 'verdict in words');
+  eq(s.bridge.keyString().replace(/^i+/, 'i'), 'ilq', 'keys sent');
+  const dumps = ref.dumps(s.bridge.pageBytes());
+  eq(dumps.csv[0].end && dumps.csv[0].end.status, 'aborted', 'the gauge confirms the abort');
+  await grab(s, 90000);
+  r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.rows], ['good', 'verified', 'verified', '3251'], 'verdict of the next grab');
+  await rules(s);
+});
+
+test('kept on the device: stored the moment a grab succeeds, survives a reload, opens and deletes', async () => {
+  const gauge = new SimGauge({ image: image('unset'), steps: ['clock:14:20:00'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  await grab(s);
+  const r = await result(s.page);
+  const kept = () => s.page.evaluate(() => Array.from(document.querySelectorAll('#keptList li')).map((li) => li.innerText.replace(/\s+/g, ' ')));
+  let list = await kept();
+  eq(list.length, 1, 'kept captures');
+  has(list[0], r.name, 'kept under the name of its files');
+  has(list[0], 'VERIFIED', 'kept with its verdict');
+  await s.page.reload();
+  await s.page.waitForFunction(() => document.querySelectorAll('#keptList li').length === 1);
+  eq((await result(s.page)).hidden, true, 'nothing on screen after a reload');
+  await s.page.click('#keptList li button:not(.quiet)');
+  await s.page.waitForSelector('#result:not([hidden])');
+  const again = await result(s.page);
+  eq([again.level, again.csv, again.image, again.rows, again.name], [r.level, r.csv, r.image, r.rows, r.name], 'the kept capture reads back the same');
+  has(again.heading, 'Kept log', 'heading');
+  s.page.once('dialog', (d) => d.accept());
+  await s.page.click('#keptList li button.quiet');
+  await s.page.waitForFunction(() => document.querySelectorAll('#keptList li').length === 0);
+  eq(s.errors, [], 'script errors');
+});
+
+test('share: offered where the browser can share files - the capture and the CSV, not the binary', async () => {
+  const st = await stockGrab();
+  let s = await session(null, { fake: { share: true } });
+  await openFile(s, st.txt.name, st.txt.bytes);
+  await s.page.click('#btnShare');
+  await s.page.waitForFunction(() => window.__bbx.log.some((e) => e.api === 'share'));
+  const shared = (await s.page.evaluate(() => window.__bbx.log)).find((e) => e.api === 'share');
+  eq(shared.files.map((f) => [f.name, f.type, f.size]), [[st.txt.name, 'text/plain', st.txt.bytes.length], [st.csv.name, 'text/csv', st.csv.bytes.length]], 'files shared');
+  await teardown();
+  s = await session(null, {});
+  await openFile(s, st.txt.name, st.txt.bytes);
+  eq(await s.page.locator('#btnShare').count(), 0, 'no Share button where the browser cannot share files');
+});
+
+test('open a saved capture: same checks, same verdict, same files out again, no gauge needed', async () => {
+  const st = await stockGrab();
+  const s = await session(null, {});
+  const r = await openFile(s, st.txt.name, st.txt.bytes);
+  eq([r.level, r.csv, r.image, r.label, r.name + '.txt'], ['good', 'verified', 'verified', 'VERIFIED', st.txt.name], 'verdict');
+  has(r.heading, st.txt.name, 'heading');
+  sameBytes((await saved(s, '.csv')).bytes, st.csv.bytes, '.csv made again from the capture');
+  sameBytes((await saved(s, '.bin')).bytes, st.bin.bytes, '.bin made again from the capture');
+  sameBytes((await saved(s, '.txt')).bytes, st.txt.bytes, '.txt');
+  // "Save all" hands over the same three
+  const got = [];
+  s.page.on('download', (d) => got.push(d.suggestedFilename()));
+  await s.page.click('#saveRow [data-save="all"]');
+  for (let i = 0; i < 40 && got.length < 3; i++) await sleep(100);
+  eq(got.sort(), [st.bin.name, st.csv.name, st.txt.name].sort(), 'files from "Save all"');
+  eq(s.requests.filter((u) => !/^(file|blob|data|about):/.test(u)), [], 'requests');
+  eq(s.errors, [], 'script errors');
+});
+
+test('open a capture with CRLF line ends, and one with a terminal\'s timestamp before every line', async () => {
+  const st = await stockGrab();
+  const s = await session(null, {});
+  const text = st.txt.bytes.toString('latin1');
+  const crlf = Buffer.from(text.replace(/\r?\n/g, '\r\n'), 'latin1');
+  let r = await openFile(s, 'crlf.txt', crlf);
+  eq([r.level, r.csv, r.image], ['good', 'verified', 'verified'], 'CRLF capture');
+  sameBytes((await saved(s, '.csv')).bytes, st.csv.bytes, '.csv from the CRLF capture');
+
+  let n = 0;
+  const stamp = () => { n++; return '12:' + String(10 + Math.floor(n / 600) % 50) + ':' + String(10 + Math.floor(n / 10) % 50) + '.' + String(100 + n % 900) + ' '; };
+  const stamped = Buffer.from(text.split('\n').map((l) => (l === '' ? l : stamp() + l)).join('\r\n'), 'latin1');
+  r = await openFile(s, 'stamped.txt', stamped);
+  eq([r.level, r.csv, r.image], ['good', 'verified', 'verified'], 'timestamped capture');
+  sameBytes((await saved(s, '.csv')).bytes, st.csv.bytes, '.csv from the timestamped capture');
+  sameBytes((await saved(s, '.bin')).bytes, st.bin.bytes, '.bin from the timestamped capture');
+
+  // the hard one: a timestamp that ends in a digit, hard up against the data
+  n = 0;
+  const tight = Buffer.from(text.split('\n').map((l) => (l === '' ? l : '[' + String(100000 + (n++)) + ']' + '0915' + l)).join('\n'), 'latin1');
+  r = await openFile(s, 'tight.txt', tight);
+  eq([r.level, r.csv, r.image], ['good', 'verified', 'verified'], 'capture with a prefix that runs straight into the data');
+  sameBytes((await saved(s, '.csv')).bytes, st.csv.bytes, '.csv from that capture');
+  eq(s.errors, [], 'script errors');
+});
+
+test('open a capture that was cut short, and ones with a flipped bit: called damaged, in words', async () => {
+  const st = await stockGrab();
+  const s = await session(null, {});
+  const bytes = st.txt.bytes, text = bytes.toString('latin1');
+  const csvAt = text.indexOf('#BBX CSV BEGIN'), csvEnd = text.indexOf('#BBX CSV END'), rawAt = text.indexOf('#BBX RAW BEGIN');
+
+  let r = await openFile(s, 'cut.txt', bytes.subarray(0, csvAt + Math.floor((csvEnd - csvAt) / 2)));
+  eq([r.level, r.csv, r.image], ['bad', 'damaged', 'none'], 'capture cut off in the middle of the log');
+  has(r.label, 'DAMAGED', 'label');
+  has(r.verdict, 'it stops before its end line', 'reason');
+  ok(+r.rows > 10, 'the rows that are there are still shown: ' + r.rows);
+  has(r.verdict, 'newest records', 'says which end is missing');
+
+  r = await openFile(s, 'cut2.txt', bytes.subarray(0, rawAt + 30000));
+  eq([r.level, r.csv, r.image, r.label], ['warn', 'verified', 'partial', 'VERIFIED, WITH A WARNING'], 'capture cut off in the middle of the chip image');
+  has(r.verdict, 'chip image is NOT complete', 'reason');
+
+  const flipped = Buffer.from(bytes);
+  const at = text.indexOf(',', csvAt + 2000) + 1;                // a digit in a row
+  flipped[at] ^= 0x01;
+  r = await openFile(s, 'flip.txt', flipped);
+  eq([r.level, r.csv, r.image], ['bad', 'damaged', 'verified'], 'one bit flipped in a CSV row');
+  has(r.verdict, 'checksum does not match', 'reason');
+
+  const flipped2 = Buffer.from(bytes);
+  flipped2[text.indexOf('\n', rawAt + 20000) + 20] ^= 0x04;      // a hex digit of a raw line
+  r = await openFile(s, 'flip2.txt', flipped2);
+  eq([r.level, r.csv, r.image], ['warn', 'verified', 'partial'], 'one bit flipped in a raw line');
+  has(r.verdict, '4,095 of 4,096 lines arrived intact', 'reason');
+
+  const flipped3 = Buffer.from(bytes);
+  const endLine = text.indexOf('crc32=', csvEnd) + 6;
+  flipped3[endLine] = flipped3[endLine] === 0x30 ? 0x31 : 0x30;  // the checksum itself
+  r = await openFile(s, 'flip3.txt', flipped3);
+  eq([r.level, r.csv], ['bad', 'damaged'], 'a damaged END line');
+  eq(s.errors, [], 'script errors');
+});
+
+test('open other files: the legacy fixture, a bare .csv, a chip image, and something that is not a log', async () => {
+  const st = await stockGrab();
+  const s = await session(null, {});
+  let r = await openFile(s, 'legacy_capture.txt', fs.readFileSync(path.join(FIXTURES, 'legacy_capture.txt')));
+  eq([r.level, r.csv, r.old, r.rows, r.sessions, r.label], ['warn', 'unverified', '1', '61', '2', 'UNVERIFIED (old firmware)'], 'the legacy fixture');
+  eq(r.saves, ['all', '.txt', '.csv'], 'what can be saved from it');
+
+  r = await openFile(s, 'log.csv', st.csv.bytes);
+  eq([r.level, r.csv, r.rows, r.label], ['warn', 'unverified', String(ref.analyse(st.csv.bytes).rows.length), 'UNVERIFIED (no checksum)'], 'a bare CSV');
+  has(r.verdict, 'A plain CSV file carries no checksum', 'reason');
+  eq(r.saves, ['.csv'], 'what can be saved from it');
+  sameBytes((await saved(s, '.csv')).bytes, st.csv.bytes, 'a bare CSV comes out as it went in');
+
+  const holed = Buffer.from(st.csv.bytes.toString('latin1').split('\n').filter((l, i) => i !== 30).join('\n'), 'latin1');
+  r = await openFile(s, 'holed.csv', holed);
+  eq([r.level, r.csv], ['bad', 'damaged'], 'a CSV with a row missing');
+  has(r.verdict, 'FAILED: the record numbers jump in 1 place', 'reason');
+
+  await s.page.setInputFiles('#fileInput', { name: 'image.bin', mimeType: 'application/octet-stream', buffer: st.bin.bytes });
+  await s.page.waitForSelector('#fileNote:not([hidden])');
+  has(await s.page.evaluate(() => document.getElementById('fileNote').textContent), 'tools/blackbox.py decode', 'a chip image is pointed at the decoder');
+  await s.page.setInputFiles('#fileInput', { name: 'notes.txt', mimeType: 'text/plain', buffer: Buffer.from('shopping list\nmilk\n') });
+  await s.page.waitForFunction(() => document.getElementById('fileNote').textContent.includes('notes.txt'));
+  has(await s.page.evaluate(() => document.getElementById('fileNote').textContent), 'does not look like', 'a file that is no log');
+  eq(s.errors, [], 'script errors');
+});
+
+test('numbers are read strictly: an empty cell is "no data", lambda 0.00 is no reading, junk is flagged', async () => {
+  const header = 'seq,session,time,ecu_err,rpm,oil_psi,oil_C,clt_C,map_kPa,tps,lambda,lambda_tgt,batt_V,inj_duty,fuel_sender,fuel_calc,pack_A,cell_min_V,batt_C,pdme_C,pdml_C,pdme_A,pdml_A,pdm_event,event_A,roof_sw,alarm_hex,alarms';
+  const row = (seq, o) => [seq, 1, o.time || '10:00:0' + seq, 0, o.rpm, o.oil, 90, 80, 50, 10, o.lambda || '0.95', '0.88', o.batt || '13.8', 10, 50, 50, 1, '3.30', 20, o.pdme === undefined ? 40 : o.pdme, 30, 5, 5, '', '', 0, '0x0000000000', ''].join(',');
+  const csv = [header,
+    row(1, { rpm: 3000, oil: 45 }),
+    row(2, { rpm: 3100, oil: '', pdme: '' }),          // no oil reading, PDM-E silent
+    row(3, { rpm: 3200, oil: '4x', lambda: '0.00' }),  // junk in a cell; lambda not reading
+    row(4, { rpm: '0x1F', oil: 40, batt: '1e1' }),     // things Number() would swallow
+    row(5, { rpm: 900, oil: 38 })
+  ].join('\n') + '\n';
+  const s = await session(null, {});
+  const r = await openFile(s, 'strict.csv', Buffer.from(csv));
+  eq(r.rows, '5', 'rows');
+  has(r.verdict, '3 values could not be read as numbers', 'junk is counted, not guessed at');
+  const stats = await s.page.evaluate(() => Object.fromEntries(Array.from(document.querySelectorAll('#sessions [data-stat]')).map((d) => [d.dataset.stat, d.dataset.value])));
+  eq(stats, { maxRpm: '3200', minOilRunning: '38', maxClt: '80', maxOilT: '90', minBatt: '13.8' }, 'extremes skip empty and unreadable cells (an empty oil pressure is not 0 psi)');
+  const last = await s.page.evaluate(() => Array.from(document.querySelectorAll('#lastWrap tr.rec')).map((tr) => Array.from(tr.cells).map((c) => c.innerText.replace(/\s+/g, ' ').trim())));
+  eq([last[1][3], last[2][7]], ['–', '–'], 'an empty cell and lambda 0.00 are shown as a dash');
+  await s.page.click('#tableBox > summary');
+  await s.page.waitForSelector('#fullTable tbody tr');
+  const flagged = await s.page.evaluate(() => Array.from(document.querySelectorAll('#fullTable td.badcell')).map((td) => td.textContent));
+  eq(flagged.sort(), ['0x1F', '1e1', '4x'], 'unreadable cells are marked in the table');
+  eq(s.errors, [], 'script errors');
+});
+
+test('a browser with neither interface: says so plainly, and saved logs still open', async () => {
+  const st = await stockGrab();
+  const s = await session(null, { fake: { serial: false, usb: false } });
+  eq(await s.page.isDisabled('#btnConnect'), true, 'Connect is disabled');
+  has(await s.page.evaluate(() => document.getElementById('unsupported').innerText), 'cannot talk to USB devices', 'the reason');
+  const r = await openFile(s, st.txt.name, st.txt.bytes);
+  eq([r.level, r.csv, r.image], ['good', 'verified', 'verified'], 'files still open');
+  eq(s.errors, [], 'script errors');
+});
+
+test('at 360 px wide: nothing runs off the side, controls are real and labelled, status is announced', async () => {
+  const st = await stockGrab();
+  const s = await session(null, { context: { viewport: { width: 360, height: 740 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, userAgent: ANDROID_UA }, fake: {} });
+  await openFile(s, st.txt.name, st.txt.bytes);
+  const page = s.page;
+  const facts = await page.evaluate(() => {
+    const wide = [];
+    const vw = document.documentElement.clientWidth;
+    for (const el of document.querySelectorAll('main *')) {
+      const r = el.getBoundingClientRect();
+      if (r.width && r.right > vw + 1 && !el.closest('.scroll') && !el.closest('svg')) wide.push(el.tagName + '#' + el.id + '.' + el.className);
+    }
+    const unlabelled = Array.from(document.querySelectorAll('input:not([type=file]), select, progress')).filter((el) => !(el.labels && el.labels.length) && !el.getAttribute('aria-label') && !el.getAttribute('aria-labelledby')).map((el) => el.id);
+    const small = Array.from(document.querySelectorAll('button')).filter((b) => b.offsetParent && b.getBoundingClientRect().height < 44).map((b) => b.id || b.textContent);
+    const status = document.getElementById('status');
+    return {
+      scroll: [document.documentElement.scrollWidth, vw], wide, unlabelled, small,
+      live: [status.getAttribute('role'), status.getAttribute('aria-live')],
+      fakeButtons: document.querySelectorAll('[onclick], a[href="#"], div[role=button]').length,
+      svgWidths: Array.from(document.querySelectorAll('#charts svg')).map((g) => Math.round(g.getBoundingClientRect().width)),
+      font: parseFloat(getComputedStyle(document.body).fontSize)
+    };
+  });
+  ok(facts.scroll[0] <= facts.scroll[1], 'the page is ' + facts.scroll[0] + ' px wide in a ' + facts.scroll[1] + ' px window');
+  eq(facts.wide, [], 'elements that stick out past the right edge');
+  eq(facts.unlabelled, [], 'controls without a label');
+  eq(facts.small, [], 'buttons smaller than a fingertip');
+  eq(facts.live, ['status', 'polite'], 'the status line is a live region');
+  eq(facts.fakeButtons, 0, 'things that only pretend to be buttons');
+  ok(facts.font >= 16, 'body text is ' + facts.font + ' px');
+  ok(facts.svgWidths.length === 7 && facts.svgWidths.every((w) => w > 250 && w <= 360), 'chart widths: ' + facts.svgWidths);
+  // a finger on a chart reads a value
+  const box = await page.locator('#charts figure.panel svg').nth(1).boundingBox();
+  await page.evaluate(() => document.getElementById('chartSec').scrollIntoView());
+  const box2 = await page.locator('#charts figure.panel svg').nth(1).boundingBox();
+  await page.touchscreen.tap(box2.x + box2.width * 0.6, box2.y + box2.height / 2);
+  ok(/^\d+$/.test(await page.evaluate(() => document.getElementById('readout').dataset.seq)), 'a tap on a chart did not bring up a reading (first box ' + JSON.stringify(box) + ')');
+  eq(s.errors, [], 'script errors');
+});
+
+test('offline: after one visit the service worker serves the page with the server gone; it keeps only its own files and picks up changes', async () => {
+  const files = () => Object.fromEntries(['index.html', 'sw.js', 'manifest.webmanifest', 'icon.svg', 'icon-192.png', 'icon-512.png', 'icon-maskable-512.png'].map((f) => [f, fs.readFileSync(path.join(PAGE_DIR, f))]));
+  const types = { html: 'text/html; charset=utf-8', js: 'text/javascript', webmanifest: 'application/manifest+json', svg: 'image/svg+xml', png: 'image/png', txt: 'text/plain' };
+  let served = files();
+  const hits = [];
+  const serve = (port) => new Promise((resolve) => {
+    const srv = http.createServer((req, res) => {
+      const name = decodeURIComponent(req.url.split('?')[0]).replace(/^\//, '') || 'index.html';
+      hits.push(name);
+      if (name === 'other.txt') { res.writeHead(200, { 'content-type': types.txt }); res.end('not part of the page'); return; }
+      if (!served[name]) { res.writeHead(404); res.end(); return; }
+      res.writeHead(200, { 'content-type': types[name.split('.').pop()], 'cache-control': 'no-cache' });
+      res.end(served[name]);
+    });
+    srv.listen(port || 0, '127.0.0.1', () => resolve(srv));
+  });
+  const stop = (srv) => new Promise((resolve) => { srv.closeAllConnections(); srv.close(resolve); });
+
+  let srv = await serve(0);
+  const port = srv.address().port, origin = 'http://127.0.0.1:' + port;
+  const s = await session(null, { url: origin + '/', allowOrigin: origin });
+  const page = s.page;
+  await page.evaluate(() => navigator.serviceWorker.ready);
+  await page.waitForFunction(() => !!navigator.serviceWorker.controller, null, { timeout: 15000 });
+  const kept = () => page.evaluate(async () => ({ caches: await caches.keys(), files: (await (await caches.open('gauge-blackbox-page')).keys()).map((r) => new URL(r.url).pathname).sort() }));
+  const want = { caches: ['gauge-blackbox-page'], files: ['/icon-192.png', '/icon-512.png', '/icon-maskable-512.png', '/icon.svg', '/index.html', '/manifest.webmanifest'] };
+  eq(await kept(), want, 'what the service worker keeps');
+  eq(await page.evaluate(() => fetch('other.txt').then((r) => r.text())), 'not part of the page', 'other requests pass straight through');
+  eq(await kept(), want, 'nothing else is ever kept');
+
+  await stop(srv);                                    // no signal
+  await page.reload();
+  await page.waitForFunction(() => !!window.blackbox);
+  eq(await page.title(), 'Gauge black box', 'the page opens with the server gone');
+  const st = await stockGrab();
+  const r = await openFile(s, st.txt.name, st.txt.bytes);
+  eq([r.level, r.csv, r.image], ['good', 'verified', 'verified'], 'and reads a saved capture offline');
+  eq(await page.evaluate(() => fetch('other.txt').then(() => 'answered', () => 'failed')), 'failed', 'what was never kept is not there offline');
+
+  // the page changes on the server: the open page is told, and a reload shows the new one
+  served = files();
+  served['index.html'] = Buffer.from(served['index.html'].toString('utf8').replace('<title>Gauge black box</title>', '<title>Gauge black box v2</title>'));
+  srv = await serve(port);
+  await page.reload();
+  await page.waitForFunction(() => !!window.blackbox);
+  eq(await page.title(), 'Gauge black box', 'the kept copy is shown at once');
+  await page.waitForSelector('#updateNote:not([hidden])', { timeout: 15000 });
+  await page.click('#btnReload');
+  await page.waitForFunction(() => document.title === 'Gauge black box v2', null, { timeout: 15000 });
+  await stop(srv);
+  eq(s.outside, [], 'requests to anywhere but the page\'s own address');
+  ok(s.requests.every((u) => u.startsWith(origin + '/') || /^(blob|data):/.test(u)), 'requests to anywhere but the page\'s own address: ' + s.requests.filter((u) => !u.startsWith(origin + '/')));
+  eq(s.errors, [], 'script errors');
+});
+
+test('opened from disk: no service worker, nothing fetched from anywhere, manifest and icons in place', async () => {
+  const s = await session(null, {});
+  eq(await s.page.evaluate(() => navigator.serviceWorker ? navigator.serviceWorker.getRegistrations().then((r) => r.length, () => 0) : 0), 0, 'service workers registered from file://');
+  const html = fs.readFileSync(path.join(PAGE_DIR, 'index.html'), 'utf8');
+  const urls = (html.match(/(?:src|href)\s*=\s*"[^"]*"/g) || []).map((m) => m.replace(/^[^"]*"|"$/g, ''));
+  eq(urls.filter((u) => /^(https?:)?\/\//.test(u)), [], 'addresses the page would load from');
+  ok(!/@import|url\(\s*['"]?https?:/.test(html), 'the stylesheet loads something from elsewhere');
+  eq((html.match(/<script\b[^>]*\bsrc=/g) || []).length + (html.match(/<link\b[^>]*rel="stylesheet"/g) || []).length, 0, 'external scripts or stylesheets');
+  const manifest = JSON.parse(fs.readFileSync(path.join(PAGE_DIR, 'manifest.webmanifest'), 'utf8'));
+  for (const icon of manifest.icons) ok(fs.existsSync(path.join(PAGE_DIR, icon.src)), 'manifest icon missing: ' + icon.src);
+  ok(manifest.icons.some((i) => i.sizes === '192x192') && manifest.icons.some((i) => i.sizes === '512x512'), 'manifest needs 192 and 512 px icons');
+  eq(fs.readFileSync(path.join(REPO, 'docs', '.nojekyll')).length, 0, 'docs/.nojekyll is an empty file');
+  // the page's own guard against the two things it must never do
+  const guard = await s.page.evaluate(() => { try { return String(window.blackbox && 1); } catch (e) { return String(e); } });
+  eq(guard, '1', 'page hook');
+  eq(s.requests.filter((u) => !/^(file|blob|data|about):/.test(u)), [], 'requests');
+  eq(s.errors, [], 'script errors');
+});
+
+test('screenshots: phone and laptop, light and dark, with a real multi-session log', async () => {
+  const st = await stockGrab();
+  fs.mkdirSync(SHOTS, { recursive: true });
+  const shots = [];
+  for (const [device, context] of [
+    ['phone', { viewport: { width: 390, height: 844 }, deviceScaleFactor: 2, isMobile: true, hasTouch: true, userAgent: ANDROID_UA }],
+    ['laptop', { viewport: { width: 1280, height: 800 }, deviceScaleFactor: 2 }]
+  ]) {
+    for (const scheme of ['light', 'dark']) {
+      const s = await session(null, { context: Object.assign({ colorScheme: scheme }, context), fake: {} });
+      const page = s.page;
+      await openFile(s, st.txt.name, st.txt.bytes);
+      const shoot = async (what, id, prepare) => {
+        await page.evaluate((x) => { document.getElementById(x).scrollIntoView({ block: 'start' }); window.scrollBy(0, -8); }, id);
+        if (prepare) await prepare();
+        const file = path.join(SHOTS, device + '-' + scheme + '-' + what + '.png');
+        await page.screenshot({ path: file });
+        shots.push(file);
+      };
+      await shoot('summary', 'result');
+      await shoot('last-moments', 'lastSec');
+      await shoot('sessions', 'sessSec');
+      await shoot('charts', 'chartSec', async () => {
+        const box = await page.locator('#charts figure.panel svg').nth(1).boundingBox();
+        if (device === 'phone') await page.touchscreen.tap(box.x + box.width * 0.72, box.y + box.height / 2);
+        else await page.mouse.move(box.x + box.width * 0.72, box.y + box.height / 2);
+      });
+      await shoot('charts-2', 'charts', async () => { await page.evaluate(() => window.scrollBy(0, 760)); });
+      await page.evaluate(() => window.scrollTo(0, 0));
+      const full = path.join(SHOTS, device + '-' + scheme + '-full.png');
+      await page.screenshot({ path: full, fullPage: true });
+      shots.push(full);
+      eq(s.errors, [], 'script errors');
+      await teardown();
+    }
+  }
+  for (const f of shots) ok(fs.statSync(f).size > 20000, 'screenshot looks empty: ' + f);
+  console.log('      screenshots: ' + SHOTS + ' (' + shots.length + ' files)');
+});
+
+// ================================================ run them ==================================================
+
+(async () => {
+  if (ARGS.includes('--list')) { for (const t of tests) console.log(t.name); return 0; }
+  const why = ensureSim();
+  if (why) { console.log('FAIL: the virtual gauge could not be built - ' + why); return 1; }
+  try {
+    browser = await chromium.launch();
+  } catch (e) {
+    console.log('SKIP: Playwright is installed but its Chromium would not start (' + String(e.message).split('\n')[0] + ').');
+    return 0;
+  }
+  const chosen = tests.filter((t) => !ONLY || t.name.toLowerCase().includes(ONLY.toLowerCase()));
+  const t0 = Date.now();
+  let passed = 0;
+  const failed = [];
+  for (const t of chosen) {
+    const t1 = Date.now();
+    try {
+      await t.fn();
+      passed++;
+      console.log('ok    ' + t.name + '  (' + ((Date.now() - t1) / 1000).toFixed(1) + ' s)');
+    } catch (e) {
+      failed.push(t.name);
+      console.log('FAIL  ' + t.name + '\n      ' + (e instanceof Failure ? e.message : String(e && e.stack || e)).split('\n').join('\n      '));
+    }
+    await teardown();
+  }
+  await browser.close();
+  console.log('\nweb page tests: ' + passed + ' passed, ' + failed.length + ' failed, ' + (tests.length - chosen.length) + ' not run  (' + ((Date.now() - t0) / 1000).toFixed(0) + ' s)');
+  return failed.length ? 1 : 0;
+})().then((code) => {
+  try { fs.rmSync(TMP, { recursive: true, force: true }); } catch (e) { /* leave it */ }
+  process.exit(code);
+}, (e) => {
+  console.log('FAIL: the test run itself broke - ' + (e && e.stack || e));
+  process.exit(1);
+});
