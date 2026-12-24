@@ -227,6 +227,7 @@ td.badcell { text-decoration: underline wavy; }
    every number off the screen, so there the alarms go on a line of their own under the record instead. */
 table.last tbody.rec:nth-of-type(even) td { background: var(--zebra); }
 table.last tr.ar { display: none; }
+tr.fromimg > th:first-child { box-shadow: inset 4px 0 0 var(--accent, #2563eb); }
 .mk { display: inline-flex; align-items: center; gap: 5px; margin-right: 12px; white-space: nowrap; }
 .mk svg { width: 12px; height: 12px; flex: none; fill: var(--neutral-mark); }
 .mk svg path { stroke: var(--ink); stroke-width: 0.8; }
@@ -502,7 +503,7 @@ table.kv tr:nth-child(even) td { background: none; }
    ===================================================================================== */
 
 const APP_NAME = 'blackbox-web';
-const APP_VERSION = '1.1.0';
+const APP_VERSION = '1.2.0';
 
 // ---- 1. the rules of the wire ----------------------------------------------------------
 
@@ -526,6 +527,8 @@ const TRIES = 3;             // how often a damaged dump is asked for again
 const KEEP_CAPTURES = 10;
 const RUN_RPM = 400;         // above this the engine is running, not cranking (ENGINE_RUNNING_RPM in the firmware)
 const GAP_S = 10;            // records are 1-2 s apart; a bigger step in the clock is a pause in recording
+// What the gauge has from the engine computer over CAN, as columns of the CSV.
+const ECU_COLUMNS = ['rpm', 'oil_psi', 'oil_C', 'clt_C', 'map_kPa', 'tps', 'lambda', 'lambda_tgt', 'batt_V', 'inj_duty'];
 const LAST_ROWS = 25;
 const AFTER_STOP = 3;        // records shown after the engine's last turn, to show how it stopped
 const TIGHT_S = 5;           // records of one run are 1 or 2 s apart: this close is "the very next one"
@@ -678,8 +681,12 @@ class CaptureParser {
     this.pendingLen = 0;
     this.bytesSeen = 0;
     this.lineCount = 0;
-    this.host = new Map();    // "#HOST key=value" pairs a grabbing tool put at the top of the file
+    this.host = new Map();    // "#HOST key=value" pairs a grabbing tool put at the top of the file (its first group)
+    this.hosts = [];          // every group of "#HOST" lines: a file can hold more than one capture
+    this.hostOpen = false;
+    this.order = 0;           // counts "#HOST" groups, INFO lines and dumps as they come: who stands before whom
     this.infos = [];
+    this.infoAt = [];         // infoAt[k] = where infos[k] stands in that count
     this.csv = [];
     this.raw = [];
     this.work = null;         // raw lines that passed their CRC-16, merged over every dump so far
@@ -737,9 +744,14 @@ class CaptureParser {
     while (n > 0 && bytes[n - 1] === 13) n--;          // CR before the LF (println lines; files that went through Windows)
     const t = latin1(bytes, 0, n);
 
+    const h = t.indexOf('#HOST ');
+    if (h >= 0 && !this.cur) { this._host(t.slice(h + 6)); return; }
+    if (n) this.hostOpen = false;
+    // An empty line between the rows of a plain CSV: tools/blackbox.py decode --leftovers puts one between the old
+    // logs it writes out, whose numbers can run straight on from one into the next.
+    else if (this.cur && this.cur.kind === 'csv' && !this.cur.framed && this.cur.rows.length) this.cur.blank = true;
+
     if (t.indexOf('#') >= 0) {
-      const h = t.indexOf('#HOST ');
-      if (h >= 0 && !this.cur) { this._host(t.slice(h + 6)); return; }
       // "#BBX" can sit anywhere in a line: the first thing a newly opened port delivers may be the cut-off tail of
       // something old, and a terminal may have put a timestamp in front.
       const k = t.indexOf('#BBX ');
@@ -751,10 +763,16 @@ class CaptureParser {
     else this._looseLine(t, bytes, n, whole);
   }
 
+  // "#HOST" lines that follow one another are one group: the facts of one grab. The dump below them is theirs.
   _host(text) {
+    if (!this.hostOpen) {
+      this.hosts.push({ at: ++this.order, map: this.hosts.length ? new Map() : this.host });
+      this.hostOpen = true;
+    }
+    const map = this.hosts[this.hosts.length - 1].map;
     for (const tok of text.trim().split(/\s+/)) {
       const eq = tok.indexOf('=');
-      if (eq > 0 && !this.host.has(tok.slice(0, eq))) this.host.set(tok.slice(0, eq), tok.slice(eq + 1));
+      if (eq > 0 && !map.has(tok.slice(0, eq))) map.set(tok.slice(0, eq), tok.slice(eq + 1));
     }
   }
 
@@ -765,6 +783,7 @@ class CaptureParser {
     switch (m.kind) {
       case 'INFO':
         this.infos.push(f);
+        this.infoAt.push(++this.order);
         break;
       case 'CSV BEGIN':
         this._open({
@@ -778,16 +797,11 @@ class CaptureParser {
         else this.orphanEnds++;                       // e.g. the END of a dump we aborted before its BEGIN
         break;
       case 'RAW BEGIN': {
-        const size = +f.size, lineLen = +f.line, digits = Math.max(5, (size - 1).toString(16).length);
+        const size = +f.size, lineLen = +f.line;
         if (!this.work || this.work.size !== size || this.work.lineLen !== lineLen) {
           this.work = { size, lineLen, total: size / lineLen, bytes: new Uint8Array(size), have: new Uint8Array(size / lineLen), good: 0 };
         }
-        this._open({
-          kind: 'raw', size, lineLen, total: size / lineLen,
-          re: new RegExp('([0-9A-Fa-f]{' + digits + '}):([0-9A-Fa-f]{' + (2 * lineLen) + '}):([0-9A-Fa-f]{4})$'),
-          scratch: new Uint8Array(3 + lineLen), have: new Uint8Array(size / lineLen),
-          good: 0, bad: 0, stray: 0, end: null, closed: null, verified: false, selfComplete: false, imageCrc: null
-        });
+        this._open(this._rawBlock(size, lineLen, false));
         break;
       }
       default:   // RAW END
@@ -796,8 +810,21 @@ class CaptureParser {
     }
   }
 
+  // One raw dump. 'bytes' is this dump's own copy of the chip (the merged one is this.work); 'headless' marks a
+  // dump whose BEGIN line never arrived and that was told from the one before it by its addresses starting again.
+  _rawBlock(size, lineLen, headless) {
+    const digits = Math.max(5, (size - 1).toString(16).length);
+    return {
+      kind: 'raw', size, lineLen, total: size / lineLen, headless,
+      re: new RegExp('([0-9A-Fa-f]{' + digits + '}):([0-9A-Fa-f]{' + (2 * lineLen) + '}):([0-9A-Fa-f]{4})$'),
+      scratch: new Uint8Array(3 + lineLen), have: new Uint8Array(size / lineLen), bytes: new Uint8Array(size), last: -1,
+      good: 0, bad: 0, stray: 0, end: null, closed: null, verified: false, selfComplete: false, imageCrc: null
+    };
+  }
+
   _open(block) {
     if (this.cur) this._close('cut', null);          // a new dump began before the last one ended
+    block.order = ++this.order;
     this.cur = block;
     (block.kind === 'csv' ? this.csv : this.raw).push(block);
   }
@@ -826,6 +853,7 @@ class CaptureParser {
     if (c.lastSeq !== null && seq !== c.lastSeq + 1) c.seqBreaks++;
     if (c.firstSeq === null) c.firstSeq = seq;
     c.lastSeq = seq;
+    if (c.blank) { (c.breaks = c.breaks || []).push(c.rows.length); c.blank = false; }
     c.rows.push(text);
   }
 
@@ -896,8 +924,17 @@ class CaptureParser {
     buf[2] = addr & 0xFF;
     for (let i = 0; i < c.lineLen; i++) buf[3 + i] = (HEX_VALUE[hex.charCodeAt(2 * i)] << 4) | HEX_VALUE[hex.charCodeAt(2 * i + 1)];
     if (crc16(buf, buf.length) !== parseInt(m[3], 16)) { c.bad++; return; }
+    if (addr <= c.last) {
+      // A sound line whose address is not beyond the last one: the addresses have started again. This is a new
+      // dump whose BEGIN line never arrived - and the chip may have been written to since the old one.
+      this._close('cut', null);
+      c = this._rawBlock(c.size, c.lineLen, true);
+      this._open(c);
+    }
+    c.last = addr;
     const li = addr / c.lineLen, w = this.work;
     w.bytes.set(buf.subarray(3), addr);
+    c.bytes.set(buf.subarray(3), addr);
     if (!w.have[li]) { w.have[li] = 1; w.good++; }
     if (!c.have[li]) { c.have[li] = 1; c.good++; }
   }
@@ -924,7 +961,7 @@ class CaptureParser {
     // so far - this dump's good lines over those of earlier dumps - has that CRC, it is that chip content, exactly.
     c.verified = !!c.end && c.end.status === 'ok' && c.end.lines === c.total && c.imageCrc !== null && c.imageCrc === c.end.crc32;
     if (c.verified) {
-      this.image = { size: w.size, bytes: w.bytes.slice(), crc: c.imageCrc, merged: !c.selfComplete, block: this.raw.length - 1 };
+      this.image = { size: w.size, bytes: w.bytes.slice(), crc: c.imageCrc, merged: !c.selfComplete, block: this.raw.length - 1, order: c.order };
     }
   }
 }
@@ -1061,6 +1098,24 @@ function readLog(block, layout) {
     }
   }
   nameAlarms(log, layout);
+  // "NO CAN": the engine computer has gone quiet. The gauge goes on logging the last values it received from it
+  // (src/fram_log.cpp writes ecu.rpm as it stands), so a record that carries NO CAN says nothing about the engine
+  // at that moment - and the alarm itself only comes up 3 s after the computer went quiet.
+  log.brk = new Uint8Array(n);               // brk[i] = 1: an empty line stood before row i - another log starts there
+  for (const i of block.breaks || []) log.brk[i] = 1;
+  log.noCan = new Uint8Array(n);
+  for (let i = 0; i < n; i++) if (log.bits[i].some((b) => log.alarm(b).name === 'NO CAN')) log.noCan[i] = 1;
+  // 'stale': the engine readings of this record are not live. Every record under NO CAN - and the record or two
+  // just before it whose engine readings are the same, to the digit, as those under it: the alarm had not come up
+  // yet, the computer was already quiet. The first record to show those values is the last live one.
+  // (stale_rows() in tools/blackbox.py.)
+  log.stale = log.noCan.slice();
+  const ecu = ECU_COLUMNS.map((name) => at.get(name)).filter((c) => c !== undefined), cSess = at.get('session');
+  const twin = (i, j) => (cSess === undefined || cells[i][cSess] === cells[j][cSess]) && ecu.every((c) => cells[i][c] === cells[j][c]);
+  for (let j = 1; ecu.length === ECU_COLUMNS.length && j < n; j++) {
+    if (!log.noCan[j] || log.noCan[j - 1]) continue;                 // j: where NO CAN comes up
+    for (let k = j - 1; k >= 1 && j - k <= 4 && twin(k, j) && twin(k - 1, j); k--) log.stale[k] = 1;
+  }
   log.sessions = splitSessions(log);
   log.periods = [].concat(...log.sessions.map((s) => s.periods));
   log.events = [].concat(...log.sessions.map((s) => s.events));
@@ -1116,7 +1171,7 @@ function splitSessions(log) {
   const same = (i, j) => !id || id[i] === id[j] || (isNaN(id[i]) && isNaN(id[j]));
   let a = 0;
   for (let i = 1; i <= log.n; i++) {
-    if (i < log.n && same(i, a)) continue;
+    if (i < log.n && same(i, a) && !log.brk[i]) continue;
     out.push(readSession(log, out.length, a, i));
     a = i;
   }
@@ -1142,17 +1197,15 @@ function readSession(log, k, a, b) {
   for (let i = a; i < b; i++) if (!isNaN(tod[i])) timed++;
   s.clock = timed === n ? 'set' : timed === 0 ? 'unset' : 'partly';
 
-  // Where each record sits along the charts' shared axis: the gauge clock when every record has one and it never
-  // runs backwards (a step back past midnight is just the next day), otherwise the record number.
+  // Where each record sits along the charts' shared axis: the gauge clock when every record has one, otherwise the
+  // record number. The gauge cannot set its own clock, so within one power-up time only runs forward: a step back
+  // in the time of day is the next day (the gauge stayed powered past midnight, or for hours without recording).
   s.x = new Float64Array(n);
-  let onClock = s.clock === 'set', day = 0;
+  const onClock = s.clock === 'set';
+  let day = 0;
   for (let i = a; onClock && i < b; i++) {
-    if (i > a) {
-      const d = tod[i] - tod[i - 1];
-      if (d < -43200) day += 86400;
-      else if (d < 0) onClock = false;
-    }
-    s.x[i - a] = tod[i] + day;
+    if (i > a && tod[i] - tod[i - 1] < -60) day += 86400;
+    s.x[i - a] = i > a ? Math.max(s.x[i - a - 1], tod[i] + day) : tod[i];
   }
   s.axis = onClock ? 'time' : 'record';
   s.gap = new Uint8Array(n);                 // gap[k] = 1: recording paused between record k-1 and k
@@ -1215,25 +1268,65 @@ function eventWords(ev) {
 
 // ---- the chip image: what it holds beyond the log --------------------------------------------------
 //
-// This page shows the log the gauge prints ('l'). The chip image ('r') can hold a little more, and after a crash
-// that little can be the part that matters:
+// The log the gauge prints ('l') is what its own walk back from the log pointer reaches. The chip image ('r') can
+// hold more, and after a crash that can be the part that matters:
 //   - the record written as the power went. The gauge writes a record, then the pointer that counts it; lose power
 //     between the two and the record is on the chip but in no dump of the log.                          ("tail")
-//   - records the gauge wrote while the grab was running, after it had printed the log.                ("history")
+//   - records the gauge wrote after it had printed the log.                                             ("history")
+//   - records behind a damaged one, where the gauge's own walk stops.                                   ("older")
 // A format does not wipe the chip, and every log starts again at slot 0 with #1. So the slot the next record goes to
 // can also hold a record with exactly the right number that is merely left over from before a format. The number
-// cannot tell the two apart; session and clock mostly can, and where they cannot this says so.          ("doubt")
-// The reasoning is that of Image._next_slot in tools/blackbox.py (which also decodes the readings); a test keeps
-// the two in step. Returns null for anything that is not a chip of this layout with a readable header and pointer.
+// cannot tell the two apart; session and clock sometimes can, and where they cannot this says so.       ("doubt")
+// This is Image in tools/blackbox.py, rule for rule and word for word (a test keeps the two in step), for a chip
+// the gauge itself can read. Returns null for anything else: a chip of another layout, or one whose header or log
+// pointers are unreadable - that one is tools/blackbox.py's business.
 const CHIP = { size: 131072, magic: 0x47303345, layout: 4, recSize: 40, capacity: 3251, ptr: 0x0220, log: 0x0400 };
+const PDM_BOX = ['PDME', 'PDML'];
+const PDM_VERDICT = ['', 'TRP', 'OPN', 'FLT'];
+const PDM_TAGS = [    // the fourteen outputs of each power box, as the firmware's CSV names them
+  ['FAN1', 'FAN2', 'STRT', 'STRT', 'PUMP', 'COIL', 'MAIN', 'YLLO', 'YLHI', 'WIDE', 'BRAK', 'HORN', 'SPR1', 'SPR2'],
+  ['LOBM', 'HIBM', 'SPOT', 'TRNL', 'TRNR', 'TAIL', 'REVS', 'WIPR', 'WIPH', 'WASH', 'DFRS', 'SEAT', 'SHRD', 'SHRC']
+];
+const dayGap = (from, to) => (((to - from) % 86400) + 86400) % 86400;      // seconds from one time of day to the next
+function apartWords(secs) {       // "3 s", "4 min 10 s", "7 h 0 min"
+  const hh = Math.floor(secs / 3600), mm = Math.floor(secs / 60) % 60;
+  return hh ? hh + ' h ' + mm + ' min' : mm ? mm + ' min ' + (secs % 60) + ' s' : secs + ' s';
+}
 
 function follows(a, b) {     // how well b fits as the record written straight after a: 2 = seconds later in the same
   if (b.session === a.session) {                 // power-up, 1 = nothing against it, 0 = it cannot be
     if (a.secs === null || b.secs === null) return 1;
-    const gap = (((b.secs - a.secs) % 86400) + 86400) % 86400;
+    const gap = dayGap(a.secs, b.secs);
     return gap <= TIGHT_S ? 2 : gap <= 43200 ? 1 : 0;
   }
   return b.session === ((a.session + 1) & 0xFF) ? 1 : 0;
+}
+
+// One record as a row of the CSV, character for character as the firmware prints it (formatCsvRow() in
+// src/fram_log.cpp, Record.csv() in tools/blackbox.py). 'at' is where its 40 bytes begin.
+function recordRow(bytes, v, at) {
+  const u = (o) => bytes[at + o];
+  const pad2 = (x) => (x < 10 ? '0' : '') + x;
+  const hundredths = (x) => Math.floor(x / 100) + '.' + pad2(x % 100);
+  const clock = u(5) === 0xFF ? '' : pad2(u(5)) + ':' + pad2(u(6)) + ':' + pad2(u(7));
+  const pdmT = ['', ''], pdmA = ['', ''];
+  for (let box = 0; box < 2; box++) {
+    if (u(26 + box)) { pdmT[box] = String(u(26 + box) - 40); pdmA[box] = String(u(28 + box)); }     // 0 = that box was silent
+  }
+  let ev = '', evA = '';
+  const event = u(30);
+  if (event & 3) {
+    const box = (event >> 6) & 1, out = (event >> 2) & 15;
+    ev = PDM_BOX[box] + ':' + (PDM_TAGS[box][out] || '????') + ':' + PDM_VERDICT[event & 3];
+    evA = String(u(31));
+  }
+  let hex = '';
+  for (let k = 4; k >= 0; k--) hex += (u(33 + k) < 16 ? '0' : '') + u(33 + k).toString(16).toUpperCase();
+  const names = [];
+  for (let i = 0; i < CATALOGUE.length; i++) if ((u(33 + (i >> 3)) >> (i & 7)) & 1) names.push(CATALOGUE[i].name);
+  return [v.getUint32(at, true), u(4), clock, v.getUint16(at + 8, true), v.getUint16(at + 10, true), u(12), u(13) - 40, u(14) - 40, u(15), u(16),
+    hundredths(u(17)), hundredths(u(18)), Math.floor(u(19) / 10) + '.' + (u(19) % 10), u(20), u(21), u(22), v.getInt8(at + 23),
+    hundredths(100 + u(24)), u(25) - 40, pdmT[0], pdmT[1], pdmA[0], pdmA[1], ev, evA, u(32), '0x' + hex, names.join('+')].join(',');
 }
 
 function readImage(bytes) {
@@ -1250,41 +1343,72 @@ function readImage(bytes) {
     if (sound(at, 16) && idx < cap && seq !== 0 && (!ptr || seq > ptr.seq)) ptr = { seq, idx, session: bytes[at + 8] };
   }
   if (!ptr) return null;
-  const rec = (idx) => {
+  const slots = new Array(cap);                  // every slot of the ring whose own checksum passes
+  for (let idx = 0; idx < cap; idx++) {
     const at = C.log + idx * C.recSize;
-    if (!sound(at, C.recSize)) return null;
+    if (!sound(at, C.recSize)) { slots[idx] = null; continue; }
     const hh = bytes[at + 5], mm = bytes[at + 6], ss = bytes[at + 7];
-    return { idx, seq: v.getUint32(at, true), session: bytes[at + 4], secs: hh < 24 && mm < 60 && ss < 60 ? hh * 3600 + mm * 60 + ss : null };
-  };
+    slots[idx] = { idx, at, seq: v.getUint32(at, true), session: bytes[at + 4], secs: hh < 24 && mm < 60 && ss < 60 ? hh * 3600 + mm * 60 + ss : null, row: null };
+  }
+  const withRow = (r) => { if (r.row === null) r.row = recordRow(bytes, v, r.at); return r; };
 
   // History: back from the pointer while the records are intact and numbered in step - the gauge's own walk, so
-  // exactly what its 'l' prints. Slots beyond a break that hold the number they should still belong to this log.
-  const reach = Math.min(cap, ptr.seq - 1), mine = new Set(), history = [];
-  let whole = true;
-  for (let step = 0; step < reach; step++) {
-    const idx = (ptr.idx + cap - 1 - step) % cap, r = rec(idx);
-    if (r && r.seq === ptr.seq - 1 - step) { mine.add(idx); if (whole) history.push(r); } else whole = false;
-  }
+  // exactly what its 'l' prints. The gauge stops at the first break; the numbering does not, so any slot further
+  // back that holds the number it should is this log's too ("older").
+  const reach = Math.min(cap, ptr.seq - 1);
+  const slotAt = (step) => (ptr.idx + cap - 1 - step) % cap;
+  const at = (step) => { const r = slots[slotAt(step)]; return r && r.seq === ptr.seq - 1 - step ? r : null; };
+  const history = [], older = [], lost = [];
+  let step = 0;
+  for (; step < reach; step++) { const r = at(step); if (!r) break; history.push(withRow(r)); }
   history.reverse();
+  for (; step < reach; step++) { const r = at(step); if (r) older.push(withRow(r)); else lost.push(slotAt(step)); }
+  older.reverse();
+  const mine = new Set();
+  for (const r of history) mine.add(r.idx);
+  for (const r of older) mine.add(r.idx);
+  const strays = slots.filter((r) => r && !mine.has(r.idx));
 
-  const cand = rec(ptr.idx);
-  let kind = null;
+  // The slot the next record goes to. 'tail' is said only on evidence: this log has been right round the ring, so
+  // nothing older is left on it; or the record comes seconds after the last one, in the same power-up, and does
+  // not run on into an old log behind it. A record that cannot have followed the last one, or that runs on into
+  // what lies behind, is a leftover. Anything else is 'doubt': it is shown, and kept out of the log.
+  const cand = slots[ptr.idx];
+  let kind = null, tailWhy = null, doubtHow = null;
   if (cand && cand.seq === ptr.seq && (cand.session === ptr.session || cand.session === ((ptr.session + 1) & 0xFF))) {
     const prev = history.length ? history[history.length - 1] : null;
     const back = prev ? follows(prev, cand) : 1;
-    const after = rec((ptr.idx + 1) % cap);
-    if (ptr.seq > cap) kind = 'tail';            // this log has been right round: nothing older has this number
-    else if (after && after.seq === ptr.seq + 1) {
-      const ahead = follows(cand, after);        // an old log carries on behind it
-      kind = back > ahead ? 'tail' : ahead > back ? null : 'doubt';
-    } else if (back === 2) kind = 'tail';        // seconds after the last record, in the same power-up
-    else {
-      let formatted = formats !== 1;             // has the chip ever held another log?
-      for (let idx = 0; !formatted && idx < cap; idx++) if (idx !== ptr.idx && !mine.has(idx) && rec(idx)) formatted = true;
-      kind = formatted ? (back ? 'doubt' : null) : (back ? 'tail' : 'doubt');
+    const after = slots[(ptr.idx + 1) % cap];
+    const runsOn = !!after && after.seq === ptr.seq + 1 && follows(cand, after) === 2;
+    const alone = !strays.some((r) => r !== cand);          // nothing else here is from an earlier log
+    if (ptr.seq > cap) {
+      kind = 'tail';
+      tailWhy = 'this log has been right round the ring, so no older record has that number';
+    } else if (!back && !alone) {
+      kind = null;                                          // its clock is against it, and an old log lies around
+    } else if (back === 2 && !runsOn) {
+      kind = 'tail';
+      tailWhy = 'it comes ' + dayGap(prev.secs, cand.secs) + ' s after #' + prev.seq + ', in the same power-up';
+    } else if (back === 1 && runsOn) {
+      kind = null;                                          // it belongs with the old log behind it
+    } else {
+      kind = 'doubt';
+      if (!prev) doubtHow = 'this log has no record before it';
+      else if (cand.session !== prev.session) doubtHow = 'its session number is the one after #' + prev.seq + '\'s';
+      else if (cand.secs === null || prev.secs === null) doubtHow = 'it has #' + prev.seq + '\'s session number, and there is no clock to go by';
+      else if (!back) doubtHow = 'it has #' + prev.seq + '\'s session number, but by its clock it was written ' + apartWords(dayGap(cand.secs, prev.secs)) + ' BEFORE it - or more than half a day after';
+      else doubtHow = 'by its clock it was written ' + apartWords(dayGap(prev.secs, cand.secs)) + ' after #' + prev.seq + ', under the same session number';
+      if (runsOn) doubtHow += ', and seconds before the old record that lies behind it';
+      if (alone) doubtHow += '; nothing else on the chip is from an earlier log';
     }
   }
-  return { ptr, formats, history, tail: kind === 'tail' ? cand : null, doubt: kind === 'doubt' ? cand : null };
+  if (kind) withRow(cand);
+  return {
+    ptr, formats, history, older,
+    unreadable: lost.filter((idx) => !(kind && idx === ptr.idx)).length,    // on a full ring that slot held the oldest record
+    leftovers: strays.length - (kind ? 1 : 0),
+    tail: kind === 'tail' ? cand : null, doubt: kind === 'doubt' ? cand : null, tailWhy, doubtHow
+  };
 }
 
 // ---- small formatters -------------------------------------------------------------------------
@@ -1331,21 +1455,43 @@ function buildModel(bytes, meta) {
   const p = new CaptureParser();
   p.feed(bytes);
   p.end();
-  const m = { bytes, parser: p, source: meta.source, fileName: meta.fileName || null, host: p.host };
-  m.info = p.infos.length ? p.infos[0] : null;
-  m.layout = m.info && /^\d+$/.test(m.info.layout || '') ? +m.info.layout : null;
+  const m = { bytes, parser: p, source: meta.source, fileName: meta.fileName || null };
   m.csv = pickCsv(p);
+  // A file can hold more than one grab (a terminal log used twice, two captures joined). The gauge's status line
+  // and the "#HOST" lines that go with the dump on screen are the nearest ones above it - not the first in the file.
+  const anchor = m.csv ? m.csv.order : Infinity;
+  m.host = new Map();
+  for (const g of p.hosts) if (g.at < anchor) m.host = g.map;
+  let k = -1;
+  for (let i = 0; i < p.infos.length; i++) if (p.infoAt[i] < anchor) k = i;
+  m.info = k >= 0 ? p.infos[k] : p.infos.length ? p.infos[0] : null;
+  m.infoBefore = k >= 0;          // only a status line from before the dump can say "the gauge holds more than this"
+  m.layout = m.info && /^\d+$/.test(m.info.layout || '') ? +m.info.layout : null;
   m.log = m.csv && m.csv.header ? readLog(m.csv, m.layout) : null;
   m.old = !!m.csv && !m.csv.framed && ((!!m.log && m.log.oldStyle) || (p.flags.help && !p.infos.length));
   m.bare = !!m.csv && !m.csv.framed && p.flags.logLines === 0 && !p.infos.length && !p.raw.length;
+  if (m.csv && !m.bare) m.csv.breaks = null;       // empty lines mean something only in a plain CSV file
 
+  // The chip image. Verified: the merged lines have the CRC-32 the gauge gave for the whole. Failing that, lines
+  // that pass their own check are NOT enough to put dumps together - lines from before and after a write add up to
+  // a chip that never was. So: one dump that brought every line itself and whose END line is missing (not one whose
+  // END line arrived and disagrees), offered as unverified - or no image at all.
   const w = p.work;
-  if (p.image) m.image = { bytes: p.image.bytes, size: p.image.size, state: 'verified', merged: p.image.merged, good: w.total, total: w.total };
-  else if (w) m.image = { bytes: w.bytes, size: w.size, state: w.good === w.total ? 'unconfirmed' : 'partial', merged: false, good: w.good, total: w.total };
-  else m.image = null;
+  m.image = null;
+  if (p.image) {
+    m.image = { bytes: p.image.bytes, size: p.image.size, state: 'verified', merged: p.image.merged, good: w.total, total: w.total, order: p.image.order };
+  } else if (p.raw.length) {
+    let one = null, most = p.raw[0];
+    for (const r of p.raw) {
+      if (r.good >= most.good) most = r;
+      if (r.good === r.total && !r.headless && !(r.end && r.end.status === 'ok')) one = r;
+    }
+    m.image = one ? { bytes: one.bytes, size: one.size, state: 'unconfirmed', merged: false, good: one.total, total: one.total, order: one.order }
+      : { bytes: null, size: most.size, state: most.good === most.total || w.good === w.total ? 'mismatch' : 'partial', merged: false, good: most.good, total: most.total, order: most.order };
+  }
 
   // When was it taken? The grabbing tool wrote it down; a file with no such line falls back on its own name or date.
-  const grabbed = p.host.get('grabbed') || '';
+  const grabbed = m.host.get('grabbed') || '';
   const iso = /^(\d{4})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)/.exec(grabbed);
   const named = /blackbox-(\d{8}-\d{6})/.exec(meta.fileName || '');
   m.grabbed = iso ? grabbed : null;
@@ -1353,29 +1499,88 @@ function buildModel(bytes, meta) {
     || stampOf(meta.fileDate || new Date());
   m.name = 'blackbox-' + m.stamp;
 
-  m.gaugeClock = p.host.get('gauge_clock') || (m.info ? m.info.rtc : null);
-  const off = p.host.get('gauge_minus_host_s');
+  m.gaugeClock = m.host.get('gauge_clock') || (m.info ? m.info.rtc : null);
+  const off = m.host.get('gauge_minus_host_s');
   m.clockOffset = off !== undefined && /^[+-]?\d+$/.test(off) ? +off : null;
-  m.result = p.host.get('result') || null;
-  m.transport = p.host.get('transport') || null;
+  m.result = m.host.get('result') || null;
+  m.transport = m.host.get('transport') || null;
   m.chip = m.image && m.image.state === 'verified' ? readImage(m.image.bytes) : null;
   m.beyond = beyondTheLog(m);
+  // What only the image holds goes into the log where its numbers put it. Each record on the chip vouches for
+  // itself with its own checksum, so a row decoded from it is as good as one the gauge printed.
+  m.rows = null;
+  const b = m.beyond, extra = b.older.length + b.newer.length + (b.tail ? 1 : 0);
+  if (extra) {
+    m.rows = b.older.map((r) => r.row).concat(m.csv.rows, b.newer.map((r) => r.row), b.tail ? [b.tail.row] : []);
+    m.log = readLog({ header: m.csv.header, rows: m.rows }, m.layout);
+    m.log.src = new Uint8Array(m.log.n);          // 0 = from the log the gauge printed, 1 = from the chip image, 2 = the tail
+    m.log.src.fill(1, 0, b.older.length);
+    m.log.src.fill(1, b.older.length + m.csv.rows.length);
+    if (b.tail) m.log.src[m.log.n - 1] = 2;
+  }
+  m.extra = extra;
   m.verdict = judge(m);
   return m;
 }
 
-// What a verified chip image holds that a verified log does not: records the gauge wrote after it printed the log
-// ('newer'), and the record in the next slot ('tail' / 'doubt', see readImage). Nothing unless the image is at
-// least as new as the log - in a file with several dumps it need not be.
+// What a verified chip image holds that a verified log does not - if the two are the same log at all. One file can
+// hold dumps of two: a format in between, another gauge, a terminal's log file used twice. So every record both
+// hold is compared, character for character (fullest() in tools/blackbox.py):
+//   same: true   older / newer / tail are the image's records the log dump lacks, in that order around it;
+//                doubt: the record in the next slot that may or may not be the last one written;
+//                lost: a record written as the power went that the gauge has since overwritten (image dumped first)
+//   same: false  'apart' says why; nothing of the image is used
+//   same: null   nothing to compare (no readable image, or no verified log in today's columns)
 function beyondTheLog(m) {
-  const c = m.csv, chip = m.chip, none = { newer: [], tail: null, doubt: null };
-  if (!chip || !c || !c.framed || !c.verified) return none;
-  const lastSeq = c.rows.length ? c.lastSeq : 0;
-  if (chip.ptr.seq - 1 < lastSeq) return none;
-  if (c.rows.length && !chip.history.some((r) => r.seq === lastSeq)) return none;      // not the same log at all
-  return { newer: chip.history.filter((r) => r.seq > lastSeq), tail: chip.tail, doubt: chip.doubt };
+  const c = m.csv, chip = m.chip;
+  const out = { same: null, apart: null, imageFirst: false, older: [], newer: [], tail: null, doubt: null, lost: null };
+  if (!chip || !c || !c.framed || !c.verified || !c.header || c.header.join(',') !== KNOWN_HEADER) return out;
+  out.imageFirst = m.image.order < c.order;
+  const rows = new Map();
+  let last = -1;
+  for (const text of c.rows) { const seq = parseInt(text, 10); rows.set(seq, text); if (seq > last) last = seq; }
+  const held = new Map();
+  for (const r of chip.older) held.set(r.seq, r);
+  for (const r of chip.history) held.set(r.seq, r);
+  let clash = 0, first = -1, newest = -1;
+  for (const [seq, r] of held) {
+    if (seq > newest) newest = seq;
+    if (rows.has(seq) && rows.get(seq) !== r.row) { clash++; if (first < 0 || seq < first) first = seq; }
+  }
+  out.same = false;
+  if (clash) { out.apart = 'they disagree about ' + plural(clash, 'record') + ', #' + first + ' the first'; return out; }
+  if (out.imageFirst) {
+    if (held.size && !rows.has(newest)) { out.apart = 'record #' + newest + ', the newest in the image, is not in the log dump'; return out; }
+    out.older = Array.from(held.values()).filter((r) => !rows.has(r.seq)).sort((a, b) => a.seq - b.seq);
+    if (chip.tail && rows.has(chip.tail.seq)) out.lost = chip.tail;       // the gauge has written its next record over it
+    else out.tail = chip.tail;
+  } else {
+    const fresh = chip.history.filter((r) => !rows.has(r.seq));
+    if (rows.size && !held.has(last)) { out.apart = 'record #' + last + ', the last of the log dump, is not in the image'; return out; }
+    if (rows.size && fresh.some((r) => r.seq < last)) { out.apart = 'the image has records in the middle of the log that the log dump lacks'; return out; }
+    out.older = chip.older.filter((r) => !rows.has(r.seq));
+    out.newer = fresh;
+    out.tail = chip.tail && !rows.has(chip.tail.seq) ? chip.tail : null;
+  }
+  out.same = true;
+  out.doubt = chip.doubt;
+  return out;
 }
 const recWords = (r) => '#' + r.seq + (r.secs === null ? '' : ' at ' + hms(r.secs));
+
+// The readings of one record, in words - for a record that is spoken of but is in no table on the page.
+function readingWords(row, layout) {
+  const one = readLog({ header: KNOWN_HEADER.split(','), rows: [row] }, layout);
+  const parts = LAST_COLUMNS.map(([label, unit, name]) => (name === 'rpm' ? '' : label + ' ') + cellText(one, 0, name) + (name === 'rpm' ? ' rpm' : unit ? ' ' + unit : ''));
+  const alarms = one.bits[0].map((bit) => one.alarm(bit).name);
+  return parts.join(', ') + (alarms.length ? '; alarms: ' + alarms.join(', ') : '; no alarms');
+}
+
+// Why a dump is not the one on screen.
+function whyNot(b) {
+  if (b.framed) return csvProblems(b).join('; ') || 'it did not pass its check';
+  return b.closed === 'done' ? 'the lines that carry its checksum are missing' : 'it never reached its end line';
+}
 
 function csvProblems(c) {
   const out = [];
@@ -1401,11 +1606,12 @@ function judge(m) {
   const p = m.parser, c = m.csv, log = m.log, live = m.source === 'gauge';
   const v = { level: 'good', label: 'VERIFIED', lines: [], checks: [], notes: [], csv: 'none', image: 'none' };
   const worse = (level) => { if (level === 'bad' || v.level === 'good') v.level = level; };
-  const n = log ? log.n : 0;
+  const n = log ? log.n : 0, own = c ? c.rows.length : 0;       // 'own': the rows of the dump itself, without what the image adds
 
   if (m.result === 'unplugged') v.lines.push('The gauge was unplugged (or lost power) before the grab finished.');
   else if (m.result === 'stopped') v.lines.push('The grab was stopped before it finished.');
   else if (m.result === 'silent') v.lines.push('The gauge stopped answering.');
+  else if (m.result === 'error') v.lines.push('The grab ended early: the page could not send to the gauge, or something else went wrong on the line. Press Grab again; if this comes back, disconnect and connect again.');
 
   if (!c || !c.header) {
     worse('bad');
@@ -1423,8 +1629,8 @@ function judge(m) {
     }
   } else if (c.framed && c.verified) {
     v.csv = 'verified';
-    v.lines.push(n === 0 ? 'The log is empty: the gauge holds no records it can read in order.'
-      : 'Read ' + plural(n, 'record') + '. The log matches the gauge\'s checksum: this copy is complete and exact.');
+    v.lines.push(own === 0 ? 'The log is empty: the gauge holds no records it can read in order.'
+      : 'Read ' + plural(own, 'record') + '. The log matches the gauge\'s checksum: this copy is complete and exact.');
   } else if (c.framed) {
     v.csv = 'damaged';
     worse('bad');
@@ -1434,9 +1640,11 @@ function judge(m) {
     v.lines.push(live ? 'Check the cable and press Grab again.' : 'If you can, grab the log again.');
     if (m.chip) v.lines.push('The chip image did arrive intact, and the whole log is in it: save the capture (.txt) and run tools/blackbox.py show on it on a computer.');
   } else {
+    if (m.bare && /-INCOMPLETE\.csv$/i.test(m.fileName || '')) v.checks.push([false, 'the name of this file says it was saved from a copy of the log that was damaged or cut short']);
     v.csv = 'unverified';
     worse('warn');
     v.label = m.old ? 'UNVERIFIED (old firmware)' : 'UNVERIFIED (no checksum)';
+    if (m.bare && c.breaks && c.breaks.length) v.notes.push('This file holds ' + (c.breaks.length + 1) + ' runs of records with an empty line between them, as tools/blackbox.py decode --leftovers writes old logs out. Each run is shown apart from the next: the numbers of one old log can run straight on into another.');
     v.lines.push('Read ' + plural(n, 'record') + '. ' + (m.old
       ? 'This gauge runs older firmware, which sends its log without a checksum: nothing proves this copy is complete.'
       : m.bare ? 'A plain CSV file carries no checksum: nothing proves this copy is complete or unchanged.'
@@ -1454,10 +1662,26 @@ function judge(m) {
     }
   }
 
-  // History behind a damaged record: the gauge counts it, the CSV cannot reach it, the chip image still has it.
-  if (v.csv === 'verified' && m.info && +m.info.records > c.rows.length) {
+  // A file can hold more than one grab. What is on screen is the last dump that passed its check: say so when a
+  // later one is in the file and did not.
+  const at = c ? p.csv.indexOf(c) : -1;
+  if (c && at < p.csv.length - 1 && (v.csv === 'verified' || v.csv === 'unverified')) {
     worse('warn');
-    v.lines.push('The gauge holds ' + plural(+m.info.records, 'record') + ' but only ' + group(c.rows.length)
+    v.lines.push('NOTE: this file holds a later log dump that did not come through (' + whyNot(p.csv[p.csv.length - 1]) + '). What is shown here is dump ' + (at + 1) + ' of '
+      + p.csv.length + ', taken before it - the gauge may have recorded more since.');
+  }
+
+  const more = m.beyond, chip = m.chip;
+  const range = (list) => recWords(list[0]) + (list.length > 1 ? ' to ' + recWords(list[list.length - 1]) : '');
+  // History behind a damaged record: the gauge counts it, its own log cannot reach it, the chip image still has it.
+  if (more.older.length && !more.imageFirst) {
+    worse('warn');
+    v.lines.push('A damaged record breaks the gauge\'s own log: it could print only what comes after the damage (' + plural(own, 'record') + '). The ' + plural(more.older.length, 'record')
+      + ' before it (' + range(more.older) + ') ' + (more.older.length === 1 ? 'is' : 'are') + ' read from the chip image and shown below'
+      + (chip.unreadable ? '; ' + plural(chip.unreadable, 'record') + ' cannot be read at all.' : '.'));
+  } else if (v.csv === 'verified' && m.info && m.infoBefore && +m.info.records > own) {
+    worse('warn');
+    v.lines.push('The gauge holds ' + plural(+m.info.records, 'record') + ' but only ' + group(own)
       + ' can be read in order: a damaged record breaks the history. The rest is still in the chip image. Save the .bin and decode it on a computer with tools/blackbox.py decode.');
   }
   if (log && log.badCount) {
@@ -1471,12 +1695,23 @@ function judge(m) {
     v.image = 'verified';
     v.lines.push('The chip image (' + group(img.size) + ' bytes) matches its checksum too.'
       + (img.merged ? ' It was put together from more than one try; every line and the whole image checked out.' : ''));
-  } else if (img && img.good > 0) {
-    v.image = img.state;
+    if (p.image.block < p.raw.length - 1) {
+      worse('warn');
+      v.lines.push('NOTE: this file holds a later chip image dump that did not come through. The image used here is dump ' + (p.image.block + 1) + ' of ' + p.raw.length + ', taken before it.');
+    }
+  } else if (img && img.state === 'unconfirmed') {
+    v.image = 'unconfirmed';
     worse('warn');
-    v.lines.push(img.state === 'unconfirmed'
-      ? 'The chip image is NOT verified: every line arrived intact, but put together they do not match the gauge\'s checksum (the chip may have been written to between tries).'
-      : 'The chip image is NOT complete: ' + group(img.good) + ' of ' + group(img.total) + ' lines arrived intact.');
+    v.lines.push('The chip image is NOT verified: every line arrived intact, but the line that carries the gauge\'s checksum for the whole image did not. The .bin offered here is that one dump as it arrived.');
+  } else if (img && img.state === 'mismatch') {
+    v.image = 'mismatch';
+    worse('warn');
+    v.lines.push('The chip image did NOT come through: every line arrived intact, but together they do not match the gauge\'s checksum - they are not all of one reading of the chip. '
+      + 'No .bin is offered; the capture (.txt) keeps every line.');
+  } else if (img && img.good > 0) {
+    v.image = 'partial';
+    worse('warn');
+    v.lines.push('The chip image is NOT complete: ' + group(img.good) + ' of ' + group(img.total) + ' lines arrived intact. No .bin is offered; the capture (.txt) keeps what arrived.');
   } else if (p.raw.length || (live && c && c.framed)) {
     worse('warn');
     v.lines.push(p.raw.length ? 'The chip image did not arrive.' : 'No chip image was taken.');
@@ -1486,20 +1721,35 @@ function judge(m) {
     v.notes.push('This file holds the log only, no chip image.');
   }
 
-  const more = m.beyond;
+  if (more.same === false) {
+    worse('warn');
+    v.lines.push('NOTE: the chip image in this file is not the same log as the log shown here (' + more.apart + '). It was dumped ' + (more.imageFirst ? 'before' : 'after')
+      + ' the log: the chip was formatted or went on recording over it in between, or it is another gauge\'s. Nothing from the image is shown. '
+      + 'To read it, save the .bin and run tools/blackbox.py decode on it on a computer.');
+  }
   if (more.tail) {
     worse('warn');
-    v.lines.push('The chip image holds one record more than the log: ' + recWords(more.tail) + '. The gauge wrote it and lost power before it could count it, '
-      + 'so its own log leaves it out. It is the last thing the gauge recorded. Its readings are not on this page: save the capture (.txt) and run '
-      + 'tools/blackbox.py show on it on a computer.');
-  } else if (more.doubt) {
-    v.notes.push('The chip image has a record in the slot the next one would go to (' + recWords(more.doubt) + '). It fits both as the record written when the '
-      + 'power went and as one left over from before a format; the chip does not say which. tools/blackbox.py show, run on the saved capture on a computer, prints it.');
+    v.lines.push('The chip image holds one record more than the log the gauge printed: ' + recWords(more.tail) + '. The gauge wrote it and lost power before it could count it, '
+      + 'so its own log leaves it out. It is the last thing the gauge recorded, and it is shown below as the last record. (It is taken for this log\'s because ' + chip.tailWhy + '.)');
+  }
+  if (more.lost) {
+    worse('warn');
+    v.lines.push('The chip image in this file was dumped before the log. It holds a record the log does not: ' + recWords(more.lost) + ', written as the power went (taken for the log\'s because '
+      + chip.tailWhy + '). The gauge has since written its next record over it. Its readings: ' + readingWords(more.lost.row, m.layout) + '.');
+  }
+  if (more.doubt) {
+    worse('warn');
+    v.lines.push('The chip image has one more record, ' + recWords(more.doubt) + ', in the slot the next one goes to. It fits both as the record written when the power went and as one '
+      + 'left over from before a format; the chip does not say which (' + chip.doubtHow + '), so it is not in the log below. Its readings: ' + readingWords(more.doubt.row, m.layout) + '.');
+  }
+  if (more.older.length && more.imageFirst) {
+    v.notes.push('The chip image in this file was dumped before the log and still holds ' + plural(more.older.length, 'record') + ' (' + range(more.older) + ') that the log no longer does: '
+      + 'the gauge has overwritten them since. They are read from the image and shown below.');
   }
   if (more.newer.length) {
     const k = more.newer.length;
-    v.notes.push('While this was being read the gauge recorded ' + plural(k, 'more record') + ' (' + recWords(more.newer[0]) + (k > 1 ? ' to ' + recWords(more.newer[k - 1]) : '')
-      + '): ' + (k === 1 ? 'it is' : 'they are') + ' in the chip image, not in the log above. A gauge that is powered with an alarm showing keeps recording.');
+    v.notes.push('The chip image was dumped after the log and holds ' + plural(k, 'more record') + ' (' + range(more.newer) + '): the gauge recorded ' + (k === 1 ? 'it' : 'them')
+      + ' in between. ' + (k === 1 ? 'It is' : 'They are') + ' read from the image and shown below. A gauge that is powered with an alarm showing keeps recording.');
   }
 
   if (m.info && /^\d+$/.test(m.info.capacity || '') && +m.info.records >= +m.info.capacity) {
@@ -1515,13 +1765,14 @@ function judge(m) {
   return v;
 }
 
-// The log as a .csv file. For a verified dump these are the very bytes the checksum covers. Rows from old firmware
+// The log as a .csv file. For a verified dump these are the very bytes the checksum covers - plus, where the chip
+// image holds records the dump lacks, those rows in their places (the page says so). Rows from old firmware
 // are written in today's column format (empty time, roof switches as a number, 0x in front of the alarm mask) so a
 // spreadsheet reads every file from this page the same way; the capture file keeps them as they came.
 function csvFile(m) {
   const c = m.csv;
   if (!c || !c.header) return null;
-  let rows = c.rows;
+  let rows = m.rows || c.rows;
   if (m.log && m.log.oldStyle) {
     const at = m.log.at, t = at.get('time'), r = at.get('roof_sw'), a = at.get('alarm_hex');
     rows = m.log.cells.map((cells) => {
@@ -1533,7 +1784,7 @@ function csvFile(m) {
     });
   }
   const bytes = bytesOf(c.header.join(',') + '\n' + rows.map((row) => row + '\n').join(''));
-  if (c.verified && crc32(0, bytes, 0, bytes.length) !== c.end.crc32) throw new Error('internal error: the CSV about to be saved is not the CSV that was checked');
+  if (c.verified && !m.rows && crc32(0, bytes, 0, bytes.length) !== c.end.crc32) throw new Error('internal error: the CSV about to be saved is not the CSV that was checked');
   return bytes;
 }
 
@@ -1759,6 +2010,7 @@ class Link {
     this.gone = false;
     this.stop = false;         // the Stop button
     this.dumping = false;      // a dump may be running on the gauge: nothing but 'q' may be sent
+    this.settling = false;     // settle() is letting the line go quiet: Stop is not heard until it has
     this.waker = null;
     transport.onData = (bytes) => {
       this.rx += bytes.length;
@@ -1808,7 +2060,7 @@ class Link {
       const look = () => {
         if (test()) return finish(resolve, 'ok');
         if (this.gone) return finish(reject, new GaugeGone());
-        if (this.stop) return finish(reject, new Stopped());
+        if (this.stop && !this.settling) return finish(reject, new Stopped());
         const now = performance.now();
         if (opt.progress) { const at = opt.progress(); if (at !== mark) { mark = at; moved = now; } }
         const alive = opt.progress ? moved : Math.max(t0, this.lastRx);
@@ -1826,11 +2078,18 @@ class Link {
 
   // After a dump that went wrong: stop it if it may still be running, then let the line go quiet, so the next try
   // starts clean and its first lines are its own.
+  // Stop is not heard in here (a second press of the button must not cut this short): the flag that says "a dump
+  // may be running" is only cleared once the line has gone quiet, and nothing may be sent while it is set.
   async settle(abort) {
-    if (abort) await this.send('q');     // with no dump running the gauge ignores 'q' (older firmware prints its help)
-    const t0 = performance.now();
-    await this.wait(() => { const now = performance.now(); return now - t0 > QUIET_MS && now - this.lastRx > QUIET_MS; }, { timeout: SETTLE_MAX_MS });
-    this.dumping = false;
+    this.settling = true;
+    try {
+      if (abort) await this.send('q');   // with no dump running the gauge ignores 'q' (older firmware prints its help)
+      const t0 = performance.now();
+      await this.wait(() => { const now = performance.now(); return now - t0 > QUIET_MS && now - this.lastRx > QUIET_MS; }, { timeout: SETTLE_MAX_MS });
+      this.dumping = false;
+    } finally {
+      this.settling = false;
+    }
   }
 }
 
@@ -1969,6 +2228,7 @@ async function grab() {
   const awake = await stayAwake();
   try {
     progress('Asking the gauge for its status…', 0, 0);
+    if (link.dumping) await link.settle(true);       // a grab that ended badly left this behind: clear the line first
     const who = await probe(link, p);
     cap.infoAt = who.at || 0;
     if (who.proto === 'bbx') await grabChecked(link, cap);
@@ -1984,6 +2244,9 @@ async function grab() {
     } else {
       cap.result = 'error';
       console.error(e);
+      // For all the page knows a dump is running on the gauge: stop it and let the line go quiet, or the next grab
+      // could not send a thing.
+      try { await link.settle(link.dumping); } catch (e2) { if (e2 instanceof GaugeGone) cap.result = 'unplugged'; }
     }
   } finally {
     link.sink = null;
@@ -2229,14 +2492,18 @@ function download(bytes, name, type) {
 }
 
 // What can be saved from the capture on screen: [suffix, bytes, mime type, button text].
+// What can be saved: [kind, bytes, type, the button's words, the end of the file's name]. A file that is not what its
+// kind promises says so in its NAME - a .csv or .bin carries nothing else that could.
 function saveables(m) {
   const out = [];
-  if (!m.bare) out.push(['.txt', m.bytes, 'text/plain', 'Save the capture (.txt)']);
+  if (!m.bare) out.push(['.txt', m.bytes, 'text/plain', 'Save the capture (.txt)', '.txt']);
   let csv = null;
   try { csv = csvFile(m); } catch (e) { console.error(e); }
-  if (csv) out.push(['.csv', csv, 'text/csv', 'Save the log (.csv)']);
-  if (m.image && m.image.good > 0) {
-    out.push(['.bin', m.image.bytes, 'application/octet-stream', m.image.state === 'verified' ? 'Save the chip image (.bin)' : 'Save the chip image (.bin, NOT verified)']);
+  const cutShort = !!m.verdict && m.verdict.csv === 'damaged';
+  if (csv) out.push(['.csv', csv, 'text/csv', cutShort ? 'Save what arrived of the log (.csv, INCOMPLETE)' : 'Save the log (.csv)', cutShort ? '-INCOMPLETE.csv' : '.csv']);
+  if (m.image && m.image.bytes) {
+    const sure = m.image.state === 'verified';
+    out.push(['.bin', m.image.bytes, 'application/octet-stream', sure ? 'Save the chip image (.bin)' : 'Save the chip image (.bin, NOT verified)', sure ? '.bin' : '-UNVERIFIED.bin']);
   }
   return out;
 }
@@ -2322,6 +2589,7 @@ function setState(state) {
   $('btnGrab').hidden = !connected;
   $('btnGrab').disabled = app.noFram;
   $('btnStop').hidden = !grabbing;
+  $('btnStop').disabled = false;
   $('btnDisconnect').hidden = !connected;
   $('btnChoose').hidden = !(idle && app.remembered);
   $('beforeYouPlug').hidden = !idle;
@@ -2507,7 +2775,8 @@ function show(m, kept) {
   Object.assign(root.dataset, {
     level: v.level, csv: v.csv, image: v.image, rows: log ? log.n : 0, sessions: log ? log.sessions.length : 0,
     old: m.old ? '1' : '0', name: m.name, result: m.result || '', logTries: m.host.get('log_tries') || '', imageTries: m.host.get('image_tries') || '',
-    beyond: m.beyond.tail ? 'tail:' + m.beyond.tail.seq : m.beyond.doubt ? 'doubt:' + m.beyond.doubt.seq : '', newer: m.beyond.newer.length
+    beyond: m.beyond.tail ? 'tail:' + m.beyond.tail.seq : m.beyond.doubt ? 'doubt:' + m.beyond.doubt.seq : m.beyond.lost ? 'lost:' + m.beyond.lost.seq : '',
+    newer: m.beyond.newer.length, older: m.beyond.older.length, apart: m.beyond.same === false ? '1' : '0', dumpRows: m.csv ? m.csv.rows.length : 0
   });
   $('resultH').textContent = m.source === 'gauge' ? 'The log, just read from the gauge' : m.source === 'kept' ? 'Kept log ' + m.name : 'From the file ' + m.fileName;
 
@@ -2534,7 +2803,7 @@ function show(m, kept) {
 
 function drawSave(m, kept) {
   const items = saveables(m);
-  const save = ([suffix, bytes, type]) => download(bytes, m.name + suffix, type);
+  const save = (it) => download(it[1], m.name + it[4], it[2]);
   const kids = [];
   if (items.length > 1) {
     kids.push(h('button', { type: 'button', class: 'primary', dataset: { save: 'all' }, onclick: () => items.forEach((it, i) => setTimeout(() => save(it), i * 350)) },
@@ -2542,7 +2811,7 @@ function drawSave(m, kept) {
   }
   for (const it of items) kids.push(h('button', { type: 'button', dataset: { save: it[0] }, onclick: () => save(it) }, it[3]));
   // Sharing: Android's share sheet takes text and CSV files, not arbitrary binary - so the capture and the CSV.
-  const files = items.filter((it) => it[0] !== '.bin').map((it) => new File([it[1]], m.name + it[0], { type: it[2] }));
+  const files = items.filter((it) => it[0] !== '.bin').map((it) => new File([it[1]], m.name + it[4], { type: it[2] }));
   let canShare = false;
   try { canShare = files.length > 0 && !!navigator.canShare && navigator.canShare({ files }); } catch (e) { /* no share sheet here */ }
   if (canShare) {
@@ -2550,6 +2819,7 @@ function drawSave(m, kept) {
   }
   $('saveRow').replaceChildren(...kids);
   $('saveNote').textContent = (items.length ? 'Files are named ' + m.name + '. Keep the .txt: the others can be made again from it. ' : '')
+    + (m.extra ? 'The .csv holds every record shown here: the gauge\'s own log and the ' + plural(m.extra, 'record') + ' read from the chip image. ' : '')
     + (kept ? 'A copy is kept on this device (see "Kept on this device").' : '');
 }
 
@@ -2560,7 +2830,8 @@ function tile(label, value, more, small) {
 function drawTiles(m) {
   const log = m.log, f = m.info;
   const kids = [
-    tile('Records', group(log.n), f && /^\d+$/.test(f.records) && +f.records !== log.n ? 'the gauge holds ' + group(+f.records) : 'one every 1-2 seconds'),
+    tile('Records', group(log.n), m.extra ? group(m.csv.rows.length) + ' from the gauge\'s log, ' + group(m.extra) + ' from the chip image'
+      : f && m.infoBefore && /^\d+$/.test(f.records) && +f.records > m.csv.rows.length ? 'the gauge holds ' + group(+f.records) : 'one every 1-2 seconds'),
     tile('Sessions', group(log.sessions.length), 'power-ups of the gauge')
   ];
   const taken = dateWords(m.grabbed);
@@ -2597,19 +2868,24 @@ const LAST_COLUMNS = [
 
 // Which records are "the last moments". The moment that matters is where the engine last turned - not the end of
 // the log, which is often the gauge sitting powered with an alarm showing: after the car stopped, or switched on
-// again to take this very dump. (The firmware's own test for "the engine is turning": rpm above zero.)
+// again to take this very dump. "Turning" is the firmware's own test: the engine computer is on line and rpm is
+// above zero. A record whose engine readings are stale (log.stale: NO CAN, or the repeats just before it comes up)
+// only repeats the last rpm the gauge received; it is not a turning engine.
 function lastMoments(log) {
   const rpm = log.num.rpm, sess = log.num.session, n = log.n;
   const same = (i, j) => !sess || sess[i] === sess[j] || (isNaN(sess[i]) && isNaN(sess[j]));
-  let stop = -1;
-  if (rpm) for (let i = n - 1; i >= 0 && stop < 0; i--) if (rpm[i] > 0) stop = i;
-  if (stop < 0 || stop === n - 1) return { from: Math.max(0, n - LAST_ROWS), to: n, stop, stay: 0, later: 0, laterSessions: 0 };
+  const known = !!rpm && rpm.some((x) => !isNaN(x));                       // is there an rpm reading at all?
+  let stop = -1, stale = false;
+  if (rpm) for (let i = n - 1; i >= 0 && stop < 0; i--) { if (rpm[i] > 0) { if (log.stale[i]) stale = true; else stop = i; } }
+  if (stop < 0 || stop === n - 1) return { from: Math.max(0, n - LAST_ROWS), to: n, stop, stay: 0, later: 0, laterSessions: 0, known, stale, blind: false };
   let to = stop + 1;
   while (to < n && to - stop <= AFTER_STOP && same(to, stop)) to++;       // a few more, to show how it stopped
   let end = to, laterSessions = 0;
   while (end < n && same(end, stop)) end++;                                // the rest of that power-up
   for (let i = end; i < n; i++) if (i === end || !same(i, i - 1)) laterSessions++;
-  return { from: Math.max(0, stop + 1 - LAST_ROWS), to, stop, stay: end - to, later: n - end, laterSessions };
+  // 'blind': the very next record already carries NO CAN - the gauge lost the engine computer, and from there on
+  // the log cannot say whether the engine turned.
+  return { from: Math.max(0, stop + 1 - LAST_ROWS), to, stop, stay: end - to, later: n - end, laterSessions, known, stale, blind: !!log.stale[stop + 1] && same(stop + 1, stop) };
 }
 
 // THE LAST MOMENTS: the records up to where the engine last turned (or the log's last ones), newest at the bottom.
@@ -2631,24 +2907,31 @@ function drawLast(m) {
     const up = log.bits[i].map((b) => log.alarm(b));
     const events = log.events.filter((e) => e.i === i);
     const marks = () => up.map((a) => sevMark(a.sev, a.name)).concat(events.map((e) => sevMark('event', eventWords(e))));
-    const any = up.length + events.length > 0, last = i === log.n - 1, stop = early && i === lm.stop;
-    body.append(h('tr', { class: 'rec' + (any ? ' has' : '') + (last || stop ? ' last' : ''), dataset: { seq: log.cells[i][0] } },
-      h('th', { scope: 'row' }, isNaN(log.tod[i]) ? '' : hms(log.tod[i]),
-        h('span', { class: 'seqsub' }, '#' + log.cells[i][0] + (stop ? ' · engine last turning' : last ? ' · last record' : ''))),
+    const any = up.length + events.length > 0, last = i === log.n - 1, stop = early && i === lm.stop, src = log.src ? log.src[i] : 0;
+    const tag = (stop ? (lm.blind ? ' · engine last known to be turning' : ' · engine last turning') : last ? ' · last record' : '')
+      + (src === 2 ? ' · written as the power went (from the chip image)' : src === 1 ? ' · from the chip image' : '')
+      + (log.stale[i] && !log.noCan[i] ? ' · repeats the last engine readings received (NO CAN follows)' : '');
+    body.append(h('tr', { class: 'rec' + (any ? ' has' : '') + (last || stop ? ' last' : ''), dataset: { seq: log.cells[i][0], src: src ? (src === 2 ? 'tail' : 'image') : 'log' } },
+      h('th', { scope: 'row' }, isNaN(log.tod[i]) ? '' : hms(log.tod[i]), h('span', { class: 'seqsub' }, '#' + log.cells[i][0] + tag)),
       h('td', { class: 'l wrap ac' }, any ? marks() : '–'),
       cols.map((c) => h('td', null, cellText(log, i, c[2])))));
     if (any) body.append(h('tr', { class: 'ar' }, h('td', { colspan: cols.length + 2 }, h('div', { class: 'stick' }, marks()))));
     table.append(body);
   }
   const rest = log.n - lm.to;
-  if (rest) table.append(aside('… then ' + plural(rest, 'more record') + ' with the engine stopped. Every record is in the table further down.'));
-  if (m.beyond.tail && lm.to === log.n) table.append(aside('One more record, ' + recWords(m.beyond.tail) + ', is in the chip image only (see the top of this page).'));
+  if (rest) table.append(aside('… then ' + plural(rest, 'more record') + (lm.blind ? ' without the engine computer (NO CAN).' : ' with the engine stopped.') + ' Every record is in the table further down.'));
+  if (m.beyond.doubt && lm.to === log.n) table.append(aside('The chip image has one more record, ' + recWords(m.beyond.doubt) + ', that may or may not belong here (see the top of this page).'));
   $('lastWrap').replaceChildren(table);
 
   const cut = m.verdict.csv === 'damaged', shown = lm.to - from;
   const where = (i) => '#' + log.cells[i][0] + (isNaN(log.tod[i]) ? '' : ' at ' + hms(log.tod[i]));
   let title = 'The last moments', note;
-  if (lm.stop < 0) {
+  if (!lm.known) {
+    note = 'This log has no readable engine speed (rpm), so this page cannot tell where the engine last turned. Its final ' + plural(shown, 'record') + ', newest at the bottom.';
+  } else if (lm.stop < 0 && lm.stale) {
+    note = 'No record in this log shows the engine turning while the engine computer was on line: the rpm figures are the last ones the gauge received before it lost the computer (NO CAN). '
+      + 'Its final ' + plural(shown, 'record') + ', newest at the bottom.';
+  } else if (lm.stop < 0) {
     note = 'The engine does not turn anywhere in this log: the gauge was powered with an alarm showing. Its final ' + plural(shown, 'record') + ', newest at the bottom.';
   } else if (!early) {
     note = 'The log stops with the engine turning. The final ' + plural(shown, 'record') + ' before it stops, newest at the bottom.';
@@ -2657,11 +2940,16 @@ function drawLast(m) {
     const after = lm.to - lm.stop - 1, parts = [];
     if (lm.stay) parts.push(group(lm.stay) + ' in the same session');
     if (lm.later) parts.push(group(lm.later) + ' in ' + plural(lm.laterSessions, 'later session') + ' - power-ups with an alarm showing and the engine stopped, such as one to take this dump');
-    note = 'The engine last turns in ' + where(lm.stop) + '. The ' + plural(lm.stop + 1 - from, 'record') + ' up to there' + (after ? ', and the first ' + after + ' after' : '')
-      + ', newest at the bottom.' + (rest ? ' Then ' + plural(rest, 'more record') + ' with the engine stopped: ' + parts.join('; ') + '.' : '');
+    note = (lm.blind
+      ? 'The last record that shows the engine turning is ' + where(lm.stop) + '. Right after it the gauge lost the engine computer (NO CAN): from there on the engine readings are the last ones '
+        + 'it received, not live ones, and the log does not say when the engine stopped. '
+      : 'The engine last turns in ' + where(lm.stop) + '. ')
+      + 'The ' + plural(lm.stop + 1 - from, 'record') + ' up to there' + (after ? ', and the first ' + after + ' after' : '')
+      + ', newest at the bottom.' + (rest ? ' Then ' + plural(rest, 'more record') + (lm.blind ? '' : ' with the engine stopped') + ': ' + parts.join('; ') + '.' : '');
   }
   $('lastH').textContent = cut ? 'The last records that arrived' : title;
-  $('lastNote').textContent = (cut ? 'This copy is damaged or cut short: these may NOT be the last records the gauge holds. ' : '') + note + ' "–" means no reading.';
+  $('lastNote').textContent = (cut ? 'This copy is damaged or cut short: these may NOT be the last records the gauge holds. ' : '') + note + ' "–" means no reading.'
+    + (m.extra ? ' Records marked "from the chip image" are not in the log the gauge printed; they were read from the chip image.' : '');
 }
 
 function statItem(key, label, x, unit, log, none) {
@@ -2675,7 +2963,7 @@ function sessionTitle(log, sess) {
 function sessionSpan(sess) {
   if (sess.clock === 'unset') return 'gauge clock not set';
   const range = hms(sess.firstTod) + ' to ' + hms(sess.lastTod);
-  return isNaN(sess.span) ? range + (sess.clock === 'partly' ? ' (clock set part-way)' : ' (clock changed part-way)') : range + ' · ' + span(sess.span);
+  return isNaN(sess.span) ? range + ' (clock set part-way)' : range + ' · ' + span(sess.span);
 }
 
 function drawSessions(m) {
@@ -3050,7 +3338,8 @@ function setupTable(m) {
   $('tableH').textContent = 'Every record (' + group(log.n) + ')';
   $('tablePick').replaceChildren(h('option', { value: 'all' }, 'All sessions'),
     ...log.sessions.map((sess) => h('option', { value: sess.k }, sessionTitle(log, sess) + ' · ' + plural(sess.n, 'record'))));
-  $('tableNote').textContent = 'Exactly as the gauge logged it; the column names are those of the .csv file. "–" means no data.';
+  $('tableNote').textContent = 'Exactly as the gauge logged it; the column names are those of the .csv file. "–" means no data.'
+    + (m.extra ? ' Rows with a bar at the left were read from the chip image: they are not in the log the gauge printed.' : '');
   if ($('tableBox').open) drawTable(); else $('tableWrap').replaceChildren();
 }
 
@@ -3082,7 +3371,7 @@ function tableMore() {
   const stop = Math.min(total, table.next + TABLE_CHUNK), rows = [];
   for (let j = table.next; j < stop; j++) {
     const i = table.newest ? table.b - 1 - j : table.a + j;
-    rows.push(h('tr', null, log.cells[i].map((text, c) => {
+    rows.push(h('tr', { class: log.src && log.src[i] ? 'fromimg' : null, title: log.src && log.src[i] ? 'read from the chip image' : null }, log.cells[i].map((text, c) => {
       const bad = log.badAt.has(i * 1024 + c);
       return h(c === 0 ? 'th' : 'td', { scope: c === 0 ? 'row' : null, class: text === '' ? 'nodata' : bad ? 'badcell' : null, 'aria-label': text === '' ? 'no data' : null }, text === '' ? '–' : text);
     })));
@@ -3122,9 +3411,14 @@ function drawTech(m) {
       ['formatted', plural(k.formats, 'time')],
       ['log pointer', 'the next record is #' + k.ptr.seq + ', into slot ' + k.ptr.idx + ' (last session to log: ' + k.ptr.session + ')'],
       ['history', k.history.length ? plural(k.history.length, 'record') + ', #' + k.history[0].seq + ' to #' + k.history[k.history.length - 1].seq : 'no records'],
-      ['in the next slot', k.tail ? 'record ' + recWords(k.tail) + ': written, never counted (the power went)'
-        : k.doubt ? 'record ' + recWords(k.doubt) + ': the last one written, or one left over from before a format - the chip does not say'
-          : 'nothing that belongs to this log']
+      ['behind a damaged record', k.older.length ? plural(k.older.length, 'record') + ', #' + k.older[0].seq + ' to #' + k.older[k.older.length - 1].seq
+        + (k.unreadable ? '; ' + plural(k.unreadable, 'record') + ' unreadable' : '') : k.unreadable ? plural(k.unreadable, 'record') + ' unreadable' : 'nothing'],
+      ['in the next slot', k.tail ? 'record ' + recWords(k.tail) + ': written, never counted (the power went) - ' + k.tailWhy
+        : k.doubt ? 'record ' + recWords(k.doubt) + ': the last one written, or one left over from before a format - the chip does not say (' + k.doubtHow + ')'
+          : 'nothing that belongs to this log'],
+      ['row of that record', k.tail ? k.tail.row : k.doubt ? k.doubt.row : '-'],
+      ['not part of this log', k.leftovers ? plural(k.leftovers, 'record') + ' (left over from before a format, as a rule): tools/blackbox.py decode --leftovers reads them' : 'nothing'],
+      ['same log as the log dump', m.beyond.same === null ? 'not compared' : m.beyond.same ? 'yes: every record both hold is the same, character for character' : 'NO: ' + m.beyond.apart]
     ]));
   }
   if (m.log && m.log.bad.length) {
@@ -3174,7 +3468,8 @@ function boot() {
   $('btnDisconnect').addEventListener('click', disconnect);
   $('btnStop').addEventListener('click', () => {
     const link = app.link;
-    if (!link || ui.state !== 'grabbing') return;
+    if (!link || ui.state !== 'grabbing' || $('btnStop').disabled) return;
+    $('btnStop').disabled = true;                // one press is enough; it comes back with the next grab
     say('Stopping…');
     link.stop = true;
     if (link.waker) link.waker();

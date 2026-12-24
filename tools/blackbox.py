@@ -250,6 +250,9 @@ class CaptureParser:
         self._buf = bytearray()
         self.info = None            # the last #BBX INFO line, as a dict
         self.host = {}              # '#HOST key=value' lines a tool wrote above the transcript
+        self.hosts = []             # every group of such lines, as [dumps begun before it, dict]
+        self.infos = []             # every #BBX INFO line, as (dumps begun before it, dict)
+        self._host_open = False
         self.saw_help = False       # the console's help text: firmware that knows no 'i'
         self.saw_unavailable = False
         self.csv_blocks = []
@@ -300,12 +303,19 @@ class CaptureParser:
     def _line(self, line):
         if len(line) > 2000:            # no line of a dump is a tenth of that; do not let a
             line = line[-2000:]         # megabyte of digits be searched for a row
+        hosted = line.startswith(b"#HOST ") and self._raw is None
+        if hosted:                      # lines that follow one another are one group: one grab's facts
+            if not self._host_open:
+                self.hosts.append([self.opened, {}])
+            self.hosts[-1][1].update(_keyvals(line.split()[1:]))
+            self.host = self.hosts[-1][1]
+        if line.strip():
+            self._host_open = hosted
+        if hosted:
+            return
         at = line.find(MARKER)
         if at >= 0:
             self._marker(line[at:].split())
-            return
-        if line.startswith(b"#HOST "):
-            self.host.update(_keyvals(line.split()[1:]))
             return
 
         if self._raw is not None:
@@ -380,6 +390,7 @@ class CaptureParser:
         kv = _keyvals(tok[2:])
         if kind == b"INFO":
             self.info = kv
+            self.infos.append((self.opened, kv))
         elif kind == b"CSV" and edge == b"BEGIN":
             self._close_open()
             self._legacy_announced = None
@@ -405,6 +416,17 @@ class CaptureParser:
             self._raw = None
 
     # -- what came of it --------------------------------------------------------------
+
+    def facts_of(self, blk):
+        """Make host and info those of the capture this dump is from: the nearest '#HOST'
+        group and status line above it. One file can hold more than one capture - a
+        terminal's log file used twice, two captures joined - and the first or the last
+        lines in it then speak for another day."""
+        at = blk.order if blk is not None else self.opened
+        groups = [g for begun, g in self.hosts if begun <= at]
+        self.host = groups[-1] if groups else {}
+        infos = [kv for begun, kv in self.infos if begun <= at]
+        self.info = infos[-1] if infos else (self.infos[0][1] if self.infos else None)
 
     def best_csv(self):
         """The newest good new-style block, else the newest plausible legacy one, else None."""
@@ -509,9 +531,10 @@ def csv_text(blk):
 
 class Row:
     """One CSV row with the cells turned into numbers. Empty cell = None, never 0."""
-    __slots__ = ("seq", "session", "time", "secs", "cells", "alarms", "bits")
+    __slots__ = ("seq", "session", "time", "secs", "cells", "alarms", "bits", "brk")
 
     def __init__(self, names, cells):
+        self.brk = False            # an empty line stood before this row: another log starts here
         self.cells = dict(zip(names, cells))
         self.seq = _int(self.cells.get("seq"))
         self.session = _int(self.cells.get("session"))
@@ -546,7 +569,17 @@ class Row:
 
 
 def load_rows(text):
-    lines = [ln for ln in text.replace("\r", "").split("\n") if ln]
+    # An empty line between rows is a break: 'decode --leftovers' puts one between the
+    # old logs it writes out, whose numbers can run straight on from one into the next.
+    lines, breaks, blank = [], set(), False
+    for ln in text.replace("\r", "").split("\n"):
+        if not ln:
+            blank = True
+            continue
+        if blank and len(lines) > 1:
+            breaks.add(len(lines) - 1)          # counted in rows, the header line apart
+        blank = False
+        lines.append(ln)
     if not lines or not lines[0].startswith("seq,"):
         raise Problem("that is not a black-box CSV (the first line should start with 'seq,')")
     names = lines[0].split(",")
@@ -554,12 +587,14 @@ def load_rows(text):
     first = next((ln.split(",") for ln in body if ln.count(",") == len(names) - 1), None)
     if first is not None and "alarm_hex" in names and not first[names.index("alarm_hex")].startswith("0x"):
         body = modernise(lines[0], body)   # a CSV pasted out of an old dump
-    rows = []
-    for line in body:
+    rows, brk = [], False
+    for n, line in enumerate(body):
+        brk = brk or n in breaks
         cells = line.split(",")
         if len(cells) != len(names) or _int(cells[0]) is None:
             continue
         rows.append(Row(names, cells))
+        rows[-1].brk, brk = brk, False
     return rows
 
 
@@ -934,6 +969,8 @@ def _clock(secs):
 
 
 def _duration(secs):
+    if secs >= 3600:
+        return "%d h %02d min" % (secs // 3600, secs // 60 % 60)
     return "%d min %02d s" % (secs // 60, secs % 60) if secs >= 60 else "%d s" % secs
 
 
@@ -948,31 +985,85 @@ def _fmt(value, pattern="%g"):
 
 
 def split_sessions(rows):
-    """Runs of rows from one power-up. A new one starts where the session number changes
-    - or stays put while the clock runs backwards: the number wraps at 255 and starts
-    again at 1 after a format, so two different power-ups can carry the same one."""
+    """Runs of rows from one power-up. A new one starts where the session number changes.
+    Two records next to each other in the numbering with the same session number are one
+    power-up, whatever the clock says: the gauge stores the number only when it writes
+    a record, so the next power-up to record carries the next one - and it cannot set
+    its own clock, so a step back in the time of day is the next day (the gauge stayed
+    powered past midnight, or for hours without recording). Only across a hole in the
+    numbering can one number name two power-ups - it wraps at 255, and starts again
+    after a format - and there a clock that runs backwards splits them. (Rows from more
+    than one log - 'decode --leftovers' - come with an empty line between the logs.)"""
     runs = []
     for row in rows:
-        if not runs or runs[-1][-1].session != row.session or not _follows(runs[-1][-1], row):
+        last = runs[-1][-1] if runs else None
+        if last is None or row.brk or last.session != row.session or (
+                row.seq != last.seq + 1 and not _follows(last, row)):
             runs.append([])
         runs[-1].append(row)
     return runs
 
 
+def _run_span(timed):
+    """Seconds from the first to the last timed record of one power-up. Time only runs
+    forward within one (see split_sessions), so a step back is the next day."""
+    day, prev = 0, None
+    for row in timed:
+        if prev is not None and row.secs - prev < -60:
+            day += 86400
+        prev = row.secs
+    return timed[-1].secs + day - timed[0].secs
+
+
 def _turning(row):
-    """The engine was turning in this record (the firmware's own test: rpm above zero)."""
+    """The record's rpm is above zero. That is half of the firmware's own test for a
+    turning engine; the other half is that the engine computer is on line - see
+    stale_rows()."""
     return (row.num("rpm") or 0) > 0
 
 
-def _table(out, rows):
+# What the gauge has from the engine computer over CAN, as columns of the CSV.
+ECU_CELLS = ("rpm", "oil_psi", "oil_C", "clt_C", "map_kPa", "tps", "lambda", "lambda_tgt",
+             "batt_V", "inj_duty")
+
+
+def stale_rows(rows):
+    """id()s of the rows whose engine readings are not live. When the engine computer
+    goes quiet (a cut harness, a dead feed, the key turned off with the gauge still
+    powered) the gauge goes on logging the last values it received - the firmware
+    writes ecu.rpm as it stands - for as long as it records. Such a record carries
+    NO CAN. That alarm takes 3 s to come up, so the record or two just before it can
+    be repeats already: one whose engine readings are the same, to the digit, as
+    those under NO CAN is one - except the first to show those values, which is the
+    last live one."""
+    def blind(row):
+        return "NO CAN" in row.alarms
+
+    def twin(a, b):
+        return a.session == b.session and all(a.cells.get(c) == b.cells.get(c) for c in ECU_CELLS)
+
+    stale = {id(r) for r in rows if blind(r)}
+    for j in range(1, len(rows)):
+        if not blind(rows[j]) or blind(rows[j - 1]):
+            continue                            # j: where NO CAN comes up
+        k = j - 1
+        while k >= 1 and j - k <= 4 and twin(rows[k], rows[j]) and twin(rows[k - 1], rows[j]):
+            stale.add(id(rows[k]))
+            k -= 1
+    return stale
+
+
+def _table(out, rows, stale=()):
     out.append("  %7s %-8s %5s %4s %5s %5s %6s %5s %5s  %s" % (
         "#", "time", "rpm", "oil", "oil C", "clt C", "lambda", "batt", "fuel%", "alarms"))
     for r in rows:
-        out.append("  %7d %-8s %5s %4s %5s %5s %6s %5s %5s  %s" % (
+        repeat = id(r) in stale and "NO CAN" not in r.alarms
+        out.append("  %7d %-8s %5s %4s %5s %5s %6s %5s %5s  %s%s" % (
             r.seq, r.time or "-", r.cells.get("rpm", ""), r.cells.get("oil_psi", ""),
             r.cells.get("oil_C", ""), r.cells.get("clt_C", ""), r.cells.get("lambda", ""),
             r.cells.get("batt_V", ""), r.cells.get("fuel_sender", ""),
-            r.cells.get("alarms", "") or "-"))
+            r.cells.get("alarms", "") or "-",
+            "   <- repeats the last engine readings received (NO CAN follows)" if repeat else ""))
 
 
 AFTER_STOP = 3      # records shown after the engine's last turn, to show how it stopped
@@ -981,13 +1072,19 @@ AFTER_STOP = 3      # records shown after the engine's last turn, to show how it
 def summarise(rows, last=12, out=None, runs=None):
     """The log in words. 'runs': the sessions to show, if not all of them."""
     out = [] if out is None else out
-    if runs is not None:
+    picked = runs is not None
+    if picked:
         rows = [row for run in runs for row in run]
     if not rows:
         out.append("The log is empty.")
         return out
     runs = split_sessions(rows) if runs is None else runs
-    gaps = sum(1 for a, b in zip(rows, rows[1:]) if b.seq != a.seq + 1)
+    # (with sessions picked out, the records between them are not missing: only a jump
+    # inside a session is a gap)
+    pairs = [pair for run in runs for pair in zip(run, run[1:])] if picked else zip(rows, rows[1:])
+    gaps = sum(1 for a, b in pairs if b.seq != a.seq + 1)
+    stale = stale_rows(rows)
+    turning = lambda r: _turning(r) and id(r) not in stale
     out.append("%d records, #%d to #%d, in %d session(s)%s" % (
         len(rows), rows[0].seq, rows[-1].seq, len(runs),
         " - with %d gap(s) in the numbering" % gaps if gaps else ""))
@@ -998,13 +1095,15 @@ def summarise(rows, last=12, out=None, runs=None):
         timed = [r for r in run if r.secs is not None]
         when = "clock not set"
         if timed:
-            span = (timed[-1].secs - timed[0].secs) % 86400
-            when = "%s to %s (%s)" % (timed[0].time, timed[-1].time, _duration(span))
+            when = "%s to %s (%s)" % (timed[0].time, timed[-1].time, _duration(_run_span(timed)))
         out.append("")
         out.append("Session %s: %d records, #%d to #%d, %s" % (
             run[0].session, len(run), run[0].seq, run[-1].seq, when))
-        if not any(_turning(r) for r in run):
-            out.append("  the engine never turned: the gauge was powered with an alarm showing")
+        if not any(turning(r) for r in run):
+            out.append("  no record shows the engine turning with the engine computer on line: the "
+                       "rpm figures are the last ones the gauge received (NO CAN)"
+                       if any(_turning(r) for r in run) else
+                       "  the engine never turned: the gauge was powered with an alarm showing")
 
         def stat(name, pick, only=None):
             vals = [r.num(name) for r in run if only is None or only(r)]
@@ -1045,12 +1144,16 @@ def summarise(rows, last=12, out=None, runs=None):
     # The moment that matters is where the engine last turned - not the end of
     # the log, which is often the gauge sitting powered with an alarm up: after
     # the car stopped, or switched on again to take this very dump.
-    stop = max((i for i, r in enumerate(rows) if _turning(r)), default=None)
+    stop = max((i for i, r in enumerate(rows) if turning(r)), default=None)
     out.append("")
     if stop is None:
         tail = rows[-last:]
-        out.append("The engine does not turn anywhere in this log. Its last %d record(s):" % len(tail))
-        _table(out, tail)
+        out.append(("No record in this log shows the engine turning while the engine computer was "
+                    "on line: the rpm figures are the last ones the gauge received before it lost "
+                    "the computer (NO CAN). Its last %d record(s):" if any(_turning(r) for r in rows)
+                    else "The engine does not turn anywhere in this log. Its last %d record(s):")
+                   % len(tail))
+        _table(out, tail, stale)
         return out
     here = rows[stop]
     lead = rows[max(0, stop + 1 - last):stop + 1]
@@ -1059,13 +1162,24 @@ def summarise(rows, last=12, out=None, runs=None):
     same = same[:next((i for i, r in enumerate(same) if r.seq != here.seq + 1 + i), len(same))]
     shown = same[:AFTER_STOP]
     where = "#%d%s, session %s" % (here.seq, " at " + here.time if here.time else "", here.session)
+    # 'blind': the very next record's engine readings are no longer live - the gauge
+    # lost the engine computer there, and from then on the log cannot say whether the
+    # engine turned.
+    blind = bool(same) and id(same[0]) in stale
+    and_after = ", and the first %d after" % len(shown) if shown else ""
     if not after:
         out.append("The log stops with the engine turning (%s). The last %d record(s):"
                    % (where, len(lead)))
+    elif blind:
+        out.append("The last record that shows the engine turning is %s. Right after it the gauge "
+                   "lost the engine computer (NO CAN, which takes 3 s to come up): from there on "
+                   "the engine readings are the last ones it received, not live ones, and the log "
+                   "does not say when the engine stopped. The %d record(s) up to there%s:"
+                   % (where, len(lead), and_after))
     else:
         out.append("The engine last turns in %s. The %d record(s) up to there%s:" % (
-            where, len(lead), ", and the first %d after" % len(shown) if shown else ""))
-    _table(out, lead + shown)
+            where, len(lead), and_after))
+    _table(out, lead + shown, stale)
     rest = after[len(shown):]
     if rest:
         later = split_sessions([r for r in rest if r not in same])
@@ -1078,8 +1192,8 @@ def summarise(rows, last=12, out=None, runs=None):
             parts.append("%d in %d later session(s) - power-ups with an alarm showing and the "
                          "engine stopped, such as one to take a dump" % (
                              sum(len(run) for run in later), len(later)))
-        out.append("  ... then %d more record(s) with the engine stopped: %s." % (
-            len(rest), "; ".join(parts)))
+        out.append("  ... then %d more record(s)%s: %s." % (
+            len(rest), "" if blind else " with the engine stopped", "; ".join(parts)))
     return out
 
 
@@ -1720,6 +1834,12 @@ def capture_notes(parser, blk, how):
     elif parser.image_in_pieces():
         notes.append("chip image: none - the dumps in this file deliver every line between them, "
                      "but of different chip states (the gauge recorded in between)")
+    elif parser.raw_blocks:
+        notes.append("chip image: none came through (%s). The image is the only place a record "
+                     "written as the power went can be read from: without it the log below is the "
+                     "gauge's own dump and no more"
+                     % "; ".join("dump %d: %s" % (n, b.verdict()[1])
+                                 for n, b in enumerate(parser.raw_blocks, 1)))
     return notes
 
 
@@ -1734,6 +1854,7 @@ def rows_from_file(path):
         return text, []
     parser = parse_capture(data)
     blk = parser.best_csv()
+    parser.facts_of(blk)
     image, how = parser.best_image()
     notes = capture_notes(parser, blk, how)
     text, _img, remarks = fullest(blk, image, "IMAGE.bin", image_came_first(parser, blk))
@@ -1767,7 +1888,9 @@ def cmd_decode(args):
     img = Image(read_file(args.image))
     out = args.out or os.path.splitext(args.image)[0] + ".csv"
     text = img.csv(strict=args.strict).encode("ascii")
-    old = img.csv(records=img.leftovers).encode("ascii")
+    # (each run after an empty line: the numbers of one old log can run on into the next)
+    old = (CSV_HEADER + "\n" + "\n".join("".join(r.csv() + "\n" for r in run)
+                                         for run in img.leftover_runs)).encode("ascii")
 
     def taken(path, data):                      # there already, with something else in it
         return os.path.exists(path) and read_file(path) != data
@@ -1808,15 +1931,24 @@ def cmd_parse(args):
         print("chip image dump %d: %d good lines, %d damaged - %s" % (
             n, len(raw.lines), raw.bad, raw.verdict()[1]))
     blk = parser.best_csv()
+    parser.facts_of(blk)
     image, how = parser.best_image()
     text, _img, remarks = fullest(blk, image, stem + ".bin", image_came_first(parser, blk))
+    # Nothing is written over a file that holds something else - and nothing at all
+    # is written if one of the two would be.
+    files = [(stem + ".csv", text.encode("ascii", "replace") if text is not None else None),
+             (stem + ".bin", image)]
+    for path, data in files:
+        if data is not None and os.path.exists(path) and read_file(path) != data:
+            raise Problem("%s is already there and holds something else - move that file away "
+                          "first, or name another folder with -o" % path)
     if text is not None:
-        print("  -> %s%s" % (write_file(stem + ".csv", text.encode("ascii", "replace")),
+        print("  -> %s%s" % (write_file(*files[0]),
                              "   NOT VERIFIED (old firmware, no checksum)"
                              if blk is not None and blk.legacy else ""))
         wrote += 1
     if image is not None:
-        print("  -> %s%s" % (write_file(stem + ".bin", image),
+        print("  -> %s%s" % (write_file(*files[1]),
                              "" if how == "verified" else "   " + IMAGE_HOW[how]))
         wrote += 1
     for remark in (clock_note(parser) + not_the_last(parser.csv_blocks, blk, "log dump")

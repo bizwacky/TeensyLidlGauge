@@ -31,7 +31,7 @@ try {
   process.exit(0);
 }
 
-const { REPO, FIXTURES, ensureSim, makeImage, SimGauge, LegacyGauge, ScriptedGauge } = require('./gauge.js');
+const { REPO, FIXTURES, ensureSim, simRun, makeImage, SimGauge, LegacyGauge, ScriptedGauge } = require('./gauge.js');
 const { Bridge } = require('./bridge.js');
 const ref = require('./reference.js');
 
@@ -77,8 +77,27 @@ const RECIPES = {
   unset: [['clock:unset', 'drive:60', 'alarm:10']],
   wrapped: [['clock:10:00:00', 'alarm:3400']],      // more records than the ring holds: 3251 stay
   blank: [[]],                                      // one boot on an erased chip: formatted, nothing logged
-  // a drive, then the car stands with the oil light on; later the gauge is powered on a bench to take the dump
-  stopped: [['clock:13:00:00', 'drive:90', 'alarm:12', 'bench:40'], ['clock:16:45:00', 'bench:9']],
+  // a drive that ends with the oil light on; the engine stops with the key still on (the gauge records for its
+  // 30 s of grace); later the gauge is powered on a bench to take the dump
+  stopped: [['clock:13:00:00', 'drive:90', 'alarm:12', 'idle:60'], ['clock:16:45:00', 'bench:14']],
+  // the engine computer drops off the bus in mid-drive (a cut harness): the gauge logs on with its last readings
+  lost: [['clock:14:00:00', 'drive:20', 'lost:60']],
+  // Monday on the bench; and the same chip after Saturday's drive, which ends in a power cut as a record is written
+  monday: [['clock:12:00:00', 'alarm:22']],
+  saturday: [['clock:12:00:00', 'alarm:22'], ['clock:15:00:00', 'drive:60', 'alarm:10', 'tear:40', 'alarm:3']],
+  // the same two outings, switched off normally (a record of the second gets damaged on the chip by the test)
+  twoDrives: [['clock:12:00:00', 'alarm:22'], ['clock:15:00:00', 'drive:60', 'alarm:10']],
+  other: [['clock:09:00:00', 'alarm:40']],            // another gauge altogether
+  // one power-up that runs through the night: six records, thirteen hours of nothing, six more
+  night: [['clock:23:00:00', 'alarm:6', 'idle:46800', 'alarm:6']],
+  // every output of both power boxes reports an event, with each of the three verdicts in turn
+  events: [['clock:09:00:00'].concat(...[0, 1].map((box) => Array.from({ length: 14 }, (_, out) => ['event:' + box + ':' + out + ':' + (1 + (out + box) % 3) + ':' + (out + 3), 'alarm:2'])).flat())],
+  // after a format, the slot the next record goes to still holds the old log's record of that number - and here
+  // nothing on the chip says which of the two it is (no clock on the old one; or no other old record around)
+  doubt: [['clock:unset', 'alarm:30'], FORMAT.concat(['clock:11:00:00', 'alarm:8'])],
+  doubtAlone: [['clock:13:00:00', 'alarm:9'], FORMAT.concat(['clock:11:00:00', 'alarm:8'])],
+  // two formats: what the newest log has not overwritten is left over from two older ones
+  twoFormats: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:11:00:00', 'alarm:20']), FORMAT.concat(['clock:12:00:00', 'alarm:8'])],
   // the power goes as a record is written: the record is on the chip, the pointer that counts it is not
   torn: [['clock:12:00:00', 'drive:30', 'alarm:6', 'tear:40', 'alarm:3']],
   // the same after a format, on a chip that still holds a longer, older log behind the new one
@@ -110,7 +129,7 @@ async function session(gauge, opt) {
   page.on('pageerror', (e) => { s.errors.push(String(e && e.stack || e)); });
   page.on('console', (m) => { if (m.type() === 'error') s.console.push(m.text()); });
   if (gauge) {
-    s.bridge = await new Bridge(page, gauge, { fake: opt.fake, tamper: opt.tamper, dropKey: opt.dropKey }).attach();
+    s.bridge = await new Bridge(page, gauge, { fake: opt.fake, tamper: opt.tamper, dropKey: opt.dropKey, failKey: opt.failKey }).attach();
     if (gauge.start && !gauge.started) { gauge.start(); gauge.started = true; }
   } else if (opt.fake) {
     await page.exposeFunction('__bbxHost', () => null);
@@ -656,7 +675,8 @@ test('usb: gauge unplugged during the chip image - the verified log stands, the 
   const r = await result(s.page);
   eq([r.level, r.csv, r.image, r.result, r.label], ['warn', 'verified', 'partial', 'unplugged', 'VERIFIED, WITH A WARNING'], 'verdict');
   has(r.verdict, 'chip image is NOT complete', 'verdict in words');
-  has(r.saveText, 'NOT verified', 'the .bin button says what it is');
+  has(r.verdict, 'No .bin is offered', 'half a chip is not offered as a file');
+  eq(r.saves, ['all', '.txt', '.csv'], 'what can be saved');
   eq((await state(s.page)).state, 'idle', 'not connected any more');
   eq(await s.page.isVisible('#btnChoose'), false, 'no one-tap reconnect while the gauge is unplugged');
 
@@ -893,32 +913,74 @@ function pythonImage(file) {
   const code = 'import sys, json; sys.path.insert(0, "tools"); import blackbox; i = blackbox.Image(open(sys.argv[1], "rb").read()); '
     + 'print(json.dumps({"seq": i.next_seq, "idx": i.next_idx, "session": i.ptr_session, "formats": i.format_count, "history": len(i.history), '
     + '"tail": i.tail.seq if i.tail else None, "doubt": i.doubt.seq if i.doubt else None, '
-    + '"tailSecs": i.tail.secs if i.tail else None, "doubtSecs": i.doubt.secs if i.doubt else None}))';
-  const done = require('child_process').spawnSync('python3', ['-c', code, file], { cwd: REPO });
+    + '"tailSecs": i.tail.secs if i.tail else None, "doubtSecs": i.doubt.secs if i.doubt else None, '
+    + '"rows": [r.csv() for r in i.history], "older": [r.csv() for r in i.older], "unreadable": len(i.unreadable), "leftovers": len(i.leftovers), '
+    + '"tailWhy": i.tail_why, "doubtHow": i.doubt_how, "nextRow": (i.tail or i.doubt).csv() if (i.tail or i.doubt) else None}))';
+  const done = require('child_process').spawnSync('python3', ['-c', code, file], { cwd: REPO, maxBuffer: 64 << 20 });
   if (done.status !== 0) throw new Failure('python: ' + done.stderr);
   return JSON.parse(done.stdout);
 }
+// The same of the page.
+const pageImage = (s, file) => s.page.evaluate((b64) => {
+  const k = window.blackbox.readImage(Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)));
+  const next = k && (k.tail || k.doubt);
+  return k && { seq: k.ptr.seq, idx: k.ptr.idx, session: k.ptr.session, formats: k.formats, history: k.history.length,
+    tail: k.tail ? k.tail.seq : null, doubt: k.doubt ? k.doubt.seq : null, tailSecs: k.tail ? k.tail.secs : null, doubtSecs: k.doubt ? k.doubt.secs : null,
+    rows: k.history.map((r) => r.row), older: k.older.map((r) => r.row), unreadable: k.unreadable, leftovers: k.leftovers,
+    tailWhy: k.tailWhy, doubtHow: k.doubtHow, nextRow: next ? next.row : null };
+}, fs.readFileSync(file).toString('base64'));
 
-test('the record in the next slot: the page reads the chip image as tools/blackbox.py does', async () => {
+// A chip image with one record made unreadable (a byte of it changed), as a failed cell or a bad write would.
+function damaged(name, from, seq) {
+  const file = path.join(TMP, name + '.bin');
+  const bytes = Buffer.from(fs.readFileSync(image(from)));
+  bytes[0x400 + (seq - 1) * 40 + 12] ^= 0x5A;          // record #seq sits in slot seq-1 while the ring has not gone round
+  fs.writeFileSync(file, bytes);
+  return file;
+}
+
+// What the gauge prints when i, l and r are pressed on a chip: a terminal's log of it, with no "#HOST" lines.
+function transcript(file, steps) {
+  return simRun(['--image', file, '--no-debug'].concat(steps || [], ['key:i', 'pump:400', 'key:l', 'pump:9000', 'key:r', 'pump:25000']));
+}
+const hostLines = (stamp, gauge, host, gap, result) => Buffer.from('#HOST tool=test version=0\n#HOST grabbed=' + stamp + ' transport=serial\n'
+  + '#HOST gauge_clock=' + gauge + ' host_clock=' + host + ' gauge_minus_host_s=' + gap + '\n#HOST result=' + result + ' log_tries=1 image_tries=1\n', 'latin1');
+// What tools/blackbox.py parse writes as the .csv of a capture.
+function pythonCsv(name, bytes) {
+  const file = path.join(TMP, name + '.txt'), out = path.join(TMP, name + '-out');
+  fs.writeFileSync(file, bytes);
+  const done = require('child_process').spawnSync('python3', [path.join(REPO, 'tools', 'blackbox.py'), 'parse', file, '-o', out], { cwd: REPO });
+  if (done.status !== 0) throw new Failure('tools/blackbox.py parse: ' + done.stderr + done.stdout);
+  return { csv: fs.readFileSync(path.join(out, name + '.csv')), said: done.stdout.toString() };
+}
+const lastRows = (page) => page.evaluate(() => ({
+  title: document.getElementById('lastH').textContent, note: document.getElementById('lastNote').textContent,
+  rows: Array.from(document.querySelectorAll('#lastWrap tr.rec')).map((tr) => ({ seq: tr.dataset.seq, src: tr.dataset.src, bold: tr.classList.contains('last'), head: tr.cells[0].innerText.replace(/\s+/g, ' ') })),
+  asides: Array.from(document.querySelectorAll('#lastWrap tr.brk')).map((tr) => tr.innerText)
+}));
+
+test('the chip image: the page reads it as tools/blackbox.py does - every row, the record in the next slot, and why', async () => {
   const s = await session(null, {});
-  const want = { multi: [null, null], wrapped: [null, null], blank: [null, null], torn: ['tail', null], tornFormatted: ['tail', null], formatted: [null, null], oneThenFormat: [null, 'doubt'] };
+  const want = { multi: [null, null], wrapped: [null, null], blank: [null, null], torn: ['tail', null], tornFormatted: ['tail', null], formatted: [null, null],
+    oneThenFormat: [null, 'doubt'], doubt: [null, 'doubt'], doubtAlone: [null, 'doubt'], saturday: ['tail', null], twoFormats: [null, null], events: [null, null], lost: [null, null], night: [null, null], unset: [null, null] };
   for (const name of Object.keys(want)) {
-    const file = image(name), py = pythonImage(file);
-    const js = await s.page.evaluate((b64) => {
-      const k = window.blackbox.readImage(Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)));
-      return k && { seq: k.ptr.seq, idx: k.ptr.idx, session: k.ptr.session, formats: k.formats, history: k.history.length,
-        tail: k.tail ? k.tail.seq : null, doubt: k.doubt ? k.doubt.seq : null, tailSecs: k.tail ? k.tail.secs : null, doubtSecs: k.doubt ? k.doubt.secs : null };
-    }, fs.readFileSync(file).toString('base64'));
+    const file = image(name), py = pythonImage(file), js = await pageImage(s, file);
     eq(js, py, name + ': the page against tools/blackbox.py');
     eq([js.tail !== null ? 'tail' : null, js.doubt !== null ? 'doubt' : null], want[name], name + ': what is in the next slot');
   }
+  const ev = pythonImage(image('events')).rows.map((row) => row.split(',')[23]).filter((x) => x);
+  eq(new Set(ev.map((x) => x.split(':').slice(0, 2).join(':'))).size, 27, 'the events chip names every output of both boxes (STRT twice)');
+  // a record damaged in the middle: the gauge's walk stops there, the numbering does not
+  const hurt = damaged('hurt', 'twoDrives', 31), py = pythonImage(hurt), js = await pageImage(s, hurt);
+  eq(js, py, 'damaged record: the page against tools/blackbox.py');
+  eq([js.older.length, js.unreadable], [30, 1], 'damaged record: what lies behind it');
   // every pointer position of a damaged or foreign chip is tools/blackbox.py's business, not the page's
   const junk = await s.page.evaluate(() => [window.blackbox.readImage(new Uint8Array(131072)), window.blackbox.readImage(new Uint8Array(1000)), window.blackbox.readImage(new Uint8Array(131072).fill(255))]);
   eq(junk, [null, null, null], 'a chip with no readable header');
   eq(s.errors, [], 'script errors');
 });
 
-test('power lost as a record was written: the page says there is one more record, and where to read it', async () => {
+test('power lost as a record was written: the page reads that record from the chip image and shows it as the last one', async () => {
   const gauge = new SimGauge({ image: image('torn'), steps: ['clock:12:30:00'] });
   const s = await session(gauge, { fake: {} });
   await connect(s);
@@ -926,19 +988,23 @@ test('power lost as a record was written: the page says there is one more record
   const r = await result(s.page);
   const py = pythonImage(image('torn'));
   eq([r.level, r.csv, r.image, r.label], ['warn', 'verified', 'verified', 'VERIFIED, WITH A WARNING'], 'verdict');
-  eq([r.beyond, +r.rows], ['tail:' + py.tail, py.history], 'the record the log does not show');
-  has(r.verdict, 'one record more than the log: #' + py.tail + ' at 12:00:', 'said in words');
-  has(r.verdict, 'tools/blackbox.py show', 'and where its readings can be read');
-  has(await s.page.evaluate(() => document.getElementById('lastWrap').innerText), 'One more record, #' + py.tail, 'the last-moments table does not end as if nothing followed');
-  // the capture says the same when it is opened again - and so does tools/blackbox.py, which also prints the record
-  const txt = await saved(s, '.txt');
+  eq([r.beyond, +r.dumpRows, +r.rows, r.apart], ['tail:' + py.tail, py.history, py.history + 1, '0'], 'the record the gauge\'s own log does not show');
+  has(r.verdict, 'Read ' + py.history + ' records. The log matches the gauge\'s checksum', 'the gauge\'s own log is counted by itself');
+  has(r.verdict, 'one record more than the log the gauge printed: #' + py.tail + ' at 12:00:', 'said in words');
+  has(r.verdict, 'It is taken for this log\'s because ' + py.tailWhy, 'and on what evidence');
+  has(r.tiles, py.history + ' from the gauge\'s log, 1 from the chip image', 'the tile counts both');
+  const last = await lastRows(s.page), end = last.rows[last.rows.length - 1];
+  eq([end.seq, end.src], [String(py.tail), 'tail'], 'the last-moments table ends with it');
+  has(end.head, 'written as the power went (from the chip image)', 'and says where it is from');
+  has(last.note, 'were read from the chip image', 'the note under the table too');
+  // the files: the capture as it came, and a .csv with that record in it - the very one tools/blackbox.py writes
+  const txt = await saved(s, '.txt'), csv = await saved(s, '.csv');
+  const ours = pythonCsv('torn-capture', txt.bytes);
+  sameBytes(csv.bytes, ours.csv, 'the saved .csv against tools/blackbox.py parse');
+  eq(csv.bytes.toString('latin1').trimEnd().split('\n').pop(), py.nextRow, 'its last row is the record from the image');
+  has(await s.page.evaluate(() => document.getElementById('saveNote').textContent), '1 record read from the chip image', 'the page says what the .csv holds');
   const again = await openFile(s, txt.name, txt.bytes);
-  eq(again.beyond, 'tail:' + py.tail, 'the capture, reopened');
-  const file = path.join(TMP, 'torn-capture.txt');
-  fs.writeFileSync(file, txt.bytes);
-  const show = require('child_process').spawnSync('python3', [path.join(REPO, 'tools', 'blackbox.py'), 'show', file], { cwd: REPO });
-  eq(show.status, 0, 'tools/blackbox.py show on the page\'s capture: ' + show.stderr);
-  ok(new RegExp('^\\s*' + py.tail + '\\s', 'm').test(show.stdout.toString()), 'tools/blackbox.py show does not list record #' + py.tail);
+  eq([again.beyond, +again.rows], ['tail:' + py.tail, py.history + 1], 'the capture, reopened');
   await rules(s);
 
   // after a format the same slot holds the old log's record of that number: that is NOT one more record
@@ -947,8 +1013,234 @@ test('power lost as a record was written: the page says there is one more record
   await connect(s2);
   await grab(s2);
   const r2 = await result(s2.page);
-  eq([r2.level, r2.csv, r2.image, r2.beyond], ['good', 'verified', 'verified', ''], 'a formatted chip, switched off normally');
+  eq([r2.level, r2.csv, r2.image, r2.beyond, r2.apart], ['good', 'verified', 'verified', '', '0'], 'a formatted chip, switched off normally');
   await rules(s2);
+
+  // and where the chip cannot say, the page does not pretend: the record is described, not put in the log
+  const s3 = await session(null, {});
+  for (const name of ['doubt', 'doubtAlone']) {
+    const d = await openFile(s3, name + '.txt', transcript(image(name)));
+    const pd = pythonImage(image(name));
+    eq([d.level, d.csv, d.image, d.beyond, +d.rows, +d.dumpRows], ['warn', 'verified', 'verified', 'doubt:' + pd.doubt, pd.history, pd.history], name + ': a record that may or may not be the last one');
+    has(d.verdict, 'the chip does not say which (' + pd.doubtHow + '), so it is not in the log below', name + ': said in words, with the reason');
+    has(d.verdict, 'Its readings: ', name + ': and its readings are given');
+    const tbl = await lastRows(s3.page);
+    eq(tbl.rows[tbl.rows.length - 1].seq, String(pd.history), name + ': the table ends with the last record the gauge counted');
+    sameBytes((await saved(s3, '.csv')).bytes, pythonCsv(name + '-capture', transcript(image(name))).csv, name + ': the saved .csv against tools/blackbox.py parse');
+  }
+  eq(s3.errors, [], 'script errors');
+});
+
+test('two grabs in one file: each is read with its own status and host lines; an older dump is never passed off as the newest', async () => {
+  const s = await session(null, {});
+  const A = transcript(image('monday'), ['clock:12:01:00']), B = transcript(image('saturday'), ['clock:15:05:00']);
+  const hostA = hostLines('2026-12-21T12:01:00+00:00', '12:00:40', '12:01:00', '-20', 'unplugged');
+  const hostB = hostLines('2026-12-26T15:05:00+00:00', '15:02:10', '15:05:00', '-170', 'ok');
+  const pyA = pythonImage(image('monday')), pyB = pythonImage(image('saturday'));
+  eq([pyA.history, pyA.tail, pyB.tail], [22, null, pyB.history + 1], 'the two chips');
+  const text = B.toString('latin1'), csvAt = text.indexOf('#BBX CSV BEGIN'), rawAt = text.indexOf('#BBX RAW BEGIN');
+  const flipped = Buffer.from(B);
+  flipped[text.indexOf(',', csvAt + 400) + 1] ^= 0x01;                       // one digit of a row of B's log
+
+  // both whole: the newer one is shown, with ITS date, clock and result - not those of the first lines in the file
+  let r = await openFile(s, 'both.txt', Buffer.concat([hostA, A, hostB, B]));
+  eq([r.level, r.csv, r.image, +r.dumpRows, +r.rows, r.beyond, r.result, r.name], ['warn', 'verified', 'verified', pyB.history, pyB.history + 1, 'tail:' + pyB.tail, 'ok', 'blackbox-20261226-150500'], 'both whole');
+  lacks(r.verdict, 'NOTE:', 'nothing is stale');
+  lacks(r.verdict, 'unplugged', 'the first capture\'s result is not this one\'s');
+  has(r.tiles, 'gauge 15:02:10, device 15:05:00', 'the clock comparison is the second capture\'s');
+  has(r.tiles, '2 min 50 s behind', 'and so is the offset');
+
+  // the newer grab failed (a damaged row, the image cut off): Monday's is shown - and the page says so, loudly
+  r = await openFile(s, 'newer-bad.txt', Buffer.concat([hostA, A, hostB, flipped.subarray(0, rawAt + 60000)]));
+  eq([r.level, r.label, r.csv, r.image, +r.rows, r.name], ['warn', 'VERIFIED, WITH A WARNING', 'verified', 'verified', 22, 'blackbox-20261221-120100'], 'newer grab failed');
+  has(r.verdict, 'NOTE: this file holds a later log dump that did not come through (the checksum does not match', 'the log dump on screen is not the last');
+  has(r.verdict, 'What is shown here is dump 1 of 2', 'which one it is');
+  has(r.verdict, 'NOTE: this file holds a later chip image dump that did not come through', 'the image neither');
+  has(r.verdict, 'The gauge was unplugged', 'and the result shown is the first capture\'s own');
+
+  // the newer log is damaged but its chip image is whole: Monday's log, plus what the image has - Saturday's drive
+  r = await openFile(s, 'newer-image.txt', Buffer.concat([hostA, A, hostB, flipped]));
+  eq([r.level, r.csv, r.image, +r.dumpRows, +r.rows, r.beyond, +r.newer, r.apart], ['warn', 'verified', 'verified', 22, pyB.history + 1, 'tail:' + pyB.tail, pyB.history - 22, '0'], 'newer log failed, newer image whole');
+  has(r.verdict, 'NOTE: this file holds a later log dump that did not come through', 'says the log dump is an older one');
+  has(r.verdict, 'The chip image was dumped after the log and holds ' + (pyB.history - 22) + ' more records', 'and where the rest comes from');
+  lacks(r.verdict, 'While this was being read', 'a whole drive is not "recorded while this was being read"');
+  const last = await lastRows(s.page);
+  eq(last.rows[last.rows.length - 1].seq, String(pyB.tail), 'the last moments are Saturday\'s, not Monday\'s');
+  sameBytes((await saved(s, '.csv')).bytes, pythonCsv('newer-image', Buffer.concat([hostA, A, hostB, flipped])).csv, 'the saved .csv against tools/blackbox.py parse');
+
+  // the log of one chip and the image of another: not the same log, and nothing is made of the image
+  const C = transcript(image('other')).toString('latin1');
+  r = await openFile(s, 'two-gauges.txt', Buffer.concat([A.subarray(0, A.toString('latin1').indexOf('raw: the whole chip')), Buffer.from(C.slice(C.indexOf('raw: the whole chip')), 'latin1')]));
+  eq([r.level, r.csv, r.image, +r.rows, r.beyond, +r.newer, r.apart], ['warn', 'verified', 'verified', 22, '', 0, '1'], 'two gauges in one file');
+  has(r.verdict, 'is not the same log as the log shown here (they disagree about 22 records, #1 the first)', 'said, with the reason');
+  lacks(r.verdict, 'one record more', 'no last record is claimed');
+  eq(s.errors, [], 'script errors');
+});
+
+test('a damaged record in the middle of the log: the gauge prints what comes after it, the page reads the rest from the chip image', async () => {
+  const s = await session(null, {});
+  const hurt = damaged('hurt', 'twoDrives', 31), py = pythonImage(hurt);
+  const K = transcript(hurt, ['clock:15:05:00']), A = transcript(image('monday'), ['clock:12:01:00']);
+  eq([py.older.length, py.unreadable, py.tail], [30, 1, null], 'the chip');
+  for (const [name, bytes] of [['K.txt', K], ['A-then-K.txt', Buffer.concat([A, K])]]) {
+    const r = await openFile(s, name, bytes);
+    eq([r.level, r.csv, r.image, +r.dumpRows, +r.rows, +r.older], ['warn', 'verified', 'verified', py.history, py.history + 30, 30], name + ': verdict');
+    has(r.verdict, 'A damaged record breaks the gauge\'s own log: it could print only what comes after the damage (' + py.history + ' records). The 30 records before it (#1 at 12:00:01 to #30 at 15:00:', name + ': said in words');
+    has(r.verdict, '1 record cannot be read at all', name + ': and what is lost');
+    has(r.tiles, py.history + ' from the gauge\'s log, 30 from the chip image', name + ': the tile');
+    sameBytes((await saved(s, '.csv')).bytes, pythonCsv('hurt-' + name.replace('.txt', ''), bytes).csv, name + ': the saved .csv against tools/blackbox.py parse');
+  }
+  eq(await s.page.evaluate(() => { document.getElementById('tableBox').open = true; document.getElementById('tableBox').dispatchEvent(new Event('toggle')); return true; }), true, 'open the table');
+  await s.page.waitForSelector('#fullTable tr.fromimg', { timeout: 5000 });
+  eq(await s.page.evaluate(() => document.querySelectorAll('#fullTable tr.fromimg').length), 30, 'rows from the image are marked in the table');
+  eq(s.errors, [], 'script errors');
+});
+
+test('the engine computer drops off the bus: readings that are only repeats are not called a turning engine', async () => {
+  const gauge = new SimGauge({ image: image('lost'), steps: ['clock:14:30:00'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image], ['good', 'verified', 'verified'], 'verdict');
+  const a = ref.analyse((await saved(s, '.csv')).bytes);
+  const rpm = a.col('rpm'), names = a.col('alarms');
+  const firstBlind = a.rows.findIndex((row) => row[names].split('+').includes('NO CAN'));
+  ok(firstBlind > 2 && +a.rows[a.rows.length - 1][rpm] > 0, 'the test log should end with NO CAN and a frozen rpm: ' + firstBlind);
+  eq(a.rows[firstBlind - 1][rpm], a.rows[firstBlind][rpm], 'the record before NO CAN already repeats the last reading');
+  let live = firstBlind - 1;
+  while (live > 0 && a.rows[live - 1].slice(4, 14).join() === a.rows[firstBlind].slice(4, 14).join()) live--;      // the first record to show those values
+  const last = await lastRows(s.page);
+  eq(last.title, 'The last moments with the engine turning', 'heading');
+  const marked = last.rows.filter((x) => x.bold);
+  eq(marked.map((x) => x.seq), [a.rows[live][0]], 'the row that is marked');
+  has(marked[0].head, 'engine last known to be turning', 'its label');
+  has(last.rows.find((x) => x.seq === a.rows[live + 1][0]).head, 'repeats the last engine readings received', 'the repeat is called a repeat');
+  has(last.note, 'The last record that shows the engine turning is #' + a.rows[live][0] + ' at ' + a.rows[live][2], 'the note says where');
+  has(last.note, 'lost the engine computer (NO CAN)', 'and why nothing more is known');
+  lacks(last.note, 'stops with the engine turning', 'a frozen rpm is not a turning engine');
+  lacks(last.note, 'with the engine stopped', 'nor a stopped one');
+  // tools/blackbox.py says the same of the saved capture
+  const file = path.join(TMP, 'lost-capture.txt');
+  fs.writeFileSync(file, (await saved(s, '.txt')).bytes);
+  const show = require('child_process').spawnSync('python3', [path.join(REPO, 'tools', 'blackbox.py'), 'show', file], { cwd: REPO });
+  has(show.stdout.toString(), 'The last record that shows the engine turning is #' + a.rows[live][0] + ' at ' + a.rows[live][2], 'tools/blackbox.py show');
+  await rules(s);
+});
+
+test('odd files: no rpm column, a power-up that runs through the night, a log saved cut short, an image whose END line is missing', async () => {
+  const st = await stockGrab();
+  const s = await session(null, {});
+  // no engine speed at all: the page does not guess
+  const a = ref.analyse(st.csv.bytes), rpm = a.col('rpm');
+  const noRpm = [a.header.filter((_, c) => c !== rpm).join(',')].concat(a.rows.map((row) => row.filter((_, c) => c !== rpm).join(','))).join('\n') + '\n';
+  let r = await openFile(s, 'no-rpm.csv', Buffer.from(noRpm, 'latin1'));
+  has((await lastRows(s.page)).note, 'no readable engine speed (rpm), so this page cannot tell where the engine last turned', 'no rpm column');
+  // thirteen hours of nothing inside one power-up: the gauge cannot set its clock, so the clock did not "change"
+  r = await openFile(s, 'night.txt', transcript(image('night')));
+  const night = pythonImage(image('night'));
+  ok(night.history >= 12, 'the night chip should hold records from both ends of the night: ' + night.history);
+  eq([r.level, +r.rows, +r.sessions], ['good', night.history, 1], 'a power-up through the night');
+  const card = await s.page.evaluate(() => document.querySelector('#sessions article.session').innerText);
+  has(card, '23:00:01 to 12:00:', 'its span');
+  has(card, '13 h', 'counted through midnight');
+  lacks(card, 'clock changed', 'nobody changed the clock');
+  // a log that was cut short: what arrived can be saved, under a name that says what it is
+  const text = st.txt.bytes.toString('latin1'), csvAt = text.indexOf('#BBX CSV BEGIN'), csvEnd = text.indexOf('#BBX CSV END'), rawEnd = text.indexOf('#BBX RAW END');
+  r = await openFile(s, 'cut.txt', st.txt.bytes.subarray(0, csvAt + Math.floor((csvEnd - csvAt) / 2)));
+  eq([r.level, r.csv], ['bad', 'damaged'], 'cut short');
+  has(r.saveText, 'Save what arrived of the log (.csv, INCOMPLETE)', 'the button says so');
+  const part = await saved(s, '.csv');
+  ok(/-INCOMPLETE\.csv$/.test(part.name), 'and so does the file\'s name: ' + part.name);
+  r = await openFile(s, part.name, part.bytes);
+  eq([r.level, r.csv, r.label], ['bad', 'damaged', 'UNVERIFIED AND INCOMPLETE'], 'that file, opened again');
+  has(r.verdict, 'the name of this file says it was saved from a copy of the log that was damaged or cut short', 'is not taken for a whole log');
+  has((await lastRows(s.page)).title, 'The last records that arrived', 'nor is its end taken for the log\'s end');
+  // a chip image that arrived whole except for its END line: offered, as what it is, under a name that says so
+  r = await openFile(s, 'no-end.txt', st.txt.bytes.subarray(0, rawEnd));
+  eq([r.csv, r.image], ['verified', 'unconfirmed'], 'END line missing');
+  has(r.verdict, 'the line that carries the gauge\'s checksum for the whole image did not', 'said in words');
+  const bin = await saved(s, '.bin');
+  ok(/-UNVERIFIED\.bin$/.test(bin.name), 'the .bin\'s name says it is not verified: ' + bin.name);
+  sameBytes(bin.bytes, st.bin.bytes, 'and it is that dump');
+  // the same, and then half of another dump of a chip that has moved on: two states are not mixed into one file
+  const other = transcript(image('saturday')).toString('latin1');
+  const half = other.slice(other.indexOf('#BBX RAW BEGIN'), other.indexOf('\n', other.indexOf('#BBX RAW BEGIN') + 30000) + 1);
+  r = await openFile(s, 'two-states.txt', Buffer.concat([st.txt.bytes.subarray(0, rawEnd), Buffer.from(half, 'latin1')]));
+  eq(r.image, 'unconfirmed', 'one whole dump without END, then part of another');
+  sameBytes((await saved(s, '.bin')).bytes, st.bin.bytes, 'the .bin is the one whole dump, not a mixture');
+  // ... and when the BEGIN line of the second is lost as well, its lines are still not taken for the first dump's
+  r = await openFile(s, 'two-states-headless.txt', Buffer.concat([st.txt.bytes.subarray(0, rawEnd), Buffer.from(half.slice(half.indexOf('\n') + 1), 'latin1')]));
+  eq(r.image, 'unconfirmed', 'the second dump has no BEGIN line');
+  sameBytes((await saved(s, '.bin')).bytes, st.bin.bytes, 'still the one whole dump');
+  eq(s.errors, [], 'script errors');
+});
+
+test('Stop pressed twice: the second press changes nothing, and the next grab works', async () => {
+  const gauge = new SimGauge({ image: image('wrapped'), steps: ['clock:14:20:00'] });
+  const s = await session(gauge, { fake: {} });
+  await connect(s);
+  await s.page.click('#btnGrab');
+  await s.page.waitForFunction(() => /chip image/.test(document.getElementById('progText').textContent), null, { timeout: 60000 });
+  await sleep(300);
+  await s.page.evaluate(() => { const b = document.getElementById('btnStop'); b.click(); setTimeout(() => { b.disabled = false; b.click(); }, 30); });
+  await s.page.waitForFunction(() => document.getElementById('gaugeCard').dataset.state !== 'grabbing', null, { timeout: 30000 });
+  let r = await result(s.page);
+  eq([r.csv, r.result], ['verified', 'stopped'], 'the stopped grab');
+  await grab(s);
+  r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.result], ['good', 'verified', 'verified', 'ok'], 'the next grab');
+  await rules(s);
+});
+
+test('a write that fails with the link still up: the grab ends with the truth, and the page is not left stuck', async () => {
+  for (const kind of ['serial', 'usb']) {
+    let failed = 0;
+    const gauge = new SimGauge({ image: image('multi'), steps: ['clock:14:20:00'] });
+    const s = await session(gauge, { fake: {}, failKey: (key) => key === 'l' && !failed++ });
+    if (kind === 'usb') { await s.page.click('#connOptions > summary'); await s.page.check('#optUsb'); }
+    await connect(s);
+    await grab(s);
+    eq(failed, 1, kind + ': one write failed');
+    let r = await result(s.page);
+    eq([r.level, r.csv, r.image, r.result], ['bad', 'none', 'none', 'error'], kind + ': the grab that could not send');
+    has(r.verdict, 'The grab ended early: the page could not send to the gauge', kind + ': said in words');
+    const st = await state(s.page);
+    ok(st.state === 'connected' || st.state === 'idle', kind + ': the page is not left grabbing: ' + st.state);
+    eq(await s.page.isHidden('#btnStop'), true, kind + ': nothing is left to stop');
+    // the way out the page names: disconnect, connect, grab
+    if (st.state === 'connected') { await s.page.click('#btnDisconnect'); await waitState(s.page, 'idle'); }
+    await connect(s);
+    await grab(s);
+    r = await result(s.page);
+    eq([r.level, r.csv, r.image, r.result], ['good', 'verified', 'verified', 'ok'], kind + ': the grab after reconnecting');
+    eq(s.bridge.faults, [], kind + ': rules of the wire');
+    ok(/^[ilrq]*$/.test(s.bridge.keyString()), kind + ': keys sent: ' + s.bridge.keyString());
+    eq(s.errors, [], kind + ': script errors');
+  }
+});
+
+test('the chip image dumped before the log: a record that was overwritten in between is shown, and not put in the log', async () => {
+  // 'r' on a chip whose last record was written as the power went; the gauge then records on (over that slot); then 'l'
+  const torn = image('torn'), py = pythonImage(torn);
+  ok(py.tail !== null, 'the torn chip should have a record written as the power went');
+  const first = simRun(['--image', torn, '--no-debug', 'clock:12:30:00', 'key:i', 'pump:400', 'key:r', 'pump:25000']);
+  const again = path.join(TMP, 'torn-again.bin');
+  simRun(['--image', torn, '--save', again, '--no-debug', 'clock:12:31:00', 'alarm:4']);
+  const second = simRun(['--image', again, '--no-debug', 'clock:12:32:00', 'key:l', 'pump:9000']);
+  const bytes = Buffer.concat([first, second]);
+  const s = await session(null, {});
+  const r = await openFile(s, 'image-first.txt', bytes);
+  const now = pythonImage(again);
+  eq([r.level, r.csv, r.image, r.beyond, +r.rows, +r.dumpRows, r.apart], ['warn', 'verified', 'verified', 'lost:' + py.tail, now.history, now.history, '0'], 'verdict');
+  has(r.verdict, 'was dumped before the log', 'the order is said');
+  has(r.verdict, '#' + py.tail, 'and the record named');
+  has(r.verdict, 'Its readings: ', 'with its readings');
+  lacks(r.verdict, 'is not the same log', 'the two are one log');
+  const ours = pythonCsv('image-first', bytes);
+  sameBytes((await saved(s, '.csv')).bytes, ours.csv, 'the saved .csv against tools/blackbox.py parse');
+  has(ours.said, 'was dumped before the log. It holds a record the log does not: #' + py.tail, 'tools/blackbox.py says the same');
+  eq(s.errors, [], 'script errors');
 });
 
 test('device chooser: filtered to Teensy first; "show every device" when that finds nothing; cancel is not an error', async () => {

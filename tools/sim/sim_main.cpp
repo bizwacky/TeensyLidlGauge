@@ -27,6 +27,8 @@
 //   drive:N   N seconds of nominal running (records every 2 s)
 //   alarm:N   N seconds running with OIL LOW up (records every second)
 //   bench:N   N seconds as on a bare bench: no CAN, dial and sender open
+//   lost:N    N seconds after the ECU went quiet (a cut harness, a dead feed):
+//             its last values stay as they were, NO CAN comes up after 3 s
 //   event:BOX:OUT:VERDICT:AMPS   a PDM output event for the next record
 //   key:TEXT  the host sends these bytes     pump:MS  run the loop MS ms
 //   stall:MS  MS ms go by with the loop not running (one slow pass)
@@ -88,13 +90,14 @@ void fuelCalcGetState(double& remainingGal, double& burnedTotalGal, bool& valid)
 
 // --- the pretend car --------------------------------------------------------------
 
-enum Profile : uint8_t { PROFILE_IDLE = 0, PROFILE_DRIVE, PROFILE_ALARM, PROFILE_BENCH };
+enum Profile : uint8_t { PROFILE_IDLE = 0, PROFILE_DRIVE, PROFILE_ALARM, PROFILE_BENCH, PROFILE_LOST };
 
 static Profile  s_profile      = PROFILE_IDLE;
 static bool     s_debugPrint   = true;   // the 1 Hz snapshot main.cpp prints
 static bool     s_clockSet     = true;
 static uint32_t s_clockSecs    = 9 * 3600; // seconds since midnight
 static uint32_t s_runSecs;               // seconds simulated since boot
+static uint32_t s_lostAt;                // s_runSecs when the ECU went quiet (PROFILE_LOST)
 static uint32_t s_eventAlarmSecs;        // a PDM event keeps its alarm row up this long
 
 static size_t   s_hostRate     = (size_t)-1; // bytes the host takes per pass
@@ -143,6 +146,20 @@ static void applyProfile()
         g_data.alarms.active[ALARM_BATT_CAN]  = true;
         g_data.alarms.active[ALARM_DIAL_FAIL] = true;
         f.levelPct = 0.0f;
+        return;
+        }
+
+    if (s_profile == PROFILE_LOST)
+        {
+        // The ECU has gone quiet and nothing else has. Its frames stop being
+        // stamped fresh; what it last said stays in g_data exactly as the real
+        // CAN code leaves it (nothing ever clears ecu.rpm), and the black box
+        // goes on logging those values. NO CAN needs 3 s of silence to come up
+        // (its setMs in alarms.cpp); alarms fed by ECU data gate themselves off.
+        stampPdmFresh(PDM_E);
+        stampPdmFresh(PDM_L);
+        g_data.bms.frameLastRxMs[BMS_F_PACK] = millis();
+        g_data.alarms.active[ALARM_NO_CAN] = (t - s_lostAt) >= 3;
         return;
         }
 
@@ -417,6 +434,7 @@ int main(int argc, char** argv)
         else if (verb == "drive") { s_profile = PROFILE_DRIVE; runMs(num * 1000); }
         else if (verb == "alarm") { s_profile = PROFILE_ALARM; runMs(num * 1000); }
         else if (verb == "bench") { s_profile = PROFILE_BENCH; runMs(num * 1000); }
+        else if (verb == "lost")  { s_profile = PROFILE_LOST; s_lostAt = s_runSecs; runMs(num * 1000); }
         else if (verb == "pump")  { runMs(num); }
         else if (verb == "stall") { g_simMillis += num; } // gauge time passes, the superloop does not run: one slow pass
         else if (verb == "key")   { Serial.rx += arg; }

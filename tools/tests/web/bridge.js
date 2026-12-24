@@ -21,6 +21,7 @@ class Bridge {
   // opt.tamper  - function(line: Buffer, ctx) -> Buffer | null; called for every whole line on its way to the page.
   //               ctx = { block: 'csv' | 'raw' | null, nth (1 = the first such dump), index (line within the block) }
   // opt.dropKey - function(key, n) -> true to lose that key on its way to the gauge (n = how many keys came before)
+  // opt.failKey - function(key, n) -> true to make the page's write of that key fail (the key is lost as well)
   constructor(page, gauge, opt) {
     this.page = page;
     this.gauge = gauge;
@@ -72,8 +73,10 @@ class Bridge {
         if (!ALLOWED.has(key)) this.faults.push('the page sent a byte it must never send: ' + JSON.stringify(key) + ' (0x' + code.toString(16) + ')');
         if (this.dumpRunning && key !== 'q') this.faults.push('the page sent ' + JSON.stringify(key) + ' while a dump was running');
         if (last && now - last.at < KEY_GAP_MS) this.faults.push('keys ' + JSON.stringify(last.key) + ' and ' + JSON.stringify(key) + ' only ' + (now - last.at) + ' ms apart');
-        const lost = !!this.opt.dropKey && this.opt.dropKey(key, this.keys.length);
-        this.keys.push({ key, at: now, duringDump: this.dumpRunning, lost });
+        const failed = !!this.opt.failKey && this.opt.failKey(key, this.keys.length);
+        const lost = failed || (!!this.opt.dropKey && this.opt.dropKey(key, this.keys.length));
+        this.keys.push({ key, at: now, duringDump: this.dumpRunning, lost, failed });
+        if (failed) throw new Error('the write failed');      // the page's write() rejects; the link itself stays up
         if (lost) continue;
         if (key === 'l' || key === 'r') this.dumpRunning = true;
         if (key === 'q') this.dumpRunning = false;           // the deliberate abort: whatever ran is over
