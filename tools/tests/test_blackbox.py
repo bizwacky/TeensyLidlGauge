@@ -79,8 +79,8 @@ class SimCase(unittest.TestCase):
         self.dir = tempfile.mkdtemp(prefix="bbx-test-")
         self.addCleanup(shutil.rmtree, self.dir, True)
 
-    def path(self, name):
-        return os.path.join(self.dir, name)
+    def path(self, *names):
+        return os.path.join(self.dir, *names)
 
     def make(self, name, *steps, image=None):
         """One power cycle; returns the path of the chip image it leaves."""
@@ -422,13 +422,15 @@ class Decoder(SimCase):
         self.assertEqual(len(img.leftovers), 31 - img.next_seq)
 
         # the old log ended exactly one record further on: nothing behind it to compare
-        # with, but the clock says it does not belong to this log
+        # with. Its clock is against it - but a gauge left powered for more than half a
+        # day and then cut off as it wrote would look the same. It is shown, not counted.
         six = self.make("6.bin", "clock:10:00:00", "alarm:6")
         five = self.make("5.bin", *(fmt + ["clock:17:30:00", "alarm:5"]), image=six)
         img = blackbox.Image(read(five))
         self.assertEqual(len(img.history) + 1, len(blackbox.Image(read(six)).history))
-        self.assertEqual((img.tail, img.doubt), (None, None))
-        self.assertEqual(len(img.leftovers), 1)
+        self.assertEqual((img.tail, img.doubt.seq, img.leftovers), (None, 6, []))
+        self.assertIn("BEFORE it - or more than half a day after; nothing else on the chip", img.doubt_how)
+        self.assertEqual(len(img.records()), 5)
 
         # one record, a format, nothing since: it could be either, and that is what is said
         one = self.make("1.bin", "clock:10:00:00", "alarm:1")
@@ -442,6 +444,88 @@ class Decoder(SimCase):
         self.assertIn("the chip does not say which", out)
         self.assertIn(img.doubt.csv(), out)
         self.assertIn("The log is empty.", out)
+
+    def test_a_leftover_in_the_next_slot_is_not_called_a_power_cut(self):
+        # No power was lost in any of these. What sits in the next slot is an older log's
+        # record of that number - the last one of its log, so nothing behind it gives it away.
+        fmt = ["key:X", "pump:300", "key:Y", "pump:500"]
+        a = self.make("a.bin", "clock:08:00:00", "alarm:30")
+        b = self.make("b.bin", *(fmt + ["clock:11:00:00", "alarm:9"]), image=a)
+        c = self.make("c.bin", *(fmt + ["clock:07:00:00", "alarm:8"]), image=b)
+        img, csv, _ = self.assert_strict_matches_firmware(c)
+        self.assertEqual((img.tail, img.doubt.seq, len(img.records())), (None, 9, 8))
+        self.assertIn("4 h 0 min after #8", img.doubt_how)
+        self.assertEqual(img.csv(), csv)
+
+        # A chip whose header was lost is formatted anew with the count back at 1:
+        # "formatted 1 time(s)" does not mean it never held another log.
+        seven = bytearray(read(self.make("7.bin", "clock:17:00:00", "alarm:7")))
+        seven[0] ^= 0xFF
+        with open(self.path("7x.bin"), "wb") as f:
+            f.write(seven)
+        six = self.make("6.bin", "clock:10:00:00", "alarm:6", image=self.path("7x.bin"))
+        img, csv, _ = self.assert_strict_matches_firmware(six)
+        self.assertEqual((img.format_count, img.tail, img.doubt.seq, len(img.records())), (1, None, 7, 6))
+        self.assertIn("nothing else on the chip is from an earlier log", img.doubt_how)
+        out, _ = self.tool("decode", six, "-o", self.path("six.csv"))
+        self.assertIn("Wrote 6 record(s)", out)
+        self.assertIn("7 h 0 min after #6", out)
+        self.assertNotIn("never indexed", out)
+
+        # ...and the same two logs when the power did go as a record was written: said, with why
+        torn = self.make("t.bin", "clock:10:00:00", "alarm:7", "tear:40", "alarm:2", image=self.path("7x.bin"))
+        img = blackbox.Image(read(torn))
+        self.assertEqual((img.tail.seq, img.doubt), (img.next_seq, None))
+        self.assertIn("1 s after #%d, in the same power-up" % img.history[-1].seq, img.tail_why)
+        self.assertEqual(img.csv().splitlines()[-1], img.tail.csv())
+
+    def test_lost_pointers_where_nothing_marks_the_end(self):
+        # The old log is LATER in the day than the new one, same session number: its
+        # records can follow the new log's, clock and all. The end is not known, and
+        # that is what is said - with the place the log may really end.
+        fmt = ["key:X", "pump:300", "key:Y", "pump:500"]
+        old = self.make("o.bin", "clock:16:00:00", "alarm:40")
+        new = self.make("n.bin", *(fmt + ["clock:10:00:00", "alarm:10"]), image=old)
+        data = bytearray(read(new))
+        data[blackbox.ADDR_LOGPTR:blackbox.ADDR_LOGPTR + 32] = b"\xA5" * 32
+        img = blackbox.Image(bytes(data))
+        self.assertIn("after #10 at 10:00:10, session 1 (next: #11 at 16:00:11, session 1)", img.end_unsure)
+        with open(self.path("lost.bin"), "wb") as f:
+            f.write(data)
+        for verb in ("decode", "show"):
+            out, _ = self.tool(*([verb, self.path("lost.bin")] + (["-o", self.path("lost.csv")] if verb == "decode" else [])))
+            self.assertIn("an older log may lie behind the current one", out, verb)
+        # A chip that was only ever formatted once has no older log to run into.
+        data = bytearray(read(self.car()))
+        data[blackbox.ADDR_LOGPTR:blackbox.ADDR_LOGPTR + 32] = b"\xA5" * 32
+        self.assertIsNone(blackbox.Image(bytes(data)).end_unsure)
+
+        # The first slot gone as well: the numbers still say where the ring starts, and
+        # here the clock runs backwards at the seam (old 10:00, new 16:00).
+        old = self.make("o2.bin", "clock:10:00:00", "alarm:40")
+        new = self.make("n2.bin", *(fmt + ["clock:16:00:00", "alarm:10"]), image=old)
+        whole = blackbox.Image(read(new))
+        data = bytearray(read(new))
+        data[blackbox.ADDR_LOGPTR:blackbox.ADDR_LOGPTR + 32] = b"\xA5" * 32
+        data[blackbox.ADDR_LOG + 9] ^= 0x10
+        img = blackbox.Image(bytes(data))
+        self.assertEqual([r.seq for r in img.history], list(range(2, 11)))
+        self.assertEqual(img.unreadable, [(0, 1)])
+        self.assertEqual(img.csv(records=img.leftovers), whole.csv(records=whole.leftovers))
+
+    def test_lost_pointers_and_a_damaged_record(self):
+        # The damage must not be taken for the end of the log: the newest records lie beyond it.
+        for name, steps, victim in (("short", ["clock:10:00:00", "alarm:40"], 20),
+                                    ("round", ["clock:10:00:00", "alarm:3400"], 100)):
+            data = bytearray(read(self.make(name + ".bin", *steps)))
+            data[blackbox.ADDR_LOG + victim * 40 + 9] ^= 0x10
+            hurt = blackbox.Image(bytes(data))
+            data[blackbox.ADDR_LOGPTR:blackbox.ADDR_LOGPTR + 32] = b"\xA5" * 32
+            img = blackbox.Image(bytes(data))
+            self.assertTrue(img.pointer_inferred, name)
+            self.assertEqual((img.next_seq, img.next_idx), (hurt.next_seq, hurt.next_idx), name)
+            self.assertEqual(img.csv(), hurt.csv(), name)
+            self.assertEqual((img.unreadable, img.leftovers), (hurt.unreadable, []), name)
 
     def test_leftovers_of_two_formats_are_kept_apart(self):
         fmt = ["key:X", "pump:300", "key:Y", "pump:500"]
@@ -719,6 +803,132 @@ class Captures(SimCase):
         self.assertIn("dump 1 of 2", out)
         out, _ = self.tool("parse", both, "-o", self.path("both"))
         self.assertIn("NOTE: the last log dump in this file did not come through", out)
+
+    def test_two_dumps_run_together_are_not_one_image(self):
+        # A raw dump that never finished (the gauge was switched off), three more records,
+        # a second raw dump whose BEGIN line and one data line - the pointers - are not in
+        # the file. Its END line is, with status=ok: it speaks for the second chip state,
+        # and what the lines add up to is neither state.
+        later = self.make("later.bin", "clock:16:00:00", "alarm:3", image=self.image)
+        cap2 = self.dump(later)
+        one = self.capture[self.capture.index(b"#BBX RAW BEGIN"):]
+        one = one[:[m.start() for m in re.finditer(rb"^[0-9A-F]{5}:", one, re.M)][3000]]
+        two = cap2[cap2.index(b"#BBX RAW BEGIN"):]
+        two = two[two.index(b"\n") + 1:]                                   # no BEGIN line
+        ptr = re.search(rb"^00220:[^\n]*\n", two, re.M)
+        two = two[:ptr.start()] + two[ptr.end():]                          # no line 00220
+        parser = self.parsed(one + b"\nrebooting...\n" + two)
+        self.assertEqual([(len(b.lines), b.headless) for b in parser.raw_blocks], [(3000, False), (4095, True)])
+        self.assertEqual(parser.best_image(), (None, None))
+        self.assertTrue(parser.image_in_pieces())
+        # The first dump complete but for its END line, then the second: the first is an
+        # image of the chip as it was - unchecked, and said to be the older dump.
+        whole = cap2[cap2.index(b"#BBX RAW BEGIN"):]
+        whole = whole[whole.index(b"\n") + 1:]
+        mixed = self.parsed(self.capture[self.capture.index(b"#BBX RAW BEGIN"):self.capture.index(b"#BBX RAW END")]
+                            + whole.replace(ptr.group(0), b""))
+        self.assertEqual(mixed.best_image(), (read(self.image), "unchecked"))
+        self.assertIs(mixed.image_block, mixed.raw_blocks[0])
+        # Every line sound, the END line whole - and the two do not agree (a line changed
+        # and given a matching CRC of its own). That is not "unchecked": it is no image.
+        m = re.search(rb"^(00140):([0-9A-F]{64}):([0-9A-F]{4})\r?$", self.capture, re.M)
+        data = bytearray(bytes.fromhex(m.group(2).decode()))
+        data[3] ^= 0x40
+        crc = blackbox.crc16(int(m.group(1), 16).to_bytes(3, "big") + bytes(data))
+        forged = self.capture.replace(m.group(2) + b":" + m.group(3), data.hex().upper().encode() + b":%04X" % crc)
+        parser = self.parsed(forged)
+        self.assertEqual((parser.raw_blocks[-1].bad, len(parser.raw_blocks[-1].lines)), (0, 4096))
+        self.assertEqual(parser.best_image(), (None, None))
+        # a damaged line does not start a new dump, whatever its address says
+        raws = [m.start() for m in re.finditer(rb"^[0-9A-F]{5}:", self.capture, re.M)]
+        hurt = bytearray(self.capture)
+        hurt[raws[10]:raws[10] + 5] = b"00000"
+        self.assertEqual(len(self.parsed(bytes(hurt)).raw_blocks), 1)
+
+    def test_a_log_and_an_image_of_two_different_logs_are_kept_apart(self):
+        # One file, two chip states that are not one log: the log dump, then a format and
+        # new records, then the image. Nothing overlaps, so nothing clashes - and they
+        # must still not be put together.
+        fmt = ["key:X", "pump:300", "key:Y", "pump:500"]
+        new = self.make("new.bin", *(fmt + ["clock:13:00:00", "alarm:9"]), image=self.image)
+        cap2 = self.dump(new)
+        mixed = self.path("mixed.txt")
+        with open(mixed, "wb") as f:
+            f.write(self.capture[:self.capture.index(b"#BBX RAW BEGIN")] + cap2[cap2.index(b"#BBX RAW BEGIN"):])
+        for verb in (["show", mixed], ["parse", mixed, "-o", self.path("mixed")]):
+            out, _ = self.tool(*verb)
+            self.assertIn("is not the same log as the log dump", out, verb)
+            self.assertIn("It was dumped after the log", out, verb)
+            self.assertNotIn("logged after the CSV dump was taken", out, verb)
+        self.assertEqual(read(self.path("mixed", "mixed.csv")).decode(), self.csv)
+        self.assertEqual(read(self.path("mixed", "mixed.bin")), read(new))
+        # the same chip a few records later IS the same log: those records are added
+        later = self.make("later.bin", "clock:16:00:00", "alarm:3", image=self.image)
+        cap3 = self.dump(later)
+        with open(mixed, "wb") as f:
+            f.write(self.capture[:self.capture.index(b"#BBX RAW BEGIN")] + cap3[cap3.index(b"#BBX RAW BEGIN"):])
+        out, _ = self.tool("show", mixed)
+        self.assertIn("logged after the CSV dump was taken", out)
+        self.assertNotIn("not the same log", out)
+
+    def test_an_image_taken_before_the_log_keeps_the_record_a_power_cut_left(self):
+        # 'r' first: the image holds a record written as the power went. The gauge is
+        # powered again and writes its next record over it; then 'l'. That record is
+        # nowhere but in the image, and it is shown - not merged, not dropped.
+        torn = self.make("torn.bin", "clock:10:00:00", "alarm:19", "tear:40", "alarm:2")
+        tail = blackbox.Image(read(torn)).tail
+        self.assertIsNotNone(tail)
+        first = bench.sim("key:r", "pump:20000", image=torn)[0]
+        again = self.make("again.bin", "clock:10:30:00", "alarm:4", image=torn)
+        second = bench.sim("key:l", "pump:9000", image=again)[0]
+        rl = self.path("rl.txt")
+        with open(rl, "wb") as f:
+            f.write(first + second)
+        out, _ = self.tool("show", rl)
+        self.assertIn("was dumped before the log. It holds a record the log does not: #%d, written as "
+                      "the power went" % tail.seq, out)
+        self.assertIn(tail.csv(), out)
+        self.assertNotIn("disagree", out)
+        self.assertNotIn("--strict", out)
+
+    def test_output_that_would_destroy_or_cannot_be_written(self):
+        # decode never writes over a file that holds something else - a second run with
+        # the same names must not replace a fuller recovery with a poorer one
+        fmt = ["key:X", "pump:300", "key:Y", "pump:500"]
+        wiped = self.make("wiped.bin", *fmt, image=self.image)
+        later = self.make("wlater.bin", "clock:16:40:00", "alarm:20", image=wiped)
+        old = self.path("old.csv")
+        out, _ = self.tool("decode", wiped, "-o", self.path("a.csv"), "--leftovers", old)
+        self.assertIn("Wrote 127 leftover record(s)", out)
+        kept = read(old)
+        _, err = self.tool("decode", later, "-o", self.path("b.csv"), "--leftovers", old, expect=1)
+        self.assertIn("is already there and holds something else - give --leftovers another name", err)
+        self.assertEqual(read(old), kept)
+        self.assertFalse(os.path.exists(self.path("b.csv")))
+        _, err = self.tool("decode", later, "-o", self.path("a.csv"), expect=1)
+        self.assertIn("give -o another name", err)
+        self.tool("decode", wiped, "-o", self.path("a.csv"), "--leftovers", old)    # the same again: fine
+        # a port that is not one; output that has nowhere to go
+        for port in ("99999", "-1", "x"):
+            _, err = self.tool("serve", "--port", port, expect=2)
+            self.assertIn("a port is a number from 1 to 65535", err)
+        if os.path.exists("/dev/full"):
+            with open("/dev/full", "w") as full:
+                done = subprocess.run([sys.executable, TOOL, "decode", wiped, "-o", self.path("c.csv")],
+                                      stdout=full, stderr=subprocess.PIPE, timeout=60)
+            self.assertEqual(done.returncode, 1)
+            self.assertIn("blackbox: cannot write the output", done.stderr.decode())
+            self.assertNotIn("Traceback", done.stderr.decode())
+        # a row with a form feed in it, under a checksum that passes: no merge, no traceback
+        odd = self.capture.replace(b"\n7,", b"\n7\x0c,", 1)
+        self.assertNotEqual(odd, self.capture)
+        blk = self.parsed(odd).csv_blocks[0]
+        end = re.search(rb"#BBX CSV END rows=\d+ crc32=([0-9A-F]{8}) status=ok", odd)
+        odd = odd.replace(end.group(1), b"%08X" % blackbox.crc32(blk.payload()), 1)
+        with open(self.path("odd.txt"), "wb") as f:
+            f.write(odd)
+        out, err = self.tool("show", self.path("odd.txt"))
+        self.assertNotIn("Traceback", err)
 
     def test_files_that_are_not_what_they_seem(self):
         # a capture that happens to be exactly as long as a chip image is still a capture

@@ -195,18 +195,24 @@ class CsvBlock:
 class RawBlock:
     """One raw chip dump as it arrived. Each line vouches for itself."""
 
-    def __init__(self, size, line_bytes):
+    def __init__(self, size, line_bytes, headless=False):
         self.size       = size
         self.line_bytes = line_bytes
+        self.headless   = headless  # its BEGIN line never arrived
+        self.last       = -1        # address of the newest good line
         self.lines      = {}        # address -> bytes, only lines whose own CRC passed
         self.bad        = 0         # lines that looked like payload and failed their CRC
         self.end        = None
         self.closed     = False
 
+    def sound(self, addr, data, crc):
+        return crc16(addr.to_bytes(3, "big") + data) == crc and len(data) == self.line_bytes
+
     def add(self, addr, data, crc):
-        if crc16(addr.to_bytes(3, "big") + data) != crc or len(data) != self.line_bytes:
+        if not self.sound(addr, data, crc):
             self.bad += 1
             return
+        self.last = addr
         self.lines[addr] = data
 
     def verdict(self):
@@ -215,7 +221,7 @@ class RawBlock:
         status = self.end.get("status", "?")
         if status != "ok":
             return False, "the gauge ended it with status '%s'" % status
-        if self.size <= 0 or self.line_bytes <= 0 or self.size % self.line_bytes:
+        if self.headless or self.size <= 0 or self.line_bytes <= 0 or self.size % self.line_bytes:
             return False, "its BEGIN line is missing"
         image = assemble(self.lines, self.size, self.line_bytes)
         if image is None:
@@ -249,6 +255,7 @@ class CaptureParser:
         self.csv_blocks = []
         self.raw_blocks = []
         self.acks = 0               # "log: scanning ring" / "log: empty": the answer to 'l', at once
+        self.opened = 0             # dumps begun so far, of either kind: a block's place in the capture
         self.image_block = None     # the dump best_image() last took its word from
         self._csv = None            # the block now open, if any
         self._raw = None
@@ -282,6 +289,12 @@ class CaptureParser:
                 blk.closed = True   # with end == None: it never finished
         self._csv = self._raw = None
 
+    def _open(self, blk):
+        blk.order = self.opened
+        self.opened += 1
+        (self.raw_blocks if isinstance(blk, RawBlock) else self.csv_blocks).append(blk)
+        return blk
+
     # -- one line ---------------------------------------------------------------------
 
     def _line(self, line):
@@ -298,8 +311,14 @@ class CaptureParser:
         if self._raw is not None:
             m = RAWLINE_RE.search(line)
             if m:
-                self._raw.add(int(m.group(1), 16), bytes.fromhex(m.group(2).decode("ascii")),
-                              int(m.group(3), 16))
+                addr, data = int(m.group(1), 16), bytes.fromhex(m.group(2).decode("ascii"))
+                crc = int(m.group(3), 16)
+                if addr <= self._raw.last and self._raw.sound(addr, data, crc):
+                    # The addresses start again: another dump, whose BEGIN line did not
+                    # arrive. Its lines are of the chip as it was THEN - not this dump's.
+                    self._close_open()
+                    self._raw = self._open(RawBlock(CHIP_SIZE, RAW_LINE_BYTES, headless=True))
+                self._raw.add(addr, data, crc)
             return
         if self._csv is not None:
             self._csv_line(line)
@@ -319,16 +338,14 @@ class CaptureParser:
         if b"log: empty" in line and self.info is None:
             # All the previous firmware says when there is nothing to dump (the
             # current one goes on to send an empty CSV block like any other).
-            blk = CsvBlock(0, legacy=True)
+            blk = self._open(CsvBlock(0, legacy=True))
             blk.header, blk.end, blk.closed = CSV_HEADER.encode("ascii"), {"status": "ok"}, True
-            self.csv_blocks.append(blk)
             return
         if self._legacy_announced is not None:
             m = HEADER_RE.search(line)
             if m:   # header with no BEGIN marker in front of it: an old dump begins
-                self._csv = CsvBlock(self._legacy_announced, legacy=True)
+                self._csv = self._open(CsvBlock(self._legacy_announced, legacy=True))
                 self._csv.header = m.group(1)
-                self.csv_blocks.append(self._csv)
                 self._legacy_announced = None
 
     def _csv_line(self, line):
@@ -366,28 +383,24 @@ class CaptureParser:
         elif kind == b"CSV" and edge == b"BEGIN":
             self._close_open()
             self._legacy_announced = None
-            self._csv = CsvBlock(_int(kv.get("rows")))
-            self.csv_blocks.append(self._csv)
+            self._csv = self._open(CsvBlock(_int(kv.get("rows"))))
         elif kind == b"RAW" and edge == b"BEGIN":
             self.acks += 1
             self._close_open()
             size, per = _int(kv.get("size")) or 0, _int(kv.get("line")) or 0
-            self._raw = RawBlock(size, per)
-            self.raw_blocks.append(self._raw)
+            self._raw = self._open(RawBlock(size, per))
         elif kind == b"CSV" and edge == b"END":
             # An END with no BEGIN before it (a dump that was aborted before it
             # sent a row, or whose BEGIN was lost) is still an answer: record it.
             if self._csv is None or self._csv.legacy:
                 self._close_open()
-                self.csv_blocks.append(CsvBlock(None))
-                self._csv = self.csv_blocks[-1]
+                self._csv = self._open(CsvBlock(None))
             self._csv.end, self._csv.closed = kv, True
             self._csv = None
         elif kind == b"RAW" and edge == b"END":
             if self._raw is None:
                 self._close_open()
-                self.raw_blocks.append(RawBlock(0, 0))
-                self._raw = self.raw_blocks[-1]
+                self._raw = self._open(RawBlock(0, 0))
             self._raw.end, self._raw.closed = kv, True
             self._raw = None
 
@@ -408,7 +421,9 @@ class CaptureParser:
                     from the others, make an image whose CRC-32 is the one the gauge gave
                     for that dump: it is the chip as that dump saw it, and proven so.
         'unchecked' one dump delivered every line, each passing its own CRC-16, but its
-                    END line - the gauge's word on the whole - is missing or not 'ok'.
+                    END line - the gauge's word on the whole - is missing or cut short.
+                    (A dump whose END line arrived whole and disagrees is not unchecked:
+                    it is wrong, and no image.)
         Lines that pass their own check are not enough to mix dumps: the gauge records
         between two dumps when an alarm is up, and lines from before and after a write
         add up to a chip that never was."""
@@ -421,7 +436,8 @@ class CaptureParser:
         for anchor in reversed(usable):
             end = anchor.end or {}
             want = _int(end.get("crc32"), 16)
-            if end.get("status") != "ok" or _int(end.get("lines")) != RAW_LINES or want is None:
+            if (end.get("status") != "ok" or _int(end.get("lines")) != RAW_LINES or want is None
+                    or anchor.headless):
                 continue
             merged = {}
             for blk in usable:
@@ -434,7 +450,9 @@ class CaptureParser:
                 return image, "merged"
         for blk in reversed(usable):
             image = assemble(blk.lines)
-            if image is not None:
+            end = blk.end or {}
+            refuted = end.get("status") == "ok" and _int(end.get("crc32"), 16) is not None
+            if image is not None and not refuted and not blk.headless:
                 self.image_block = blk
                 return image, "unchecked"
         return None, None
@@ -452,8 +470,8 @@ class CaptureParser:
 IMAGE_HOW = {
     "verified": "checksum ok",
     "merged": "put together from the good lines of several dumps; the whole matches the gauge's checksum",
-    "unchecked": "every line passed its own checksum, but the dump's END line is missing - "
-                 "nothing vouches for the whole",
+    "unchecked": "every line passed its own checksum, but the dump's END line is missing or cut "
+                 "short - nothing vouches for the whole",
 }
 
 
@@ -652,6 +670,7 @@ class Image:
             if good and (best is None or next_seq > best[0]):
                 best = (next_seq, next_idx, session)
         self.pointer_inferred = best is None and not self.other_layout
+        self.end_unsure = None
         if self.other_layout:
             best = (1, 0, 0)                    # no log of this layout: every record is a leftover
         elif best is None:
@@ -675,23 +694,46 @@ class Image:
         """Both pointers are unreadable: where does the log end? Not at the highest
         number on the chip. A format starts the log again at slot 0, and what the
         new log has not yet overwritten lies beyond it carrying numbers that run
-        straight on from it - an older log's. So: from slot 0, for as long as
-        each record follows the one before in number, session and clock."""
-        last = self.slots[0]
-        if last is None:
-            newest = max((r for r in self.slots if r is not None), key=lambda r: r.seq, default=None)
-            if newest is None:
-                return (1, 0, 0)
-            self.notes.append("both log pointers are unreadable, and so is the first slot of the ring - "
-                              "taking the highest record number on the chip as the newest record")
-            return (newest.seq + 1, (newest.idx + 1) % CAPACITY, newest.session)
-        for idx in range(1, CAPACITY):
+        straight on from it - an older log's. So: from the start of the ring, for
+        as long as each slot holds the number it should and its record can follow
+        the one before in session and clock. A damaged slot is stepped over: the
+        numbers beyond it say whether the log goes on.
+
+        That finds the end wherever the old log's record cannot follow. Where it
+        can - same or next session number, a later time of day - nothing on the
+        chip marks the seam, and the places it could be are named (end_unsure)."""
+        self.end_unsure = None
+        first = next((r for r in self.slots if r is not None), None)
+        if first is None:
+            return (1, 0, 0)
+        base, last, soft = first.seq - first.idx, first, []
+        for idx in range(first.idx + 1, CAPACITY):
             rec = self.slots[idx]
-            if rec is None or rec.seq != last.seq + 1 or not _follows(last, rec):
+            if rec is None:
+                continue
+            gap = idx - last.idx                # 1, or more across damaged slots
+            fit = _follows(last, rec)
+            if not fit and gap > 1 and rec.session != last.session:
+                fit = 1 if (rec.session - last.session) & 0xFF <= gap else 0
+            if rec.seq != base + idx or not fit:
                 break
+            if fit == 1 and gap == 1:
+                soft.append((last, rec))
             last = rec
-        self.notes.append("both log pointers are unreadable - the log is taken to end at #%d, where "
-                          "the records stop following one another from the start of the ring" % last.seq)
+        self.notes.append("both log pointers are unreadable%s - the log is taken to end at #%d, where "
+                          "the records stop following one another from the start of the ring"
+                          % (", and so are the first %d slot(s) of the ring" % first.idx if first.idx else "",
+                             last.seq))
+        if soft and (not self.header_ok or self.format_count != 1):
+            places = "; ".join("after %s (next: %s)" % (_at(a), _at(b)) for a, b in soft[:4])
+            self.end_unsure = (
+                "%s, so an older log may lie behind the current one. If one does, the log ends "
+                "earlier than #%d: at a place where a record does not come within seconds of the one "
+                "before - %s%s - and what follows it is the older log's. Nothing on the chip says"
+                % ("the chip has been formatted %d times" % self.format_count if self.header_ok
+                   else "the chip's header is unreadable", last.seq, places,
+                   " and %d more" % (len(soft) - 4) if len(soft) > 4 else ""))
+            self.notes.append(self.end_unsure)
         return (last.seq + 1, (last.idx + 1) % CAPACITY, last.session)
 
     def _sort(self):
@@ -765,29 +807,58 @@ class Image:
         """The slot the next record would go to. If it already holds that very record,
         the record was written and the power went before its pointer was: 'tail'.
         After a format the same slot can hold something else with the same number -
-        every log starts again at slot 0 with #1, so the old log's record of that
+        every log starts again at slot 0 with #1, so an old log's record of that
         number sits exactly there until it is overwritten. The number cannot tell
-        the two apart. Session and clock can: an orphan continues this log, a
-        leftover leads on into the old log behind it. Where they cannot: 'doubt'."""
+        the two apart; what the record carries sometimes can.
+
+        'tail' is said only on evidence (tail_why): this log has been right round
+        the ring, so nothing older is left on it; or the record comes seconds after
+        the last one, in the same power-up, and does not run on into an old log
+        behind it. A record that cannot have followed the last one, or that runs
+        on into what lies behind, is a leftover. Anything else is 'doubt': it is
+        shown, and kept out of the log. (A header that says "formatted once" does
+        not rule an older log out: a chip whose header was lost is formatted anew
+        with the count back at one.)"""
         cap, nseq, nidx, session = CAPACITY, self.next_seq, self.next_idx, self.ptr_session
         cand = self.slots[nidx]
+        self.tail_why = self.doubt_how = None
         if (cand is None or cand.seq != nseq or not self.gauge_sees
                 or cand.session not in (session, (session + 1) & 0xFF)):
             return None
         if nseq > cap:
-            return "tail"                       # this log has been right round: nothing older has this number
+            self.tail_why = "this log has been right round the ring, so no older record has that number"
+            return "tail"
         prev = self.history[-1] if self.history else None
         back = _follows(prev, cand) if prev is not None else 1
         after = self.slots[(nidx + 1) % cap]
-        if after is not None and after.seq == nseq + 1:
-            ahead = _follows(cand, after)       # an old log carries on behind it
-            return "tail" if back > ahead else None if ahead > back else "doubt"
-        if back == 2:
-            return "tail"                       # seconds after the last record, in the same power-up
-        formatted = self.format_count != 1 or any(r is not cand for r in strays)
-        if not formatted:
-            return "tail" if back else "doubt"  # this chip has only ever held this log
-        return "doubt" if back else None        # ...or the last record of an older, longer log
+        runs_on = after is not None and after.seq == nseq + 1 and _follows(cand, after) == 2
+        alone = not any(r is not cand for r in strays)      # nothing else here is from an earlier log
+        if not back and not alone:
+            return None                         # its clock is against it, and an old log lies around
+        if back == 2 and not runs_on:
+            self.tail_why = "it comes %d s after #%d, in the same power-up" % (
+                (cand.secs - prev.secs) % 86400, prev.seq)
+            return "tail"
+        if back == 1 and runs_on:
+            return None                         # it belongs with the old log behind it
+        if prev is None:
+            how = "this log has no record before it"
+        elif cand.session != prev.session:
+            how = "its session number is the one after #%d's" % prev.seq
+        elif cand.secs is None or prev.secs is None:
+            how = "it has #%d's session number, and there is no clock to go by" % prev.seq
+        elif not back:
+            how = "it has #%d's session number, but by its clock it was written %s BEFORE it - or more " \
+                  "than half a day after" % (prev.seq, _gap((prev.secs - cand.secs) % 86400))
+        else:
+            how = "by its clock it was written %s after #%d, under the same session number" % (
+                _gap((cand.secs - prev.secs) % 86400), prev.seq)
+        if runs_on:
+            how += ", and seconds before the old record that lies behind it"
+        if alone:
+            how += "; nothing else on the chip is from an earlier log"
+        self.doubt_how = how
+        return "doubt"
 
     def records(self, strict=False):
         """strict: what the gauge's own dump shows. Otherwise everything recoverable, in order."""
@@ -818,11 +889,13 @@ class Image:
             out.append("  unreadable: %s%s" % (shown, " ..." if len(self.unreadable) > 8 else ""))
         if self.tail is not None:
             out.append("written but never indexed: record #%d - the power went before the pointer "
-                       "was updated, so the gauge would have overwritten it" % self.tail.seq)
+                       "was updated, so the gauge would have overwritten it (taken for this log's "
+                       "because %s)" % (self.tail.seq, self.tail_why))
         if self.doubt is not None:
             out.append("in the slot the next record goes to: a record #%d that fits both as the one "
                        "written when the power went and as one left over from before a format - "
-                       "the chip does not say which. It is not in the CSV. Its row:" % self.doubt.seq)
+                       "the chip does not say which (%s). It is not in the CSV. Its row:"
+                       % (self.doubt.seq, self.doubt_how))
             out.append("  " + self.doubt.csv())
         if self.leftovers:
             spans = ", ".join("#%d to #%d%s" % (
@@ -843,6 +916,11 @@ class Image:
         return out
 
 
+def _at(rec):
+    """'#12 at 10:00:12, session 3' - a record, for a note."""
+    return "#%d%s, session %d" % (rec.seq, "" if rec.secs is None else " at " + _clock(rec.secs), rec.session)
+
+
 def _span(records, what):
     if not records:
         return "no records"
@@ -857,6 +935,12 @@ def _clock(secs):
 
 def _duration(secs):
     return "%d min %02d s" % (secs // 60, secs % 60) if secs >= 60 else "%d s" % secs
+
+
+def _gap(secs):
+    """'3 s', '4 min 10 s', '7 h 0 min' - how far apart two records are."""
+    h, m, sec = secs // 3600, secs // 60 % 60, secs % 60
+    return "%d h %d min" % (h, m) if h else "%d min %d s" % (m, sec) if m else "%d s" % sec
 
 
 def _fmt(value, pattern="%g"):
@@ -1262,12 +1346,19 @@ def me():
     return "python3 " + shlex.quote(sys.argv[0])
 
 
-def fullest(csv_blk, image, image_path="IMAGE.bin"):
+def image_came_first(parser, csv_blk):
+    """Was the chip image in use dumped before the log dump in use? (best_image() first.)"""
+    return (csv_blk is not None and parser.image_block is not None
+            and parser.image_block.order < csv_blk.order)
+
+
+def fullest(csv_blk, image, image_path="IMAGE.bin", image_first=False):
     """The log to show and to save, from what a capture brought: (csv text, Image, remarks).
     That is the gauge's own CSV plus whatever only the chip image holds: records behind
     a damaged one, the one written as the power went, ones logged after the CSV was
     dumped. Each record in the image vouches for itself with its own CRC, so a decoded
-    row is as good as a dumped one. Either input may be None."""
+    row is as good as a dumped one. Either input may be None. image_first: the image
+    was dumped before the log, not after it as a grab does."""
     remarks, img = [], None
     mine = csv_text(csv_blk) if csv_blk is not None else None
     if image is not None:
@@ -1283,51 +1374,87 @@ def fullest(csv_blk, image, image_path="IMAGE.bin"):
         text = img.csv()
         remarks.append("No intact CSV dump: the log is decoded from the chip image.")
     else:
-        rows = {}
-        for line in mine.splitlines()[1:]:
-            rows[_int(line.split(",", 1)[0])] = line
-        clash = [r.seq for r in img.records() if r.seq in rows and rows[r.seq] != r.csv()]
-        if csv_blk.legacy or clash:
-            if clash:
-                remarks.append("Note: the chip image and the CSV disagree about %d record(s), #%d the "
-                               "first. The log here is the CSV as the gauge sent it; compare with:  "
-                               "%s decode --strict -o strict.csv %s"
-                               % (len(clash), clash[0], me(), shlex.quote(image_path)))
-            older, tail = [], []
-            text = mine
+        # The image may be merged into the log dump only if it is the same log, seen
+        # earlier or later. One capture can hold dumps of two: a format in between,
+        # another gauge, a terminal's log file used twice.
+        text, apart, lost, rows = mine, None, None, {}
+        for line in mine.split("\n")[1:]:
+            if line:
+                rows[_int(line.split(",", 1)[0])] = line
+        held = {r.seq: r for r in img.older + img.history}
+        clash = sorted(seq for seq in held if seq in rows and rows[seq] != held[seq].csv())
+        older, tail = [], []
+        if csv_blk.legacy:
+            apart = ""                          # another dialect: nothing to compare row by row
+        elif None in rows:
+            apart = "a row of the log dump does not begin with a record number"
+        elif clash:
+            apart = "they disagree about %d record(s), #%d the first" % (len(clash), clash[0])
+        elif image_first:
+            if held and max(held) not in rows:
+                apart = "record #%d, the newest in the image, is not in the log dump" % max(held)
+            else:
+                older = [held[seq] for seq in sorted(held) if seq not in rows]
+                if img.tail is not None and img.tail.seq in rows:
+                    lost = img.tail             # the gauge has written its next record over it
+                elif img.tail is not None:
+                    tail = [img.tail]
         else:
-            older = [r for r in older if r.seq not in rows]
+            last = max(rows) if rows else None
             fresh = [r for r in img.history if r.seq not in rows]
-            tail = [r for r in tail if r.seq not in rows]
-            for r in older + fresh + tail:
-                rows[r.seq] = r.csv()
-            text = "".join(line + "\n" for line in [CSV_HEADER] + [rows[seq] for seq in sorted(rows)])
-            if not (older or fresh or tail):
-                remarks.append("Cross-check: the chip image decodes to exactly the gauge's CSV."
-                               if img.csv(strict=True) == mine else
-                               "Cross-check: the chip image agrees with the CSV on every record "
-                               "it still holds.")
+            if rows and last not in held:
+                apart = "record #%d, the last of the log dump, is not in the image" % last
+            elif rows and any(r.seq < last for r in fresh):
+                apart = "the image has records in the middle of the log that the log dump lacks"
+            else:
+                older = [r for r in img.older if r.seq not in rows]
+                tail = [img.tail] if img.tail is not None and img.tail.seq not in rows else []
+        if apart is not None:
+            if apart:
+                remarks.append(
+                    "Note: the chip image in this file is not the same log as the log dump (%s). It "
+                    "was dumped %s the log: the chip was formatted or went on recording over it in "
+                    "between, or it is another chip's. They are kept apart - the log here is the log "
+                    "dump as the gauge sent it. Read the image by itself with:  %s decode %s"
+                    % (apart, "before" if image_first else "after", me(), shlex.quote(image_path)))
+            return text, img, remarks
+        for r in older + fresh + tail:
+            rows[r.seq] = r.csv()
+        text = "".join(line + "\n" for line in [CSV_HEADER] + [rows[seq] for seq in sorted(rows)])
+        if lost is not None:
+            remarks.append("The chip image in this file was dumped before the log. It holds a record "
+                           "the log does not: #%d, written as the power went (taken for the log's "
+                           "because %s). The gauge has since written its next record over it. Its "
+                           "row:\n  %s" % (lost.seq, img.tail_why, lost.csv()))
+        elif not (older or fresh or tail):
+            remarks.append("Cross-check: the chip image decodes to exactly the gauge's CSV."
+                           if img.csv(strict=True) == mine else
+                           "Cross-check: the chip image agrees with the CSV on every record "
+                           "it still holds.")
     if older:
-        remarks.append("From the chip image: %d record(s), #%d to #%d, that the gauge's own dump "
-                       "cannot reach - they lie behind %d damaged one(s)." % (
-                           len(older), older[0].seq, older[-1].seq, len(img.unreadable)))
+        remarks.append("From the chip image: %d record(s), #%d to #%d, that the %s." % (
+            len(older), older[0].seq, older[-1].seq,
+            "gauge's own dump cannot reach - they lie behind %d damaged one(s)" % len(img.unreadable)
+            if img.unreadable else "log dump no longer holds - the gauge has overwritten them since"))
     if fresh:
         remarks.append("From the chip image: %d record(s), #%d to #%d, logged after the CSV dump "
                        "was taken." % (len(fresh), fresh[0].seq, fresh[-1].seq))
     if tail:
         remarks.append("From the chip image: record #%d, written as the power went. Its pointer "
                        "never was, so the gauge does not count it - and writes its next record "
-                       "over it." % tail[0].seq)
+                       "over it. (Taken for this log's because %s.)" % (tail[0].seq, img.tail_why))
     if img.doubt is not None:
         remarks.append("The chip image has one more record, #%d, in the slot the next one goes to. "
                        "It fits both as the record written when the power went and as one left "
-                       "over from before a format; the chip does not say which, so it is not in "
-                       "the log. Its row:\n  %s" % (img.doubt.seq, img.doubt.csv()))
+                       "over from before a format; the chip does not say which (%s), so it is "
+                       "not in the log. Its row:\n  %s" % (img.doubt.seq, img.doubt_how, img.doubt.csv()))
     if not img.gauge_sees and not img.other_layout:
         remarks.append("Note: this chip's %s unreadable. The gauge would show none of the log and "
                        "start it afresh at its next power-up; what is here was pieced together "
                        "from the records themselves."
                        % ("header is" if not img.header_ok else "log pointers are both"))
+    if img.end_unsure:
+        remarks.append("Note: " + img.end_unsure[0].upper() + img.end_unsure[1:] + ".")
     if img.other_layout:
         remarks.append("Note: " + img.notes[0] + ".")
     if img.leftovers:
@@ -1484,7 +1611,8 @@ def cmd_grab(args):
         head.append("#HOST gauge_clock=%s host_clock=%s gauge_minus_host_s=%+d" % off)
     saved = [write_file(stem + ".txt", ("\n".join(head) + "\n").encode("ascii") + bytes(gauge.transcript))]
     known = info.get("layout", str(LAYOUT)) == str(LAYOUT)
-    rows_text, img, remarks = fullest(csv_blk, image if known else None, stem + ".bin")
+    rows_text, img, remarks = fullest(csv_blk, image if known else None, stem + ".bin",
+                                      image_came_first(parser, csv_blk))
     if rows_text is not None:
         saved.append(write_file(stem + ".csv", rows_text.encode("ascii", "replace")))
     if image is not None:
@@ -1608,7 +1736,7 @@ def rows_from_file(path):
     blk = parser.best_csv()
     image, how = parser.best_image()
     notes = capture_notes(parser, blk, how)
-    text, _img, remarks = fullest(blk, image, "IMAGE.bin")
+    text, _img, remarks = fullest(blk, image, "IMAGE.bin", image_came_first(parser, blk))
     if text is None:
         raise Problem("no intact log in %s%s" % (path, _why_not(parser)))
     return text, notes + remarks
@@ -1639,12 +1767,22 @@ def cmd_decode(args):
     img = Image(read_file(args.image))
     out = args.out or os.path.splitext(args.image)[0] + ".csv"
     text = img.csv(strict=args.strict).encode("ascii")
-    taken = not args.out and os.path.exists(out) and read_file(out) != text
-    if taken and not args.leftovers:
+    old = img.csv(records=img.leftovers).encode("ascii")
+
+    def taken(path, data):                      # there already, with something else in it
+        return os.path.exists(path) and read_file(path) != data
+
+    # A recovery is not to be lost to a second run with the same file names.
+    for path, data, flag in ((args.out, text, "-o"), (args.leftovers, old, "--leftovers")):
+        if path and taken(path, data):
+            raise Problem("%s is already there and holds something else - give %s another name, or "
+                          "move that file away first" % (path, flag))
+    skip = not args.out and taken(out, text)
+    if skip and not args.leftovers:
         raise Problem("%s is already there and holds something else - name the file to write "
                       "with -o" % out)
     print("\n".join(img.report()))
-    if taken:
+    if skip:
         print("%s is already there and holds something else: left alone (-o names another file)" % out)
     else:
         write_file(out, text)
@@ -1652,7 +1790,7 @@ def cmd_decode(args):
             len(img.records(args.strict)), out,
             " (strict: only what the gauge's own dump shows)" if args.strict else ""))
     if args.leftovers:
-        write_file(args.leftovers, img.csv(records=img.leftovers).encode("ascii"))
+        write_file(args.leftovers, old)
         print("Wrote %d leftover record(s) to %s, in the order of their old numbers"
               % (len(img.leftovers), args.leftovers))
     return 0
@@ -1671,7 +1809,7 @@ def cmd_parse(args):
             n, len(raw.lines), raw.bad, raw.verdict()[1]))
     blk = parser.best_csv()
     image, how = parser.best_image()
-    text, _img, remarks = fullest(blk, image, stem + ".bin")
+    text, _img, remarks = fullest(blk, image, stem + ".bin", image_came_first(parser, blk))
     if text is not None:
         print("  -> %s%s" % (write_file(stem + ".csv", text.encode("ascii", "replace")),
                              "   NOT VERIFIED (old firmware, no checksum)"
@@ -1733,6 +1871,16 @@ def _count(least):
     return check
 
 
+def _port(text):
+    try:
+        value = int(text)
+    except ValueError:
+        value = 0
+    if not 1 <= value <= 65535:
+        raise argparse.ArgumentTypeError("a port is a number from 1 to 65535")
+    return value
+
+
 def main(argv=None):
     for stream in (sys.stdout, sys.stderr):     # a stray byte in a file must not end in a traceback
         if hasattr(stream, "reconfigure"):
@@ -1775,7 +1923,7 @@ def main(argv=None):
     p.set_defaults(fn=cmd_ports)
 
     p = sub.add_parser("serve", help="serve the web page on http://localhost")
-    p.add_argument("--port", type=int, default=8000)
+    p.add_argument("--port", type=_port, default=8000)
     p.set_defaults(fn=cmd_serve)
 
     args = ap.parse_args(argv)
@@ -1783,12 +1931,24 @@ def main(argv=None):
         ap.print_help()
         return 1
     try:
-        return args.fn(args)
+        code = args.fn(args)
+        if sys.stdout is not None:              # (None: started with its output closed)
+            sys.stdout.flush()                  # a full disk shows here, not as a traceback at exit
+        return code
     except Problem as e:
         print("blackbox: %s" % e, file=sys.stderr)
         return 1
     except BrokenPipeError:
         return 0
+    except OSError as e:
+        if e.errno not in (errno.ENOSPC, errno.EIO, getattr(errno, "EDQUOT", -1), errno.EFBIG):
+            raise
+        try:
+            sys.stdout = open(os.devnull, "w")  # nothing more can be written there
+        except OSError:
+            pass
+        print("blackbox: cannot write the output: %s" % e.strerror, file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":
