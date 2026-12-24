@@ -498,161 +498,384 @@ void framLogTick1s()
     blackBoxTick();
     }
 
-// --- serial console + chunked CSV dump --------------------------------------------
-// The dump runs as a state machine pumped from framLogPoll(), a few records
-// per superloop pass, so the 20 ms tick (and the watchdog feed inside it)
-// never waits on 4000 I2C reads. Two phases:
+// --- serial console + chunked dumps -----------------------------------------------
+// Two dumps share one state machine, pumped from framLogPoll() a few chip
+// reads per superloop pass, so the 20 ms tick (and the watchdog feed inside
+// it) never waits on thousands of I2C reads:
 //
-//   COUNTING: walk BACKWARD from the head while records are intact and the
-//     sequence numbers run contiguously - that finds where readable history
-//     begins (and stops cold at pre-format garbage, which can't match the
-//     current numbering).
-//   PRINTING: walk forward from that start, decode each record to CSV.
+//   'l'  THE LOG AS CSV, oldest record first - what a person wants to read.
+//        COUNTING: walk BACKWARD from the head while records are intact and
+//          the sequence numbers run contiguously - that finds where readable
+//          history begins (and stops cold at pre-format garbage, which can't
+//          match the current numbering).
+//        PRINTING: walk forward from that start, decode each record to CSV.
+//
+//   'r'  THE WHOLE CHIP, RAW, as hex lines - what a crash investigation
+//        wants. The CSV is this firmware's view of the log; the image keeps
+//        everything: the header, the fuel ring, both pointers, and any record
+//        the CSV walk cannot reach (behind a corrupt one, left from before a
+//        format, written an instant before the power died). It also still
+//        reads when a later firmware no longer understands the layout.
+//        tools/blackbox.py turns an image back into the CSV.
 //
 // New black-box records are held off during a dump so the ring can't
 // overwrite the tail out from under the walk (fuel saves continue - fuel
 // beats forensics).
+//
+// BUILT TO BE GRABBED BY A PROGRAM as well as read by a person - the reader
+// may be a phone at the side of a stage. Three things make a capture
+// something you can trust:
+//
+//   * MARKER LINES. Everything a program needs starts with "#BBX": a BEGIN
+//     line, the payload, then an END line carrying a count, a CRC-32 of the
+//     payload and a status word. The chatty "log: ..." lines stay, for
+//     people.
+//   * PACING. The USB port's transmit buffer is finite, and a write that
+//     does not fit BLOCKS the superloop for up to 120 ms and then throws the
+//     bytes away (Teensy core, usb_serial_write). So a payload line is only
+//     sent when Serial.availableForWrite() says it fits; otherwise the dump
+//     waits its turn. A reader that falls behind slows the dump down instead
+//     of punching holes in it; one that stops for DUMP_STALL_MS ends it, so
+//     a forgotten dump cannot hold the black box off for ever. (Its END
+//     line waits until the port drains - sent sooner it would be the very
+//     write that blocks.)
+//   * QUIET. main.cpp skips its 1 Hz debug snapshot while
+//     framLogDumpActive(), so nothing lands between two rows.
+//
+// The wire format, for anyone writing a tool: docs/FRAM_BLACKBOX.md.
 
-enum DumpPhase : uint8_t { DUMP_IDLE = 0, DUMP_COUNTING, DUMP_PRINTING };
-static DumpPhase s_dumpPhase;
-static uint32_t  s_dumpStep;   // records examined/printed so far this phase
-static uint32_t  s_dumpCount;  // COUNTING's answer: readable records
+enum DumpPhase : uint8_t { DUMP_IDLE = 0, DUMP_COUNTING, DUMP_PRINTING, DUMP_RAW };
+static DumpPhase     s_dumpPhase;
+static uint32_t      s_dumpStep;     // records examined/printed (raw: lines sent) so far this phase
+static uint32_t      s_dumpCount;    // COUNTING's answer: readable records
+static bool          s_dumpBegun;    // the BEGIN marker has gone out
+static uint32_t      s_dumpCrc;      // CRC-32 of the payload sent so far
+static elapsedMillis s_dumpQuietMs;  // time since the dump last made progress
+static DumpPhase     s_dumpStalled;  // a dump given up on a silent reader still owes
+                                     // its END line: which dump it was (else DUMP_IDLE)
 
-static const uint8_t DUMP_RECS_PER_PASS = 4; // ~4 x 0.33 ms of I2C per pass, max
+static const uint8_t  DUMP_RECS_PER_PASS = 4;    // ~4 x 0.33 ms of I2C per pass, max
+static const uint8_t  RAW_LINE_BYTES     = 32;   // chip bytes per hex line. Every record on the
+                                                 // chip starts on a multiple of this or is read
+                                                 // whole anyway, and the 64 KB page boundary
+                                                 // falls between two lines
+static const uint32_t RAW_LINES          = FRAM_SIZE_BYTES / RAW_LINE_BYTES;
+static const uint32_t DUMP_STALL_MS      = 5000; // reader silent this long: give up
+static const uint8_t  CONSOLE_PROTO      = 1;    // bump when a "#BBX" line changes meaning
+
+static const char CSV_HEADER[] =
+    "seq,session,time,ecu_err,rpm,oil_psi,oil_C,clt_C,map_kPa,tps,"
+    "lambda,lambda_tgt,batt_V,inj_duty,fuel_sender,fuel_calc,"
+    "pack_A,cell_min_V,batt_C,pdme_C,pdml_C,pdme_A,pdml_A,"
+    "pdm_event,event_A,roof_sw,alarm_hex,alarms\n";
+
+// The longest thing sent in one go: a CSV row with every alarm up. Its fixed
+// columns come to under 150 characters at their widest; the names column can
+// reach ALARM_COUNT names of 8 characters and their '+' signs.
+static const size_t DUMP_NAMES_MAX = ALARM_COUNT * 9 + 4;
+static const size_t DUMP_LINE_MAX  = 160 + DUMP_NAMES_MAX;
+static_assert(sizeof(CSV_HEADER) + 80 <= DUMP_LINE_MAX, "the CSV intro (two short lines + header) must fit one paced send");
+static_assert(DUMP_LINE_MAX <= 2048, "a paced send must fit one of the core's USB transmit buffers");
+static_assert(FRAM_SIZE_BYTES % RAW_LINE_BYTES == 0, "the raw dump sends whole lines");
 
 static uint32_t s_formatArmedMs; // 'X' pressed; 'Y' within 5 s formats
 
-static void dumpStart()
+// CRC-32 as zlib, PNG and Ethernet compute it (reflected, polynomial
+// 0xEDB88320), so the other end checks a capture with one library call -
+// Python's zlib.crc32(), for one. Bit-at-a-time like framCrc16(): a full CSV
+// dump is ~400 KB, a few milliseconds of this spread over several seconds.
+// Feed it 0 to start and its own result to continue.
+static uint32_t crc32Update(uint32_t crc, const void* data, size_t len)
     {
-    if (g_data.fram.logRecords == 0)
+    const uint8_t* p = (const uint8_t*)data;
+    crc = ~crc;
+    while (len--)
         {
-        Serial.println("log: empty - nothing to dump");
-        return;
+        crc ^= *p++;
+        for (uint8_t bit = 0; bit < 8; bit++)
+            crc = (crc & 1) ? (crc >> 1) ^ 0xEDB88320u : (crc >> 1);
         }
-    s_dumpPhase        = DUMP_COUNTING;
+    return ~crc;
+    }
+
+bool framLogDumpActive()
+    {
+    return s_dumpPhase != DUMP_IDLE;
+    }
+
+// Room for one more paced send, right now? (The Teensy core answers in whole
+// 2048-byte buffers, so in practice this asks "is a buffer free".)
+static bool dumpRoom()
+    {
+    return Serial.availableForWrite() >= (int)DUMP_LINE_MAX;
+    }
+
+// Send one CSV payload line - it already ends in '\n' - and fold it into the
+// CRC. Only ever called after dumpRoom() said yes.
+static void dumpSendCsv(const char* line, size_t len)
+    {
+    s_dumpCrc = crc32Update(s_dumpCrc, line, len);
+    Serial.write((const uint8_t*)line, len);
+    s_dumpQuietMs = 0;
+    }
+
+static void dumpBegin(DumpPhase phase)
+    {
+    s_dumpPhase        = phase;
     s_dumpStep         = 0;
     s_dumpCount        = 0;
+    s_dumpBegun        = false;
+    s_dumpCrc          = 0;
+    s_dumpQuietMs      = 0;
+    s_dumpStalled      = DUMP_IDLE; // a new dump supersedes an END line still owed
     s_dumpSuspendsLog  = true;
-    Serial.println("log: scanning ring (send 'q' to abort)...");
     }
 
-static void dumpStop(const char* why)
+// The END marker a program is waiting for, then the plain-language line, for
+// a dump that was in 'phase'. 'status' is "ok" only for a complete dump;
+// anything else tells the reader to throw the capture away and ask again.
+static void dumpPrintEnd(DumpPhase phase, const char* status, const char* why)
     {
+    if (phase == DUMP_RAW)
+        Serial.printf("#BBX RAW END lines=%lu crc32=%08lX status=%s\nraw: dump %s\n",
+                      (unsigned long)s_dumpStep, (unsigned long)s_dumpCrc, status, why);
+    else
+        Serial.printf("#BBX CSV END rows=%lu crc32=%08lX status=%s\nlog: dump %s\n",
+                      (unsigned long)((phase == DUMP_PRINTING) ? s_dumpStep : 0),
+                      (unsigned long)s_dumpCrc, status, why);
+    }
+
+// End whichever dump is running and say so.
+static void dumpStop(const char* status, const char* why)
+    {
+    dumpPrintEnd(s_dumpPhase, status, why);
     s_dumpPhase       = DUMP_IDLE;
     s_dumpSuspendsLog = false;
-    Serial.printf("log: dump %s\n", why);
     }
 
-// One backward step of the COUNTING walk. Returns true once the start of
+// One backward step of the COUNTING walk. COUNT_DONE once the start of
 // readable history is found (a record that is missing, corrupt, or from a
-// different numbering era breaks the chain).
-static bool dumpCountStep()
+// different numbering era breaks the chain). A read that FAILS is a
+// different thing and must not be mistaken for that: the bus hiccuped, and
+// calling it "history starts here" would hand back a short dump that looks
+// complete.
+enum CountStep : uint8_t { COUNT_MORE = 0, COUNT_DONE, COUNT_READ_ERROR };
+
+static CountStep dumpCountStep()
     {
     if (s_dumpStep >= LOG_CAPACITY || s_dumpStep >= s_logSeq - 1)
-        return true; // walked the whole ring / reached record #1
+        return COUNT_DONE; // walked the whole ring / reached record #1
 
     const uint32_t idx      = (s_logIdx + LOG_CAPACITY - 1 - s_dumpStep) % LOG_CAPACITY;
     const uint32_t expected = s_logSeq - 1 - s_dumpStep;
     LogRecord      rec;
-    if (!framRead(logSlotAddr(idx), &rec, sizeof(rec))
-        || framCrc16(&rec, sizeof(rec) - 2) != rec.crc
-        || rec.seq != expected)
-        return true;
+    if (!framRead(logSlotAddr(idx), &rec, sizeof(rec)))
+        return COUNT_READ_ERROR;
+    if (framCrc16(&rec, sizeof(rec) - 2) != rec.crc || rec.seq != expected)
+        return COUNT_DONE;
 
     s_dumpStep++;
-    return false;
+    return COUNT_MORE;
+    }
+
+// One record, decoded to its CSV row (newline included). Returns the length.
+static size_t formatCsvRow(const LogRecord& r, char* line, size_t size)
+    {
+    // Every cell is written so a spreadsheet import cannot misread it: no
+    // cell starts with '-', '+' or '=' unless it is a number, and nothing
+    // that is not a number can pass for one.
+    char clock[12] = ""; // "hh:mm:ss" - sized for the full uint8 range so a
+                         // corrupt-but-CRC-valid byte can't truncate it.
+                         // Clock not set: an EMPTY cell (a row of dashes
+                         // reads as a broken formula in a spreadsheet).
+    if (r.hh != 0xFF) snprintf(clock, sizeof(clock), "%02u:%02u:%02u", r.hh, r.mm, r.ss);
+
+    // Decode the alarm bitmask into names: "OIL LOW+FUEL LOW". The PDM
+    // rows' text is composed at run time and says which load is in trouble
+    // NOW - which may not be the one that was in trouble when this record
+    // was written. History gets the catalogue's fixed class name instead,
+    // "(ENGINE)"; the pdm_event column is the record of which load it was.
+    char names[DUMP_NAMES_MAX] = "";
+    for (uint8_t i = 0; i < ALARM_COUNT; i++)
+        {
+        if (!(r.alarmBits[i / 8] & (1u << (i % 8)))) continue;
+        char one[10];
+        strncpy(one, alarmCatalogName(i), 9);
+        one[9] = 0;
+        for (int8_t t = strlen(one) - 1; t >= 0 && one[t] == ' '; t--) one[t] = 0;
+        if (names[0]) strlcat(names, "+", sizeof(names));
+        strlcat(names, one, sizeof(names));
+        }
+
+    // PDM columns: a silent box prints empty temperature/current cells;
+    // the event prints as "PDME:PUMP:TRP" or stays empty.
+    char pdmT[PDM_COUNT][6], pdmA[PDM_COUNT][6];
+    for (uint8_t box = 0; box < PDM_COUNT; box++)
+        {
+        pdmT[box][0] = pdmA[box][0] = 0;
+        if (r.pdmTempC40[box] == 0) continue;
+        snprintf(pdmT[box], sizeof(pdmT[box]), "%d", (int)r.pdmTempC40[box] - 40);
+        snprintf(pdmA[box], sizeof(pdmA[box]), "%u", r.pdmAmps[box]);
+        }
+    char event[16] = "", eventA[6] = "";
+    if (r.pdmEvent & 0x03)
+        {
+        const uint8_t box = (r.pdmEvent >> 6) & 0x01;
+        const uint8_t out = (r.pdmEvent >> 2) & 0x0F;
+        snprintf(event, sizeof(event), "%s:%.4s:%s", pdmName(box),
+                 (out < PDM_MAX_OUTPUTS) ? PDM_OUTPUTS[box][out].tag : "????",
+                 pdmVerdictName(r.pdmEvent & 0x03));
+        snprintf(eventA, sizeof(eventA), "%u", r.pdmEventAmps);
+        }
+
+    const int n = snprintf(line, size,
+                           "%lu,%u,%s,%u,%u,%u,%d,%d,%u,%u,%.2f,%.2f,%.1f,%u,%u,%u,%d,%.2f,%d,"
+                           "%s,%s,%s,%s,%s,%s,%u,0x%02X%02X%02X%02X%02X,%s\n",
+                           (unsigned long)r.seq, r.session, clock, r.ecuLastError, r.rpm,
+                           r.oilPressPsi, (int)r.oilTempC40 - 40, (int)r.cltC40 - 40,
+                           r.mapKpa, r.tpsPct,
+                           r.lambda100 / 100.0f, r.lambdaTgt100 / 100.0f, r.battV10 / 10.0f,
+                           r.injDutyPct, r.fuelSendPct, r.fuelCalcPct,
+                           (int)r.packAmps, 1.0f + r.cellMin100 / 100.0f,
+                           (int)r.battMaxC40 - 40,
+                           pdmT[PDM_E], pdmT[PDM_L], pdmA[PDM_E], pdmA[PDM_L],
+                           event, eventA, r.roofBits,
+                           r.alarmBits[4], r.alarmBits[3], r.alarmBits[2],
+                           r.alarmBits[1], r.alarmBits[0], names);
+    if (n < 0) return 0;
+    if ((size_t)n >= size) // cannot happen (see DUMP_LINE_MAX); if it ever does, keep the row a row
+        {
+        line[size - 2] = '\n';
+        return size - 1;
+        }
+    return (size_t)n;
+    }
+
+// One step of the PRINTING phase: the intro, a row, or the end.
+static void csvStep()
+    {
+    if (!s_dumpBegun)
+        {
+        // The plain line goes first on purpose: if an earlier, unpaced print
+        // was cut short by a full buffer, its stump joins THAT line and the
+        // marker still starts a line of its own.
+        Serial.printf("log: %lu readable records, oldest first:\n#BBX CSV BEGIN rows=%lu\n",
+                      (unsigned long)s_dumpCount, (unsigned long)s_dumpCount);
+        dumpSendCsv(CSV_HEADER, sizeof(CSV_HEADER) - 1);
+        s_dumpBegun = true;
+        return;
+        }
+    if (s_dumpStep >= s_dumpCount)
+        {
+        dumpStop("ok", (s_dumpCount == 0 && g_data.fram.logRecords != 0)
+                           ? "done (no contiguous history)" : "done");
+        return;
+        }
+
+    const uint32_t idx = (s_logIdx + LOG_CAPACITY - s_dumpCount + s_dumpStep) % LOG_CAPACITY;
+    LogRecord      r;
+    if (!framRead(logSlotAddr(idx), &r, sizeof(r)))
+        {
+        dumpStop("read-error", "ABORTED (read error)");
+        return;
+        }
+    char line[DUMP_LINE_MAX];
+    dumpSendCsv(line, formatCsvRow(r, line, sizeof(line)));
+    s_dumpStep++;
+    }
+
+// One step of the raw dump: the intro, one line of chip, or the end.
+//
+//   AAAAA:<32 bytes as 64 hex digits>:CCCC
+//
+// AAAAA is the chip address of the first byte. CCCC is framCrc16() over the
+// address (3 bytes, big-endian) followed by the 32 data bytes, so every line
+// vouches for itself: lines from two patchy captures can be merged, and a
+// line that is cut short or spliced to another cannot pass for good data.
+// The END marker's CRC-32 covers the chip bytes themselves, in order.
+static void rawStep()
+    {
+    if (!s_dumpBegun)
+        {
+        Serial.printf("raw: the whole chip as hex, %lu lines (send 'q' to abort)\n"
+                      "#BBX RAW BEGIN size=%lu line=%u\n",
+                      (unsigned long)RAW_LINES, (unsigned long)FRAM_SIZE_BYTES, RAW_LINE_BYTES);
+        s_dumpBegun   = true;
+        s_dumpQuietMs = 0;
+        return;
+        }
+    if (s_dumpStep >= RAW_LINES)
+        {
+        dumpStop("ok", "done");
+        return;
+        }
+
+    const uint32_t addr = s_dumpStep * RAW_LINE_BYTES;
+    uint8_t        raw[3 + RAW_LINE_BYTES]; // address + data: what the line CRC covers
+    raw[0] = (uint8_t)(addr >> 16);
+    raw[1] = (uint8_t)(addr >> 8);
+    raw[2] = (uint8_t)addr;
+    if (!framRead(addr, &raw[3], RAW_LINE_BYTES))
+        {
+        dumpStop("read-error", "ABORTED (read error)");
+        return;
+        }
+    s_dumpCrc = crc32Update(s_dumpCrc, &raw[3], RAW_LINE_BYTES);
+
+    static const char HEX_DIGITS[] = "0123456789ABCDEF";
+    char   line[5 + 1 + 2 * RAW_LINE_BYTES + 1 + 4 + 2];
+    size_t n = (size_t)snprintf(line, sizeof(line), "%05lX:", (unsigned long)addr);
+    for (uint8_t i = 0; i < RAW_LINE_BYTES; i++)
+        {
+        line[n++] = HEX_DIGITS[raw[3 + i] >> 4];
+        line[n++] = HEX_DIGITS[raw[3 + i] & 0x0F];
+        }
+    n += (size_t)snprintf(&line[n], sizeof(line) - n, ":%04X\n", framCrc16(raw, sizeof(raw)));
+    Serial.write((const uint8_t*)line, n);
+    s_dumpQuietMs = 0;
+    s_dumpStep++;
     }
 
 static void dumpPump()
     {
+    // New records wait while a dump runs, so a reader that has stopped
+    // taking bytes (phone asleep, cable out) must not be waited on for ever.
+    // Give up and let the black box record again - but say nothing yet: the
+    // port is full, and a write into a full port is the one thing here that
+    // would stall the superloop (and then be thrown away). framLogPoll()
+    // sends the END line once there is room for it.
+    if (s_dumpQuietMs > DUMP_STALL_MS)
+        {
+        s_dumpStalled     = s_dumpPhase;
+        s_dumpPhase       = DUMP_IDLE;
+        s_dumpSuspendsLog = false;
+        return;
+        }
+
     for (uint8_t n = 0; n < DUMP_RECS_PER_PASS && s_dumpPhase != DUMP_IDLE; n++)
         {
         if (s_dumpPhase == DUMP_COUNTING)
             {
-            if (!dumpCountStep())
+            s_dumpQuietMs = 0; // reading the chip, not waiting on anyone
+            const CountStep step = dumpCountStep();
+            if (step == COUNT_MORE)
                 continue;
+            if (step == COUNT_READ_ERROR)
+                {
+                dumpStop("read-error", "ABORTED (read error)");
+                return;
+                }
             s_dumpCount = s_dumpStep;
-            Serial.printf("log: %lu readable records, oldest first:\n",
-                          (unsigned long)s_dumpCount);
-            Serial.println("seq,session,time,ecu_err,rpm,oil_psi,oil_C,clt_C,map_kPa,tps,"
-                           "lambda,lambda_tgt,batt_V,inj_duty,fuel_sender,fuel_calc,"
-                           "pack_A,cell_min_V,batt_C,pdme_C,pdml_C,pdme_A,pdml_A,"
-                           "pdm_event,event_A,roof_sw,alarm_hex,alarms");
             s_dumpPhase = DUMP_PRINTING;
             s_dumpStep  = 0;
-            if (s_dumpCount == 0) dumpStop("done (no contiguous history)");
             continue;
             }
 
-        // DUMP_PRINTING
-        if (s_dumpStep >= s_dumpCount)
-            {
-            dumpStop("done");
+        // Everything from here on sends, and sends only when it fits.
+        if (!dumpRoom())
             return;
-            }
-        const uint32_t idx = (s_logIdx + LOG_CAPACITY - s_dumpCount + s_dumpStep) % LOG_CAPACITY;
-        LogRecord      r;
-        if (!framRead(logSlotAddr(idx), &r, sizeof(r)))
-            {
-            dumpStop("ABORTED (read error)");
-            return;
-            }
-        char clock[12]; // "hh:mm:ss" - sized for the full uint8 range so
-                        // a corrupt-but-CRC-valid byte can't truncate it
-        if (r.hh == 0xFF) strcpy(clock, "--:--:--");
-        else              snprintf(clock, sizeof(clock), "%02u:%02u:%02u", r.hh, r.mm, r.ss);
-
-        // Decode the alarm bitmask into names: "OIL LOW+FUEL LOW". The PDM
-        // rows' text is composed at run time, so a dump can only print what
-        // those rows say NOW (or their placeholder, "(ENGINE)") - the
-        // pdm_event column is the record of which load it actually was.
-        char names[ALARM_COUNT * 9 + 4] = "";
-        for (uint8_t i = 0; i < ALARM_COUNT; i++)
-            {
-            if (!(r.alarmBits[i / 8] & (1u << (i % 8)))) continue;
-            char one[10];
-            strncpy(one, alarmName(i), 9);
-            one[9] = 0;
-            for (int8_t t = strlen(one) - 1; t >= 0 && one[t] == ' '; t--) one[t] = 0;
-            if (names[0]) strlcat(names, "+", sizeof(names));
-            strlcat(names, one, sizeof(names));
-            }
-
-        // PDM columns: a silent box prints empty temperature/current cells;
-        // the event prints as "PDME:PUMP:TRP" or stays empty.
-        char pdmT[PDM_COUNT][6], pdmA[PDM_COUNT][6];
-        for (uint8_t box = 0; box < PDM_COUNT; box++)
-            {
-            pdmT[box][0] = pdmA[box][0] = 0;
-            if (r.pdmTempC40[box] == 0) continue;
-            snprintf(pdmT[box], sizeof(pdmT[box]), "%d", (int)r.pdmTempC40[box] - 40);
-            snprintf(pdmA[box], sizeof(pdmA[box]), "%u", r.pdmAmps[box]);
-            }
-        char event[16] = "", eventA[6] = "";
-        if (r.pdmEvent & 0x03)
-            {
-            const uint8_t box = (r.pdmEvent >> 6) & 0x01;
-            const uint8_t out = (r.pdmEvent >> 2) & 0x0F;
-            snprintf(event, sizeof(event), "%s:%.4s:%s", pdmName(box),
-                     (out < PDM_MAX_OUTPUTS) ? PDM_OUTPUTS[box][out].tag : "????",
-                     pdmVerdictName(r.pdmEvent & 0x03));
-            snprintf(eventA, sizeof(eventA), "%u", r.pdmEventAmps);
-            }
-
-        Serial.printf("%lu,%u,%s,%u,%u,%u,%d,%d,%u,%u,%.2f,%.2f,%.1f,%u,%u,%u,%d,%.2f,%d,"
-                      "%s,%s,%s,%s,%s,%s,%02X,%02X%02X%02X%02X%02X,%s\n",
-                      (unsigned long)r.seq, r.session, clock, r.ecuLastError, r.rpm,
-                      r.oilPressPsi, (int)r.oilTempC40 - 40, (int)r.cltC40 - 40,
-                      r.mapKpa, r.tpsPct,
-                      r.lambda100 / 100.0f, r.lambdaTgt100 / 100.0f, r.battV10 / 10.0f,
-                      r.injDutyPct, r.fuelSendPct, r.fuelCalcPct,
-                      (int)r.packAmps, 1.0f + r.cellMin100 / 100.0f,
-                      (int)r.battMaxC40 - 40,
-                      pdmT[PDM_E], pdmT[PDM_L], pdmA[PDM_E], pdmA[PDM_L],
-                      event, eventA, r.roofBits,
-                      r.alarmBits[4], r.alarmBits[3], r.alarmBits[2],
-                      r.alarmBits[1], r.alarmBits[0], names);
-        s_dumpStep++;
+        if (s_dumpPhase == DUMP_RAW) rawStep();
+        else                         csvStep();
         }
     }
 
@@ -675,16 +898,47 @@ static void printFuelSlots()
                   (unsigned long)s_fuelSeq, (unsigned long)(s_fuelSeq % FRAM_FUEL_SLOTS));
     }
 
+// One line of status a program can parse - what a grab tool asks first. It
+// says which dialect this firmware speaks (older firmware answers 'i' with
+// the help text instead), how much there is to fetch, and what the gauge's
+// clock reads right now: records carry a time of day but no date, so the
+// difference between this and the reader's own clock is what lines the log
+// up with the ECU's.
+static void printInfo()
+    {
+    const FramData& fr = g_data.fram;
+    char clock[12];
+    if (g_data.board.clockValid)
+        snprintf(clock, sizeof(clock), "%02u:%02u:%02u",
+                 g_data.board.hh, g_data.board.mm, g_data.board.ss);
+    else
+        strcpy(clock, "unset");
+    Serial.printf("#BBX INFO proto=%u layout=%u recsize=%u capacity=%lu chip=%lu present=%u mounted=%u "
+                  "records=%lu nextseq=%lu nextidx=%lu session=%u logging=%u rtc=%s uptime=%lu\n",
+                  CONSOLE_PROTO, FRAM_LAYOUT_VERSION, (unsigned)sizeof(LogRecord),
+                  (unsigned long)LOG_CAPACITY, (unsigned long)FRAM_SIZE_BYTES,
+                  fr.present, s_mounted,
+                  (unsigned long)fr.logRecords, (unsigned long)s_logSeq, (unsigned long)s_logIdx,
+                  s_session, fr.logging, clock, (unsigned long)(millis() / 1000));
+    }
+
 static void printHelp()
     {
-    Serial.println("FRAM console:  l = dump black box as CSV   f = show fuel slots");
-    Serial.println("               X then Y = FORMAT (erases fuel record + log)   q = abort dump");
+    Serial.println("FRAM console:  l = dump black box as CSV   r = dump the whole chip (raw hex)");
+    Serial.println("               f = show fuel slots   i = status line   q = abort a dump");
+    Serial.println("               X then Y = FORMAT (erases fuel record + log)");
     }
 
 void framLogPoll()
     {
     if (s_dumpPhase != DUMP_IDLE)
         dumpPump();
+    else if (s_dumpStalled != DUMP_IDLE && dumpRoom())
+        {
+        // The reader is taking bytes again: now it can be told what happened.
+        dumpPrintEnd(s_dumpStalled, "stalled", "ABORTED (reader stopped taking data)");
+        s_dumpStalled = DUMP_IDLE;
+        }
 
     while (Serial.available())
         {
@@ -693,7 +947,12 @@ void framLogPoll()
 
         if (s_dumpPhase != DUMP_IDLE) // any key aborts a running dump
             {
-            dumpStop("ABORTED");
+            dumpStop("aborted", "ABORTED");
+            continue;
+            }
+        if (c == 'i' || c == 'I') // answers even with no chip: that is news too
+            {
+            printInfo();
             continue;
             }
         if (!g_data.fram.present || !s_mounted)
@@ -704,8 +963,13 @@ void framLogPoll()
 
         switch (c)
             {
-            case 'l': case 'L': dumpStart();      break;
-            case 'f': case 'F': printFuelSlots(); break;
+            case 'l': case 'L':
+                dumpBegin(DUMP_COUNTING);
+                Serial.println(g_data.fram.logRecords ? "log: scanning ring (send 'q' to abort)..."
+                                                      : "log: empty - nothing to dump");
+                break;
+            case 'r': case 'R': dumpBegin(DUMP_RAW); break;
+            case 'f': case 'F': printFuelSlots();    break;
             case 'X':
                 s_formatArmedMs = millis();
                 Serial.println("FORMAT ARMED: send 'Y' within 5 s to erase the FRAM");

@@ -560,6 +560,12 @@ const char* alarmName(uint8_t id)
     return k_defs[id].dynamic ? s_dynName[id] : k_defs[id].name;
     }
 
+const char* alarmCatalogName(uint8_t id)
+    {
+    if (id >= ALARM_COUNT) return "NOMINAL ";
+    return k_defs[id].name;
+    }
+
 AlarmColor alarmColor(uint8_t id)
     {
     return (id < ALARM_COUNT) ? k_defs[id].color : ALARM_GREEN;

@@ -1,0 +1,448 @@
+// ---------------------------------------------------------------------------
+// Rally CAN Gauge - "virtual gauge": the real black-box code on a laptop
+// ---------------------------------------------------------------------------
+// This program links the gauge's own src/fram_log.cpp and src/fram.cpp (plus
+// the alarm/PDM tables they print from) against the stand-ins in fake/, and
+// plays the part of main.cpp's superloop around them. Two uses:
+//
+//   1. Making chip images. Each run is ONE power cycle: load an image (or
+//      start from a blank chip), boot, play a list of steps - drive for ten
+//      minutes, raise an alarm, cut the power - and save the image. Run it
+//      again on the saved image for the next power cycle. Because the
+//      records are written by the firmware's own code, the images are the
+//      real thing, byte for byte.
+//
+//   2. Being a gauge on a serial port. The "serve" step turns stdin/stdout
+//      into the USB port: the host tools' tests point it at a pseudo-
+//      terminal and talk to it exactly as they would to a Teensy.
+//
+// Everything is deterministic: time is a counter (fake/Arduino.h), the
+// "sensor values" are fixed formulas of it, and nothing reads the wall clock.
+//
+//   sim [--image in.bin] [--save out.bin] [--no-debug] step...
+//
+//   clock:HH:MM:SS  set the RTC          clock:unset   RTC never set
+//   idle:N    N seconds powered, ECU talking, engine stopped, no alarms
+//   drive:N   N seconds of nominal running (records every 2 s)
+//   alarm:N   N seconds running with OIL LOW up (records every second)
+//   bench:N   N seconds as on a bare bench: no CAN, dial and sender open
+//   event:BOX:OUT:VERDICT:AMPS   a PDM output event for the next record
+//   key:TEXT  the host sends these bytes     pump:MS  run the loop MS ms
+//   host:N    the host takes N bytes per loop pass (0 = stopped reading)
+//   txbuf:N   size of the modelled USB transmit buffer (0 = unlimited)
+//   txexact   report transmit room to the byte (stricter than the Teensy)
+//   fail:N    the next N I2C transfers fail
+//   tear:N    the next record write stops after N bytes (power died mid-write)
+//   serve[:SPEED]  be a serial port on stdin/stdout until it closes
+//
+// Whatever the "host" received goes to stdout; notes go to stderr.
+// ---------------------------------------------------------------------------
+
+#include <Arduino.h>
+#include <imx_rt1060/imx_rt1060_i2c_driver.h>
+
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <unistd.h>
+
+#include <string>
+#include <vector>
+
+#include "config.h"
+#include "vehicle_data.h"
+#include "alarms.h"
+#include "fram.h"
+#include "fram_log.h"
+#include "fuel_calc.h"
+
+// --- the globals the stand-in headers declare -------------------------------------
+
+uint32_t   g_simMillis = 1000; // not 0: a timestamp of 0 means "never heard"
+SimSerial  Serial;
+SimSerial  Serial7;
+SimFramBus Master;
+
+// --- fuel_calc.cpp's part ---------------------------------------------------------
+// The logger only asks fuel_calc for the two accumulators; these stand in.
+
+static double s_fuelRemaining = 9.5;
+static double s_fuelBurned    = 120.0;
+static bool   s_fuelValid     = false;
+
+void fuelCalcGetState(double& remainingGal, double& burnedTotalGal, bool& valid)
+    {
+    remainingGal   = s_fuelRemaining;
+    burnedTotalGal = s_fuelBurned;
+    valid          = s_fuelValid;
+    }
+
+// --- the pretend car --------------------------------------------------------------
+
+enum Profile : uint8_t { PROFILE_IDLE = 0, PROFILE_DRIVE, PROFILE_ALARM, PROFILE_BENCH };
+
+static Profile  s_profile      = PROFILE_IDLE;
+static bool     s_debugPrint   = true;   // the 1 Hz snapshot main.cpp prints
+static bool     s_clockSet     = true;
+static uint32_t s_clockSecs    = 9 * 3600; // seconds since midnight
+static uint32_t s_runSecs;               // seconds simulated since boot
+static uint32_t s_eventAlarmSecs;        // a PDM event keeps its alarm row up this long
+
+static size_t   s_hostRate     = (size_t)-1; // bytes the host takes per pass
+static std::string s_hostGot;            // everything the host has received
+static int      s_serveFd      = -1;     // >= 0: write host bytes here as they come
+
+// Deterministic wobble: a triangle wave of the given period and amplitude.
+static float wobble(uint32_t t, uint32_t period, float amplitude)
+    {
+    const uint32_t phase = t % period;
+    const float    x     = (float)phase / (float)period;              // 0..1
+    return amplitude * ((x < 0.5f) ? (4.0f * x - 1.0f) : (3.0f - 4.0f * x)); // -a..+a
+    }
+
+static void stampEcuFresh()
+    {
+    for (uint8_t f = 0; f < ECU_F_COUNT; f++)
+        g_data.ecu.frameLastRxMs[f] = millis();
+    }
+
+static void stampPdmFresh(uint8_t box)
+    {
+    for (uint8_t row = 0; row < PDM_FRAME_COUNT; row++)
+        g_data.pdm[box].frameLastRxMs[row] = millis();
+    }
+
+// Paint g_data the way the input modules would for this second.
+static void applyProfile()
+    {
+    const uint32_t t = s_runSecs;
+    EcuData&  e = g_data.ecu;
+    BmsData&  m = g_data.bms;
+    FuelData& f = g_data.fuel;
+
+    for (uint8_t i = 0; i < ALARM_COUNT; i++)
+        g_data.alarms.active[i] = false;
+
+    if (s_profile == PROFILE_BENCH)
+        {
+        // Nothing but 12 V: every link alarm, plus the gauge's own analog
+        // inputs reading open. The link rows do not make the black box
+        // record; DIALFAIL does.
+        e.rpm = 0;
+        g_data.alarms.active[ALARM_NO_CAN]    = true;
+        g_data.alarms.active[ALARM_PDM_CAN]   = true;
+        g_data.alarms.active[ALARM_BATT_CAN]  = true;
+        g_data.alarms.active[ALARM_DIAL_FAIL] = true;
+        f.levelPct = 0.0f;
+        return;
+        }
+
+    stampEcuFresh();
+    stampPdmFresh(PDM_E);
+    if (t % 97 < 90) stampPdmFresh(PDM_L); // PDM-L drops out now and then
+    g_data.bms.frameLastRxMs[BMS_F_PACK] = millis();
+
+    const bool running = (s_profile != PROFILE_IDLE);
+    e.rpm          = running ? (uint16_t)(3600.0f + wobble(t, 23, 2400.0f)) : 0;
+    e.oilPressPsi  = running ? 52.0f + wobble(t, 23, 14.0f) : 0.0f;
+    e.oilTempC     = 104.0f + wobble(t, 301, 9.0f);
+    e.cltC         = 88.0f + wobble(t, 211, 5.0f);
+    e.mapKpa       = running ? 68.0f + wobble(t, 17, 30.0f) : 99.0f;
+    e.tpsPct       = running ? 45.0f + wobble(t, 17, 40.0f) : 0.0f;
+    e.lambda       = running ? 0.88f + wobble(t, 13, 0.04f) : 0.0f;
+    e.lambdaTarget = 0.88f;
+    e.battVolts    = running ? 13.9f + wobble(t, 41, 0.2f) : 12.4f;
+    e.injDutyPct   = running ? 30.0f + wobble(t, 17, 22.0f) : 0.0f;
+    e.lastError    = (t % 600 > 590) ? 6042 : 0;
+
+    m.packAmps     = running ? -8.0f + wobble(t, 29, 20.0f) : 3.0f;
+    m.minCellVolts = 3.28f + wobble(t, 127, 0.03f);
+    m.maxCellTempC = 27.0f + wobble(t, 401, 6.0f);
+
+    g_data.pdm[PDM_E].boardTempC = 44.0f + wobble(t, 307, 8.0f);
+    g_data.pdm[PDM_E].totalAmps  = running ? 31.0f + wobble(t, 19, 9.0f) : 4.0f;
+    g_data.pdm[PDM_L].boardTempC = 36.0f + wobble(t, 509, 5.0f);
+    g_data.pdm[PDM_L].totalAmps  = 12.0f + wobble(t, 37, 6.0f);
+
+    g_data.sw.roofBits = (uint8_t)((t / 120) % 4); // a switch flips every two minutes
+
+    if (running)
+        {
+        s_fuelValid      = true;
+        s_fuelRemaining -= 0.0009;  // ~3.2 gal/h
+        s_fuelBurned    += 0.0009;
+        if (s_fuelRemaining < 0.0) s_fuelRemaining = 0.0;
+        }
+    f.calcPct  = (float)(s_fuelRemaining / FUEL_TANK_GAL * 100.0);
+    f.levelPct = f.calcPct + wobble(t, 53, 3.0f);
+
+    if (s_profile == PROFILE_ALARM)
+        {
+        e.oilPressPsi = 6.0f + wobble(t, 5, 2.0f);
+        g_data.alarms.active[ALARM_OIL_LOW_CRIT] = true;
+        if (t % 9 < 5) g_data.alarms.active[ALARM_CLT_HOT_WARN] = true;
+        }
+    if (e.cltC < 85.0f) g_data.alarms.active[ALARM_CLT_COLD] = true; // blue: never triggers logging
+
+    if (s_eventAlarmSecs)
+        {
+        s_eventAlarmSecs--;
+        g_data.alarms.active[ALARM_ENGINE_PWR_TRIP] = true;
+        }
+    }
+
+static void advanceClock()
+    {
+    s_clockSecs = (s_clockSecs + 1) % 86400;
+    g_data.board.clockValid = s_clockSet;
+    g_data.board.hh = (uint8_t)(s_clockSecs / 3600);
+    g_data.board.mm = (uint8_t)(s_clockSecs / 60 % 60);
+    g_data.board.ss = (uint8_t)(s_clockSecs % 60);
+    }
+
+// A cut-down likeness of main.cpp's debugPrint(): the same line shapes (a
+// bracketed tag, or seven spaces of continuation), so a host parser meets
+// what it will meet on the car. The numbers are illustrative.
+static void debugPrintLikeness()
+    {
+    const EcuData& e = g_data.ecu;
+    Serial.printf("[ECU ] %s rpm=%u map=%.1fkPa clt=%.0fC iat=%.0fC batt=%.2fV lam=%.3f(tgt %.3f) trim=%+.1f%%\n",
+                  g_data.ecuOnline() ? "OK     " : "OFFLINE", e.rpm, e.mapKpa, e.cltC, 31.0f,
+                  e.battVolts, e.lambda, e.lambdaTarget, 0.4f);
+    Serial.printf("       oilP=%.1fpsi oilT=%.0fC tps=%.1f%% pedal=%.1f%% pw=%.2fms duty=%.1f%% adv=%.1fdeg st=0x%02X warn=%u err=%u\n",
+                  e.oilPressPsi, e.oilTempC, e.tpsPct, -1.0f, 3.2f, e.injDutyPct, 27.5f, 0x06, 0u, e.lastError);
+    Serial.printf("[BMS ] %s %.2fV %+.1fA soc=%u%% cells %.3f-%.3fV (d=%.3f) temp %.1f..%.1fC avg=%.1fC\n",
+                  g_data.bmsOnline() ? "ONLINE " : "OFFLINE", 13.2f, g_data.bms.packAmps, 78u,
+                  g_data.bms.minCellVolts, 3.31f, 0.02f, 24.0f, g_data.bms.maxCellTempC, 25.5f);
+    Serial.printf("[FUEL] sender %.1fohm (fast %.1f) = %.0f%% raw=%u | calc %.2fgal = %.0f%% burn %.2fgph used %.2fgal | ecu %.2fg/s (~%.2fgph)\n",
+                  44.0f, 43.6f, g_data.fuel.levelPct, 2011u, s_fuelRemaining, g_data.fuel.calcPct,
+                  3.2f, s_fuelBurned, 2.4f, 3.06f);
+    Serial.printf("[PDME] ONLINE  RUN %.0fA %.1fV %.1fC ext=yes frames=%lu | 5:PUMP=On/8A\n",
+                  g_data.pdm[PDM_E].totalAmps, 13.8f, g_data.pdm[PDM_E].boardTempC,
+                  (unsigned long)(s_runSecs * 60));
+    Serial.printf("[SW  ] rotary=0=NORMAL (held %lus, 100ohm raw=412) roof=%u%u0000 lamps: head=0 brights=0 turnL=0 turnR=0\n",
+                  (unsigned long)s_runSecs, g_data.sw.roofBits & 1, (g_data.sw.roofBits >> 1) & 1);
+    Serial.printf("[BRD ] cpu=%.1fC clock=", 51.3f);
+    if (g_data.board.clockValid) Serial.printf("%02u:%02u:%02u\n", g_data.board.hh, g_data.board.mm, g_data.board.ss);
+    else                         Serial.printf("--:--:-- (RTC not set)\n");
+    Serial.printf("[SCRN] draw max %luus, skipped=%lu\n", 2140ul, 0ul);
+
+    const FramData& fr = g_data.fram;
+    if (fr.present)
+        Serial.printf("[FRAM] %s log %lu/%lu s%u seq=%lu fuelSaves=%lu w=%lu err=%lu drop=%lu\n",
+                      fr.logging ? "REC " : "idle",
+                      (unsigned long)fr.logRecords, (unsigned long)fr.logCapacity,
+                      fr.session, (unsigned long)fr.logSeq,
+                      (unsigned long)fr.fuelSaves, (unsigned long)fr.writesDone,
+                      (unsigned long)fr.writeErrors, (unsigned long)fr.dropped);
+    else
+        Serial.printf("[FRAM] MISSING (persistence + black box disabled)\n");
+
+    bool any = false;
+    for (uint8_t i = 0; i < ALARM_COUNT; i++) any = any || g_data.alarms.active[i];
+    if (!any) { Serial.printf("[ALRM] NOMINAL\n"); return; }
+    Serial.printf("[ALRM] active:");
+    for (uint8_t i = 0; i < ALARM_COUNT; i++)
+        if (g_data.alarms.active[i]) Serial.printf(" %s/P%u", alarmName(i), alarmPriority(i));
+    Serial.printf("\n");
+    }
+
+// --- the host on the other end of the cable ---------------------------------------
+
+static void hostTake()
+    {
+    size_t n = Serial.tx.size();
+    if (n > s_hostRate) n = s_hostRate;
+    if (n == 0) return;
+
+    if (s_serveFd >= 0)
+        {
+        // A real reader: hand over what it will take right now and keep the
+        // rest in the "transmit buffer", so a slow reader shows up to the
+        // firmware as availableForWrite() running low - as on the Teensy.
+        const ssize_t w = write(s_serveFd, Serial.tx.data(), n);
+        if (w > 0) Serial.tx.erase(0, (size_t)w);
+        return;
+        }
+    s_hostGot.append(Serial.tx, 0, n);
+    Serial.tx.erase(0, n);
+    }
+
+// --- main.cpp's superloop, the parts that matter here -----------------------------
+
+static elapsedMillis s_sinceSlow;
+
+static void loopPass()
+    {
+    framPump();
+    framLogPoll();
+
+    if (s_sinceSlow >= TICK_SLOW_MS)
+        {
+        s_sinceSlow -= TICK_SLOW_MS;
+        s_runSecs++;
+        advanceClock();
+        applyProfile();
+        framLogTick1s();
+#ifdef SIM_LEGACY
+        if (s_debugPrint) debugPrintLikeness();
+#else
+        if (s_debugPrint && !framLogDumpActive()) debugPrintLikeness();
+#endif
+        }
+
+    hostTake();
+    g_simMillis += 1; // one pass = one millisecond of gauge time
+    }
+
+static void runMs(uint32_t ms)
+    {
+    for (uint32_t i = 0; i < ms; i++) loopPass();
+    }
+
+static void serve(uint32_t speed)
+    {
+    // stdin is the host's transmit line, stdout its receive line. Both are
+    // made non-blocking: the "gauge" must keep looping whatever the host does.
+    fcntl(STDIN_FILENO, F_SETFL, fcntl(STDIN_FILENO, F_GETFL) | O_NONBLOCK);
+    fcntl(STDOUT_FILENO, F_SETFL, fcntl(STDOUT_FILENO, F_GETFL) | O_NONBLOCK);
+    s_serveFd = STDOUT_FILENO;
+    if (Serial.txLimit == 0) Serial.txLimit = 8192;
+
+    for (;;)
+        {
+        struct pollfd pfd = { STDIN_FILENO, POLLIN, 0 };
+        poll(&pfd, 1, 1);
+        if (pfd.revents & (POLLIN | POLLHUP | POLLERR))
+            {
+            char          buf[256];
+            const ssize_t n = read(STDIN_FILENO, buf, sizeof(buf));
+            if (n > 0) Serial.rx.append(buf, (size_t)n);
+            else if (n == 0 || (errno != EAGAIN && errno != EINTR)) break; // host went away
+            }
+        for (uint32_t i = 0; i < speed; i++) loopPass();
+        }
+    }
+
+// --- one power cycle --------------------------------------------------------------
+
+static bool loadFile(const char* path, uint8_t* dst, size_t len)
+    {
+    FILE* fp = fopen(path, "rb");
+    if (!fp) return false;
+    const size_t n = fread(dst, 1, len, fp);
+    fclose(fp);
+    return n == len;
+    }
+
+static bool saveFile(const char* path, const uint8_t* src, size_t len)
+    {
+    FILE* fp = fopen(path, "wb");
+    if (!fp) return false;
+    const size_t n = fwrite(src, 1, len, fp);
+    fclose(fp);
+    return n == len;
+    }
+
+int main(int argc, char** argv)
+    {
+    const char*              imageIn  = nullptr;
+    const char*              imageOut = nullptr;
+    std::vector<std::string> steps;
+
+    for (int i = 1; i < argc; i++)
+        {
+        const std::string a = argv[i];
+        if (a == "--image" && i + 1 < argc)      imageIn = argv[++i];
+        else if (a == "--save" && i + 1 < argc)  imageOut = argv[++i];
+        else if (a == "--no-debug")              s_debugPrint = false;
+        else                                     steps.push_back(a);
+        }
+
+    if (imageIn && !loadFile(imageIn, Master.mem, sizeof(Master.mem)))
+        {
+        fprintf(stderr, "sim: cannot read a %u-byte image from %s\n",
+                (unsigned)sizeof(Master.mem), imageIn);
+        return 2;
+        }
+
+    // setup(), as far as the FRAM is concerned (main.cpp's order).
+    Serial.println("\n=== Rally CAN Gauge ===");
+    advanceClock();
+    framInit();
+    framLogInit();
+    alarmsInit(); // gives the run-time alarm names their placeholder text
+    double rem, burned;
+    if (framFuelLoad(rem, burned)) // what fuelCalcInit() does with the record
+        {
+        s_fuelRemaining = rem;
+        s_fuelBurned    = burned;
+        s_fuelValid     = true;
+        Serial.printf("Fuel calc restored from FRAM: %.2f gal\n", rem);
+        }
+
+    for (const std::string& step : steps)
+        {
+        const size_t      colon = step.find(':');
+        const std::string verb  = step.substr(0, colon);
+        const std::string arg   = (colon == std::string::npos) ? "" : step.substr(colon + 1);
+        const uint32_t    num   = (uint32_t)strtoul(arg.c_str(), nullptr, 10);
+
+        if (verb == "idle")       { s_profile = PROFILE_IDLE;  runMs(num * 1000); }
+        else if (verb == "drive") { s_profile = PROFILE_DRIVE; runMs(num * 1000); }
+        else if (verb == "alarm") { s_profile = PROFILE_ALARM; runMs(num * 1000); }
+        else if (verb == "bench") { s_profile = PROFILE_BENCH; runMs(num * 1000); }
+        else if (verb == "pump")  { runMs(num); }
+        else if (verb == "key")   { Serial.rx += arg; }
+        else if (verb == "host")  { s_hostRate = arg.empty() ? (size_t)-1 : (size_t)num; }
+        else if (verb == "txbuf") { Serial.txLimit = num; }
+        else if (verb == "txexact") { Serial.txExact = true; }
+        else if (verb == "fail")  { Master.failNext = num; }
+        else if (verb == "tear")  { Master.tearNextWriteAt = num; }
+        else if (verb == "serve") { serve(num ? num : 1); }
+        else if (verb == "clock")
+            {
+            unsigned hh, mm, ss;
+            if (arg == "unset") s_clockSet = false;
+            else if (sscanf(arg.c_str(), "%u:%u:%u", &hh, &mm, &ss) == 3)
+                { s_clockSet = true; s_clockSecs = hh * 3600 + mm * 60 + ss; }
+            else { fprintf(stderr, "sim: bad clock '%s'\n", arg.c_str()); return 2; }
+            }
+        else if (verb == "event")
+            {
+            unsigned box, out, verdict, amps;
+            if (sscanf(arg.c_str(), "%u:%u:%u:%u", &box, &out, &verdict, &amps) != 4)
+                { fprintf(stderr, "sim: bad event '%s'\n", arg.c_str()); return 2; }
+            g_data.pdmEvent.pending = true;
+            g_data.pdmEvent.pdm     = (uint8_t)box;
+            g_data.pdmEvent.output  = (uint8_t)out;
+            g_data.pdmEvent.verdict = (uint8_t)verdict;
+            g_data.pdmEvent.amps    = (float)amps;
+            s_eventAlarmSecs        = 5;
+            }
+        else
+            {
+            fprintf(stderr, "sim: unknown step '%s'\n", step.c_str());
+            return 2;
+            }
+        }
+
+    // Let anything still queued reach the chip and the host, then report.
+    if (s_serveFd < 0)
+        {
+        s_hostRate = (size_t)-1;
+        runMs(5);
+        fwrite(s_hostGot.data(), 1, s_hostGot.size(), stdout);
+        }
+    if (imageOut && !saveFile(imageOut, Master.mem, sizeof(Master.mem)))
+        {
+        fprintf(stderr, "sim: cannot write %s\n", imageOut);
+        return 2;
+        }
+    fprintf(stderr, "sim: %lu s run, log %lu/%lu, session %u, next seq %lu, tx overruns %lu, i2c transfers %lu\n",
+            (unsigned long)s_runSecs, (unsigned long)g_data.fram.logRecords,
+            (unsigned long)g_data.fram.logCapacity, g_data.fram.session,
+            (unsigned long)g_data.fram.logSeq, (unsigned long)Serial.txOverruns,
+            (unsigned long)Master.transfers);
+    return 0;
+    }

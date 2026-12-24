@@ -41,7 +41,8 @@
 //                to the PDMs, LED tach frame, screens 1-3 (draw + diff +
 //                DMA), backlight PWM, feed the watchdog
 //   1 s tick   : PCS heartbeat, audio arbitration, FRAM fuel record +
-//                black-box log record, debug snapshot
+//                black-box log record, debug snapshot (held back while a
+//                console dump of the black box is being sent)
 //
 // Verifying this phase on the bench: open the serial monitor (115200) and
 // watch the once-per-second snapshot of everything the gauge knows. Wiggle an
@@ -318,6 +319,7 @@ void loop()
         audioTick1s();   // pick + start at most one voice callout
         framLogTick1s(); // fuel record (if changed) + black-box record (if
                          // this second is worth remembering) -> write queue
-        debugPrint();
+        if (!framLogDumpActive()) // a console dump owns the port while it runs:
+            debugPrint();         // nothing may land between two of its rows
         }
     }

@@ -10,15 +10,17 @@
 //      bootstrap it always had remains the fallback for a blank/corrupt/
 //      missing FRAM.
 //
-//   2. THE BLACK BOX - a circular log of one 32-byte snapshot per second-ish
+//   2. THE BLACK BOX - a circular log of one 40-byte snapshot per second-ish
 //      (all gauge fields + active warnings), the emergency backup for when
 //      the ECU's own log is lost with the car in a hedge. ~2 hours of nominal
 //      running fits; details and gating in fram_log.cpp, sizes/cadence in
 //      config.h, on-chip layout in docs/FRAM_BLACKBOX.md.
 //
 // Also owns the little serial console (the only serial INPUT in the
-// firmware): press 'h' in the monitor for help - dump the log as CSV, show
-// the fuel slots, format the chip.
+// firmware): press 'h' in the monitor for help - dump the log as CSV, dump
+// the whole chip as hex, show the fuel slots, format the chip. The dumps are
+// framed and paced so a program can grab them as well as a person can read
+// them: tools/blackbox.py on a laptop, docs/blackbox/ in a phone's browser.
 // ---------------------------------------------------------------------------
 
 #pragma once
@@ -39,6 +41,11 @@ bool framFuelLoad(double& remainingGal, double& burnedTotalGal);
 // record if the gating says this second is worth remembering.
 void framLogTick1s();
 
-// Every superloop pass: the serial console + the chunked CSV dump pump
-// (a dump reads/prints a few records per pass so the tick never stalls).
+// Every superloop pass: the serial console + the chunked dump pump (a dump
+// reads/prints a few records per pass so the tick never stalls).
 void framLogPoll();
+
+// True while a console dump is being sent. main.cpp holds its 1 Hz debug
+// snapshot back for those few seconds, so the dump arrives as one clean
+// block instead of having status lines scattered through it.
+bool framLogDumpActive();
