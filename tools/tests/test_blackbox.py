@@ -1,0 +1,757 @@
+# ---------------------------------------------------------------------------
+# Rally CAN Gauge - tests for the black-box dump: firmware console, decoder,
+# capture parser and the grab tool, all against the virtual gauge
+# ---------------------------------------------------------------------------
+# Nothing here needs a gauge. tools/sim is the firmware's own logger and
+# console built for this machine; these tests make chip images with it, ask
+# it for dumps, damage what it holds or what it sends, and check that
+# tools/blackbox.py tells the truth about the result every time.
+#
+#   python3 tools/tests/run_tests.py          everything
+#   python3 -m unittest -v tools/tests/test_blackbox.py -k grab
+# ---------------------------------------------------------------------------
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+import zlib
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+sys.path.insert(0, os.path.dirname(HERE))
+
+import bench                                    # noqa: E402
+import blackbox                                 # noqa: E402
+
+REPO = bench.REPO
+TOOL = os.path.join(REPO, "tools", "blackbox.py")
+LEGACY_CAPTURE = os.path.join(bench.FIXTURES, "legacy_capture.txt")
+LEGACY_IMAGE = os.path.join(bench.FIXTURES, "legacy_image.bin")
+
+DUMP_BOTH = ["key:i", "pump:300", "key:l", "pump:8000", "key:r", "pump:20000"]
+WHY_NO_SIM = None
+
+
+def setUpModule():
+    global WHY_NO_SIM
+    WHY_NO_SIM = bench.build_sim()
+
+
+def source(name):
+    with open(os.path.join(REPO, "src", name), encoding="utf-8") as f:
+        return f.read()
+
+
+def read(path):
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def firmware_csv(transcript):
+    """The CSV payload out of what a gauge printed, checked against the gauge's own
+    CRC here, by hand - the yardstick must not depend on the parser under test."""
+    lines = transcript.split(b"\n")
+    begin = max(i for i, line in enumerate(lines) if line.startswith(b"#BBX CSV BEGIN"))
+    end = max(i for i, line in enumerate(lines) if line.startswith(b"#BBX CSV END"))
+    payload = b"".join(line + b"\n" for line in lines[begin + 1:end])
+    fields = dict(tok.split(b"=") for tok in lines[end].split()[3:])
+    assert fields[b"status"] == b"ok", lines[end]
+    assert int(fields[b"crc32"], 16) == zlib.crc32(payload) & 0xFFFFFFFF, "sim CSV CRC"
+    assert int(fields[b"rows"]) == payload.count(b"\n") - 1
+    return payload.decode("ascii")
+
+
+def info(transcript):
+    line = [ln for ln in transcript.split(b"\n") if ln.startswith(b"#BBX INFO")][-1]
+    return {k.decode(): v.decode() for k, v in (tok.split(b"=") for tok in line.split()[2:])}
+
+
+class SimCase(unittest.TestCase):
+    def setUp(self):
+        if WHY_NO_SIM:
+            self.skipTest(WHY_NO_SIM)
+        self.dir = tempfile.mkdtemp(prefix="bbx-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+
+    def path(self, name):
+        return os.path.join(self.dir, name)
+
+    def make(self, name, *steps, image=None):
+        """One power cycle; returns the path of the chip image it leaves."""
+        out = self.path(name)
+        bench.sim(*steps, image=image, save=out)
+        return out
+
+    def car(self):
+        """A chip with two outings on it: alarms, a PDM trip, a clock."""
+        a = self.make("car1.bin", "clock:14:20:00", "drive:120", "alarm:15", "event:0:4:1:23", "drive:30",
+                      "event:1:2:3:9", "drive:10")
+        return self.make("car.bin", "clock:15:02:10", "drive:40", "alarm:6", image=a)
+
+    def dump(self, image, *steps, debug=False):
+        """What the gauge prints when asked for both dumps."""
+        return bench.sim(*(list(steps) + DUMP_BOTH), image=image, debug=debug)[0]
+
+    def tool(self, *args, expect=0):
+        done = subprocess.run([sys.executable, TOOL] + list(args), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=180)
+        out, err = done.stdout.decode(), done.stderr.decode()
+        self.assertEqual(done.returncode, expect, "blackbox.py %s\n%s\n%s" % (" ".join(args), out, err))
+        return out, err
+
+
+# --- the copies of firmware tables in blackbox.py ------------------------------------
+
+class Tables(unittest.TestCase):
+    def test_crc16_is_ccitt_false(self):
+        self.assertEqual(blackbox.crc16(b"123456789"), 0x29B1)
+
+    def test_csv_header(self):
+        m = re.search(r'static const char CSV_HEADER\[\] =((?:\s*"[^"]*")+);', source("fram_log.cpp"))
+        header = "".join(re.findall(r'"([^"]*)"', m.group(1))).replace("\\n", "")
+        self.assertEqual(blackbox.CSV_HEADER, header)
+
+    def test_alarm_catalogue(self):
+        rows = re.findall(r'^\s*\{ "(.{8})", ALARM_(RED|YELLOW|BLUE|GREEN),', source("alarms.cpp"), re.M)
+        self.assertEqual([(name.rstrip(), colour.lower()) for name, colour in rows], blackbox.ALARMS)
+        self.assertLessEqual(len(blackbox.ALARMS), 40)
+
+    def test_pdm_tags(self):
+        tags = re.findall(r'\{ "([A-Z0-9]{4})", LOAD_', source("config.h"))
+        self.assertEqual([tags[:14], tags[14:]], blackbox.PDM_TAGS)
+        names = re.search(r'names\[PDM_COUNT\] = \{ "(\w+)", "(\w+)" \}', source("vehicle_data.cpp"))
+        self.assertEqual(list(names.groups()), blackbox.PDM_NAMES)
+
+    def test_memory_map(self):
+        config, log = source("config.h"), source("fram_log.cpp")
+
+        def const(text, name):
+            return int(re.search(r"\b%s\s*=\s*(0x[0-9A-Fa-f]+|\d+)" % name, text).group(1), 0)
+
+        self.assertEqual(const(config, "FRAM_SIZE_BYTES"), blackbox.CHIP_SIZE)
+        self.assertEqual(const(config, "FRAM_ADDR_HEADER"), blackbox.ADDR_HEADER)
+        self.assertEqual(const(config, "FRAM_ADDR_FUEL"), blackbox.ADDR_FUEL)
+        self.assertEqual(const(config, "FRAM_FUEL_SLOTS"), blackbox.FUEL_SLOTS)
+        self.assertEqual(const(config, "FRAM_ADDR_LOGPTR"), blackbox.ADDR_LOGPTR)
+        self.assertEqual(const(config, "FRAM_ADDR_LOG"), blackbox.ADDR_LOG)
+        self.assertEqual(const(config, "ENGINE_RUNNING_RPM"), blackbox.ENGINE_RUNNING_RPM)
+        self.assertEqual(const(log, "FRAM_LAYOUT_VERSION"), blackbox.LAYOUT)
+        self.assertEqual(const(log, "RAW_LINE_BYTES"), blackbox.RAW_LINE_BYTES)
+        self.assertEqual(blackbox.CAPACITY, 3251)
+
+    def test_usb_ids_from_the_macos_registry(self):
+        tree = [{"IORegistryEntryName": "USB Serial", "idVendor": 0x16C0, "idProduct": 0x0483,
+                 "IORegistryEntryChildren": [{"IORegistryEntryChildren": [
+                     {"IOCalloutDevice": "/dev/cu.usbmodem1", "IODialinDevice": "/dev/tty.usbmodem1"}]}]},
+                {"idVendor": 0x0483, "idProduct": 0x5740,
+                 "IORegistryEntryChildren": [{"IOCalloutDevice": "/dev/cu.usbmodem2"}]},
+                {"IOCalloutDevice": "/dev/cu.Bluetooth-Incoming-Port"}]
+        self.assertEqual(blackbox.usb_ids_in_registry(tree),
+                         {"/dev/cu.usbmodem1": (0x16C0, 0x0483), "/dev/cu.usbmodem2": (0x0483, 0x5740)})
+
+
+# --- the firmware's console, through the virtual gauge ---------------------------------
+
+class Console(SimCase):
+    def test_dumps_are_framed_checked_and_leave_the_chip_alone(self):
+        car = self.car()
+        after = self.path("after.bin")
+        out = bench.sim(*DUMP_BOTH, image=car, save=after, debug=True)[0]
+        csv = firmware_csv(out)                                 # asserts the CSV CRC by hand
+        self.assertEqual(int(info(out)["records"]), csv.count("\n") - 1)
+        self.assertEqual(read(car), read(after))                # reading changes nothing
+        lines = [ln for ln in out.split(b"\n") if re.match(rb"^[0-9A-F]{5}:", ln)]
+        self.assertEqual(len(lines), 4096)
+        image = bytearray()
+        for n, line in enumerate(lines):
+            addr, data, crc = line.split(b":")
+            self.assertEqual(int(addr, 16), n * 32)
+            chunk = bytes.fromhex(data.decode())
+            self.assertEqual(blackbox.crc16(int(addr, 16).to_bytes(3, "big") + chunk), int(crc, 16))
+            image += chunk
+        self.assertEqual(bytes(image), read(car))
+        end = [ln for ln in out.split(b"\n") if ln.startswith(b"#BBX RAW END")][0]
+        self.assertIn(b"lines=4096 crc32=%08X status=ok" % (zlib.crc32(bytes(image)) & 0xFFFFFFFF), end)
+
+    def test_nothing_lands_between_the_rows(self):
+        out = self.dump(self.car(), "host:40", debug=True)      # a slow reader, debug text on
+        lines = out.split(b"\n")
+        begin = max(i for i, line in enumerate(lines) if line.startswith(b"#BBX CSV BEGIN"))
+        end = max(i for i, line in enumerate(lines) if line.startswith(b"#BBX CSV END"))
+        for line in lines[begin + 2:end]:
+            self.assertRegex(line, rb"^\d+,\d+,")
+
+    def test_a_key_counts_only_when_it_comes_alone(self):
+        car = self.car()
+        quiet = bench.sim("pump:400", image=car)[0]
+
+        def said(*steps):
+            return bench.sim(*(list(steps) + ["pump:400"]), image=car)[0][len(quiet):]
+
+        self.assertIn(b"#BBX INFO", said("key:i"))
+        self.assertIn(b"#BBX INFO", said("key:i\r\n"))          # a terminal that sends whole lines
+        self.assertEqual(said("key:ii"), b"")                   # two at once: a burst
+        self.assertEqual(said("key:i", "pump:20", "key:i"), b"")
+        self.assertEqual(said("key:FRAM console:  l = dump black box as CSV"), b"")
+        self.assertEqual(said("key:l", "pump:10", "key:q"), b"")
+        # ...and a key a moment after a burst is a key again
+        self.assertIn(b"#BBX INFO", said("key:xyz", "pump:100", "key:i"))
+
+    def test_format_takes_x_then_y_and_nothing_else(self):
+        car = self.car()
+        before = read(car)
+
+        def after(*steps):
+            out = self.path("fmt.bin")
+            said = bench.sim(*steps, image=car, save=out)[0]
+            return read(out), said
+
+        for steps in (["key:XY", "pump:500"],                               # together
+                      ["key:X", "pump:20", "key:Y", "pump:500"],            # too close
+                      ["key:X then Y = FORMAT (erases fuel record + log)", "pump:500"],
+                      ["key:X", "pump:300", "key:FORMAT ARMED: send 'Y' within 5 s to erase the FRAM",
+                       "pump:500"],                                         # its own prompt, echoed
+                      ["key:X", "pump:300", "key:i", "pump:300", "key:Y", "pump:500"],  # a key between
+                      ["key:X", "pump:5200", "key:Y", "pump:500"],          # too late
+                      ["key:Y", "pump:500"]):
+            image, said = after(*steps)
+            self.assertEqual(image, before, steps)
+            self.assertNotIn(b"format complete", said, steps)
+
+        image, said = after("key:X", "pump:300", "key:Y", "pump:500")
+        self.assertIn(b"FORMAT ARMED", said)
+        self.assertIn(b"FRAM: format complete", said)
+        self.assertNotEqual(image, before)
+        self.assertEqual(blackbox.Image(image).history, [])
+
+    def test_a_reader_that_stops_ends_the_dump_and_is_told(self):
+        out = bench.sim("txbuf:8192", "key:r", "pump:300", "host:0", "pump:7000", "host:", "pump:500",
+                        "key:i", "pump:300", image=self.car())[0]
+        self.assertRegex(out, rb"#BBX RAW END lines=\d+ crc32=[0-9A-F]{8} status=stalled")
+        self.assertIn(b"#BBX INFO", out.split(b"status=stalled")[1])
+
+    def test_a_key_aborts_and_a_dead_chip_is_reported(self):
+        car = self.car()
+        out = bench.sim("key:r", "pump:300", "key:q", "pump:300", image=car)[0]
+        self.assertRegex(out, rb"#BBX RAW END lines=\d+ crc32=[0-9A-F]{8} status=aborted")
+        out = bench.sim("key:l", "pump:5", "fail:3", "pump:1000", image=car)[0]
+        self.assertIn(b"status=read-error", out)
+
+
+# --- chip image -> CSV ---------------------------------------------------------------------
+
+class Decoder(SimCase):
+    def assert_strict_matches_firmware(self, image, *steps):
+        out = self.dump(image, *steps)
+        csv = firmware_csv(out)
+        img = blackbox.Image(read(image))
+        self.assertEqual(img.csv(strict=True), csv)
+        return img, csv, info(out)
+
+    def test_decodes_exactly_what_the_firmware_prints(self):
+        self.assert_strict_matches_firmware(self.car())
+        self.assert_strict_matches_firmware(LEGACY_IMAGE)
+
+    def test_clock_never_set(self):
+        image = self.make("noclock.bin", "clock:unset", "drive:30", "alarm:5")
+        img, csv, _ = self.assert_strict_matches_firmware(image)
+        self.assertTrue(all(row.split(",")[2] == "" for row in csv.splitlines()[1:]))
+
+    def test_bare_bench_and_every_pdm_verdict(self):
+        steps = ["clock:08:00:00", "bench:20"]
+        for box in (0, 1):
+            for output in (0, 6, 13):
+                for verdict in (1, 2, 3):
+                    steps += ["event:%d:%d:%d:%d" % (box, output, verdict, 5 + output), "alarm:2"]
+        img, csv, _ = self.assert_strict_matches_firmware(self.make("bench.bin", *steps))
+        events = {row.split(",")[23] for row in csv.splitlines()[1:]} - {""}
+        self.assertIn("PDME:FAN1:TRP", events)
+        self.assertIn("PDML:SHRC:FLT", events)
+        self.assertEqual(len(events), 18)
+
+    def test_a_ring_that_has_gone_round(self):
+        image = self.make("round.bin", "clock:10:00:00", "alarm:3400")
+        img, csv, inf = self.assert_strict_matches_firmware(image)
+        self.assertEqual(len(img.history), blackbox.CAPACITY)
+        self.assertEqual(inf["records"], str(blackbox.CAPACITY))
+        self.assertEqual((img.older, img.unreadable, img.tail, img.leftovers), ([], [], None, []))
+        # power dies half way through the next record: the oldest record is lost to
+        # it, every other one still reads - before and after the next boot
+        torn = self.make("round-torn.bin", "alarm:3", "tear:17", "alarm:2", image=image)
+        img, csv, _ = self.assert_strict_matches_firmware(torn)
+        self.assertEqual(len(img.history), blackbox.CAPACITY - 1)
+
+    def test_record_written_but_power_gone_before_its_pointer(self):
+        for cut in ("tear:40", "tearptr:5"):
+            image = self.make("orphan.bin", "clock:10:00:00", "alarm:6", cut, "alarm:3")
+            img, csv, inf = self.assert_strict_matches_firmware(image)
+            self.assertIsNotNone(img.tail, cut)
+            self.assertEqual(img.tail.seq, int(inf["nextseq"]))
+            self.assertEqual(img.tail.seq, img.history[-1].seq + 1)
+            self.assertEqual(len(img.records()), len(img.history) + 1)
+            last, lost = img.history[-1].f, img.tail.f      # one a second: the lost one is next
+            self.assertEqual((lost[2], lost[3], lost[4]), (last[2], last[3], last[4] + 1))
+            # the gauge does not know that record: its next one takes the slot
+            later = self.make("later.bin", "clock:11:00:00", "alarm:3", image=image)
+            self.assertIsNone(blackbox.Image(read(later)).tail)
+
+    def test_half_written_record(self):
+        image = self.make("half.bin", "clock:10:00:00", "alarm:6", "tear:17", "alarm:3")
+        img, csv, _ = self.assert_strict_matches_firmware(image)
+        self.assertIsNone(img.tail)
+        self.assertEqual(len(img.records()), len(img.history))
+
+    def test_torn_fuel_slot_falls_back_to_the_save_before(self):
+        whole = blackbox.Image(read(self.make("fuel.bin", "clock:10:00:00", "alarm:6")))
+        image = self.make("fuel-torn.bin", "clock:10:00:00", "alarm:6", "tearfuel:10", "alarm:3")
+        torn = blackbox.Image(read(image))
+        # the save that was cut is gone; the one before it is what counts (the
+        # cut can catch save #6 still on its way to the chip, or #7)
+        self.assertIn(torn.fuel[0], (whole.fuel[0] - 1, whole.fuel[0]))
+        said = bench.sim("pump:10", image=image)[0]
+        self.assertIn(b"Fuel calc restored from FRAM: %.2f gal" % torn.fuel[1], said)
+
+    def test_damaged_record_in_the_middle(self):
+        car = self.car()
+        data = bytearray(read(car))
+        total = len(blackbox.Image(bytes(data)).history)
+        victim = 40                                             # record #41, slot 40
+        data[blackbox.ADDR_LOG + victim * 40 + 9] ^= 0x10
+        hurt = self.path("hurt.bin")
+        with open(hurt, "wb") as f:
+            f.write(data)
+        img, csv, inf = self.assert_strict_matches_firmware(hurt)
+        self.assertEqual(int(inf["records"]), total)            # the gauge still counts them all
+        self.assertEqual(len(img.history), total - victim - 1)  # its dump stops at the damage
+        self.assertEqual([r.seq for r in img.older], list(range(1, victim + 1)))
+        self.assertEqual(img.unreadable, [(victim, victim + 1)])
+        seqs = [int(row.split(",")[0]) for row in img.csv().splitlines()[1:]]
+        self.assertEqual(seqs, [s for s in range(1, total + 1) if s != victim + 1])
+        out, _ = self.tool("decode", hurt, "-o", self.path("hurt.csv"))
+        self.assertIn("behind 1 unreadable record(s): %d records" % victim, out)
+
+    def test_records_from_before_a_format_are_still_there(self):
+        car = self.car()
+        old_csv = firmware_csv(self.dump(car))
+        wiped = self.make("wiped.bin", "key:X", "pump:300", "key:Y", "pump:500", image=car)
+        img, csv, inf = self.assert_strict_matches_firmware(wiped)
+        self.assertEqual((inf["records"], len(img.history), img.tail), ("0", 0, None))
+        self.assertEqual(img.csv(records=img.leftovers), old_csv)
+        # logging again eats them from the front, one slot per record
+        reused = self.make("reused.bin", "clock:20:00:00", "alarm:6", image=wiped)
+        img, csv, _ = self.assert_strict_matches_firmware(reused)
+        old_rows = old_csv.splitlines()[1:]
+        self.assertEqual(img.csv(records=img.leftovers).splitlines()[1:], old_rows[len(img.history):])
+        out, _ = self.tool("decode", reused, "-o", self.path("new.csv"), "--leftovers", self.path("old.csv"))
+        self.assertIn("left over from before a format", out)
+        self.assertEqual(read(self.path("old.csv")).decode().splitlines()[1:], old_rows[len(img.history):])
+
+    def test_both_pointers_unreadable(self):
+        car = self.car()
+        data = bytearray(read(car))
+        whole = blackbox.Image(bytes(data))
+        data[blackbox.ADDR_LOGPTR:blackbox.ADDR_LOGPTR + 32] = b"\xA5" * 32
+        img = blackbox.Image(bytes(data))
+        self.assertTrue(img.pointer_inferred)
+        self.assertEqual(img.csv(), whole.csv())
+
+    def test_blank_chip_wrong_size_and_other_layouts(self):
+        blank = blackbox.Image(b"\xFF" * blackbox.CHIP_SIZE)
+        self.assertEqual(blank.csv(), blackbox.CSV_HEADER + "\n")
+        self.assertFalse(blank.header_ok)
+        with self.assertRaises(blackbox.Problem):
+            blackbox.Image(b"\x00" * 1000)
+        data = bytearray(read(self.car()))
+        data[4:6] = (3).to_bytes(2, "little")                   # says layout 3...
+        data[30:32] = blackbox.crc16(bytes(data[:30])).to_bytes(2, "little")  # ...with a valid CRC
+        with self.assertRaisesRegex(blackbox.Problem, "layout 3"):
+            blackbox.Image(bytes(data))
+
+
+# --- captures: what a terminal logged -------------------------------------------------------
+
+class Captures(SimCase):
+    def setUp(self):
+        super().setUp()
+        self.image = self.car()
+        self.capture = self.dump(self.image, debug=True)
+        self.csv = firmware_csv(self.capture)
+
+    def parsed(self, data):
+        return blackbox.parse_capture(data)
+
+    def assert_good(self, data):
+        parser = self.parsed(data)
+        blk = parser.best_csv()
+        self.assertIsNotNone(blk, [b.verdict() for b in parser.csv_blocks])
+        self.assertFalse(blk.legacy)
+        self.assertEqual(blackbox.csv_text(blk), self.csv)
+        image, how = parser.best_image()
+        self.assertEqual((image, how), (read(self.image), "verified"))
+        return parser
+
+    def assert_bad(self, data, csv=True, raw=True):
+        parser = self.parsed(data)
+        if csv:
+            self.assertIsNone(parser.best_csv())
+        if raw:
+            self.assertEqual(parser.best_image(), (None, None))
+        return parser
+
+    def test_a_clean_capture(self):
+        parser = self.assert_good(self.capture)
+        self.assertEqual(parser.info["layout"], "4")
+
+    def test_line_ends_prefixes_and_junk_around_it(self):
+        self.assert_good(self.capture.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+        stamped = b"".join(b"[12:34:56.789] " + line + b"\n" for line in self.capture.split(b"\n"))
+        self.assert_good(stamped)
+        self.assert_good(b"\xef\xbb\xbf#HOST tool=x grabbed=2026-01-01T00:00:00+0000\n" + self.capture)
+        self.assert_good(b"half a line with no begi" + self.capture + b"\n[ECU ] trailing chatter")
+        self.assert_good(self.capture[:-1] if self.capture.endswith(b"\n") else self.capture)
+
+    def test_every_kind_of_damage_is_caught(self):
+        cap = self.capture
+        rows = [m.start() for m in re.finditer(rb"^\d+,\d+,", cap, re.M)]
+        raws = [m.start() for m in re.finditer(rb"^[0-9A-F]{5}:", cap, re.M)]
+        line_len = cap.index(b"\n", raws[10]) + 1 - raws[10]
+
+        def cut(start, length):
+            return cap[:start] + cap[start + length:]
+
+        row5 = cap[rows[5]:rows[6]]
+        row6 = cap[rows[6]:rows[7]]
+        # a row lost, doubled, swapped with its neighbour; one character changed
+        self.assert_bad(cut(rows[5], len(row5)), raw=False)
+        self.assert_bad(cap[:rows[6]] + row5 + cap[rows[6]:], raw=False)
+        self.assert_bad(cap[:rows[5]] + row6 + row5 + cap[rows[7]:], raw=False)
+        flipped = bytearray(cap)
+        flipped[rows[5] + 4] ^= 0x01
+        self.assert_bad(bytes(flipped), raw=False)
+        # a raw line lost; a digit of its data, its address or its CRC changed
+        self.assert_bad(cut(raws[10], line_len), csv=False)
+        for offset in (0, 8, line_len - 3):
+            flipped = bytearray(cap)
+            flipped[raws[10] + offset] = ord("0") if flipped[raws[10] + offset] != ord("0") else ord("1")
+            parser = self.assert_bad(bytes(flipped), csv=False)
+            self.assertEqual(parser.raw_blocks[-1].bad, 1)
+        # cut off anywhere: in a row, in the CSV's END line, in a raw line, in the RAW END line
+        csv_end, raw_end = cap.index(b"#BBX CSV END"), cap.index(b"#BBX RAW END")
+        for at in (rows[3] + 7, rows[-1] + 2, csv_end + 20, csv_end + 45):
+            self.assert_bad(cap[:at])
+        for at in (raws[100] + 30, raws[-1] + 70):
+            self.assert_bad(cap[:at], csv=False)
+        for at in (raw_end + 20, raw_end + 46):
+            # every line is there and vouches for itself; only the END line's word on
+            # the whole is missing - so it is an image, but not one called verified
+            parser = self.parsed(cap[:at])
+            self.assertFalse(parser.raw_blocks[-1].verdict()[0])
+            self.assertEqual(parser.best_image(), (read(self.image), "merged"))
+        self.assertTrue(cap[csv_end:].startswith(b"#BBX CSV END rows=127 crc32="), cap[csv_end:csv_end + 60])
+        # an END line that is honest about the count but not the content, and the reverse
+        end = re.search(rb"#BBX CSV END rows=(\d+) crc32=([0-9A-F]{8}) status=ok", cap)
+        self.assert_bad(cap.replace(end.group(0), end.group(0).replace(end.group(2), b"DEADBEEF")), raw=False)
+        wrong_rows = b"rows=%d" % (int(end.group(1)) + 1)
+        self.assert_bad(cap.replace(end.group(0), end.group(0).replace(b"rows=" + end.group(1), wrong_rows)),
+                        raw=False)
+        for status in (b"aborted", b"stalled", b"read-error"):
+            parser = self.assert_bad(cap.replace(b"status=ok", b"status=" + status), raw=False)
+            self.assertFalse(parser.raw_blocks[-1].verdict()[0])
+            # (no real dump ends that way with all its lines out; here they are, so the
+            # image is still built from them - and not called verified)
+            self.assertEqual(parser.best_image()[1], "merged")
+
+    def test_the_good_attempt_wins_whatever_surrounds_it(self):
+        cap = self.capture
+        rows = [m.start() for m in re.finditer(rb"^\d+,\d+,", cap, re.M)]
+        broken = cap[:rows[5]] + cap[rows[6]:]
+        for mix in (broken + cap, cap + broken, broken + cap + broken):
+            parser = self.parsed(mix)
+            self.assertEqual(blackbox.csv_text(parser.best_csv()), self.csv)
+            self.assertEqual(parser.best_image()[0], read(self.image))
+        # a dump that starts again before it ended: the first one never closed
+        start = cap.index(b"#BBX CSV BEGIN")
+        parser = self.parsed(cap[:rows[5]] + cap[start:])
+        self.assertEqual([b.verdict()[0] for b in parser.csv_blocks], [False, True])
+
+    def test_an_image_from_the_good_lines_of_two_bad_dumps(self):
+        cap = self.capture
+        start = cap.index(b"#BBX RAW BEGIN")
+        stop = cap.index(b"\n", cap.index(b"#BBX RAW END")) + 1
+        raw = cap[start:stop]
+        raws = [m.start() for m in re.finditer(rb"^[0-9A-F]{5}:", raw, re.M)]
+        one = raw[:raws[100]] + raw[raws[300]:]                 # lines 100-299 missing
+        two = raw[:raws[2000]] + raw[raws[2500]:]               # lines 2000-2499 missing
+        parser = self.parsed(one + two)
+        self.assertEqual([b.verdict()[0] for b in parser.raw_blocks], [False, False])
+        self.assertEqual(parser.best_image(), (read(self.image), "merged"))
+        self.assertEqual(self.parsed(one + one).best_image(), (None, None))
+
+    def test_the_previous_firmware(self):
+        parser = self.parsed(read(LEGACY_CAPTURE))
+        blk = parser.best_csv()
+        self.assertTrue(blk.legacy)
+        self.assertEqual(len(blk.rows), 61)
+        self.assertIn("no checksum", blk.verdict()[1])
+        text = blackbox.csv_text(blk)
+        # the same records as that chip's image decodes to, in today's spelling
+        self.assertEqual(text, blackbox.Image(read(LEGACY_IMAGE)).csv(strict=True))
+        # a row gone from an unchecked dump still shows: the numbers have a hole
+        data = read(LEGACY_CAPTURE)
+        rows = [m.start() for m in re.finditer(rb"^\d+,\d+,", data, re.M)]
+        self.assertIsNone(self.parsed(data[:rows[20]] + data[rows[21]:]).best_csv())
+
+    def test_command_line(self):
+        cap = self.path("session.log")
+        with open(cap, "wb") as f:
+            f.write(self.capture)
+        out, _ = self.tool("parse", cap, "-o", self.path("out"))
+        self.assertIn("checksum ok", out)
+        self.assertEqual(read(self.path("out/session.csv")).decode(), self.csv)
+        self.assertEqual(read(self.path("out/session.bin")), read(self.image))
+        for name in ("out/session.csv", "out/session.bin", "session.log"):
+            out, _ = self.tool("show", self.path(name))
+            self.assertIn("in 2 session(s)", out)
+            self.assertIn("PDM event at", out)
+            self.assertIn("OIL LOW (red)", out)
+            self.assertIn("before the log stops", out)
+        out, _ = self.tool("show", LEGACY_CAPTURE)
+        self.assertIn("no checksum", out)
+        with open(self.path("junk.txt"), "wb") as f:
+            f.write(self.capture[:3000])
+        _, err = self.tool("parse", self.path("junk.txt"), expect=1)
+        self.assertIn("nothing intact", err)
+        _, err = self.tool("show", self.path("nope.bin"), expect=1)
+        self.assertIn("cannot read", err)
+
+    def test_summary_numbers(self):
+        rows = blackbox.load_rows(self.csv)
+        text = "\n".join(blackbox.summarise(rows))
+        table = [line.split(",") for line in self.csv.splitlines()[1:]]
+        self.assertIn("%d records, #1 to #%d, in 2 session(s)" % (len(table), len(table)), text)
+        for session in ("1", "2"):
+            mine = [r for r in table if r[1] == session]
+            running = [int(r[5]) for r in mine if int(r[4]) > 400]
+            want = "rpm max %d | oil min %d psi (engine running) | coolant max %d C | oil max %d C" % (
+                max(int(r[4]) for r in mine), min(running), max(int(r[7]) for r in mine),
+                max(int(r[6]) for r in mine))
+            self.assertIn(want, text)
+            oil_low = [r for r in mine if int(r[26], 16) & 1]
+            self.assertIn("OIL LOW (red)      %4d record(s), first #%s %s, last #%s %s" % (
+                len(oil_low), oil_low[0][0], oil_low[0][2], oil_low[-1][0], oil_low[-1][2]), text)
+
+
+# --- the grab tool, on a serial port ---------------------------------------------------------
+
+class Grab(SimCase):
+    ALLOWED_KEYS = {b"i", b"l", b"r", b"f", b"q"}
+
+    def grab(self, gauge, wire=None, expect=0, args=()):
+        out_dir = self.path("grab")
+        with bench.Bench(gauge, wire=wire) as b:
+            done = subprocess.run([sys.executable, TOOL, "grab", "-p", b.path, "-o", out_dir, "--name", "t"]
+                                  + list(args), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)
+        self.bench = b
+        out, err = done.stdout.decode(), done.stderr.decode()
+        self.assertEqual(done.returncode, expect, out + err)
+        # whatever happened, the tool kept to the rules of the console
+        keys = b.keys()
+        self.assertLessEqual({k for _t, k in keys}, self.ALLOWED_KEYS, keys)
+        if len(keys) > 1:
+            self.assertGreaterEqual(b.closest_keys(), 0.1, keys)
+        return out, err
+
+    def saved(self, ext):
+        path = self.path("grab/t." + ext)
+        return read(path) if os.path.exists(path) else None
+
+    def serve(self, image, *steps):
+        self.after = self.path("after.bin")
+        return bench.SimGauge(["--image", image, "--save", self.after, "clock:16:30:00"] + list(steps) + ["serve"])
+
+    def test_grab(self):
+        car = self.car()
+        out, err = self.grab(self.serve(car))
+        truth = firmware_csv(self.dump(car))
+        self.assertEqual(self.saved("csv").decode(), truth)
+        self.assertEqual(self.saved("bin"), read(car))
+        self.assertEqual(read(self.after), read(car))           # the gauge's chip is as it was
+        self.assertIn("Cross-check: the chip image decodes to exactly the gauge's CSV.", out)
+        self.assertIn("Gauge clock 16:30:0", out)
+        self.assertIn("in 2 session(s)", out)
+        capture = self.saved("txt")
+        self.assertTrue(capture.startswith(b"#HOST tool=blackbox.py"))
+        parser = blackbox.parse_capture(capture)                # the capture alone remakes both files
+        self.assertEqual(blackbox.csv_text(parser.best_csv()), truth)
+        self.assertEqual(parser.best_image()[0], read(car))
+        self.assertIn("gauge_minus_host_s", parser.host)
+        self.assertIn(b"fuel slots", capture)
+
+    def test_grab_while_the_debug_text_is_running(self):
+        car = self.car()
+        gauge = bench.SimGauge(["--image", car, "serve"])       # debug block every second
+        out, _ = self.grab(gauge)
+        self.assertEqual(self.saved("csv").decode(), firmware_csv(self.dump(car)))
+        self.assertEqual(self.saved("bin"), read(car))
+
+    def test_a_full_ring(self):
+        image = self.make("round.bin", "clock:10:00:00", "alarm:3400")
+        out, _ = self.grab(self.serve(image))
+        self.assertEqual(self.saved("csv").decode(), firmware_csv(self.dump(image)))
+        self.assertEqual(self.saved("csv").count(b"\n"), blackbox.CAPACITY + 1)
+        self.assertEqual(self.saved("bin"), read(image))
+
+    def test_an_empty_log(self):
+        out, _ = self.grab(bench.SimGauge(["serve"]))
+        self.assertEqual(self.saved("csv").decode(), blackbox.CSV_HEADER + "\n")
+        self.assertIn("The log is empty.", out)
+
+    def test_damage_on_the_wire_is_noticed_and_asked_for_again(self):
+        car = self.car()
+        state = {"csv": False, "raw": False}
+
+        def wire(to_host, data, b):
+            if to_host and not state["csv"] and b",0x" in data:
+                state["csv"] = True
+                return data.replace(b",0x", b",0y", 1)          # one character of one row
+            if to_host and not state["raw"] and re.search(rb"\n[0-9A-F]{5}:[0-9A-F]{64}:", data):
+                state["raw"] = True
+                return data[:len(data) // 2]                    # half a read never arrives
+            return data
+
+        out, err = self.grab(self.serve(car), wire=wire)
+        self.assertEqual(state, {"csv": True, "raw": True})
+        self.assertIn("log: attempt 1 failed - the checksum does not match", err)
+        self.assertIn("chip image: attempt 1 failed", err)
+        self.assertEqual(self.saved("csv").decode(), firmware_csv(self.dump(car)))
+        self.assertEqual(self.saved("bin"), read(car))
+        self.assertIn("Cross-check", out)
+
+    def test_an_image_pieced_together_when_no_attempt_is_clean(self):
+        car = self.car()
+        seen = {"attempt": 0}
+
+        def wire(to_host, data, b):
+            if to_host and b"#BBX RAW BEGIN" in data:
+                seen["attempt"] += 1
+                seen["lines"] = 0
+            if to_host and seen["attempt"]:
+                seen["lines"] = seen.get("lines", 0) + data.count(b"\n")
+                hole = 500 * seen["attempt"]                    # a different hole each time
+                if hole < seen["lines"] < hole + 200 and b"#BBX" not in data:
+                    return b""
+            return data
+
+        out, err = self.grab(self.serve(car), wire=wire, args=["--attempts", "2"])
+        self.assertIn("put together from the good lines of 2 attempts", err)
+        self.assertEqual(self.saved("bin"), read(car))
+        self.assertIn("put together from several attempts", out)
+
+    def test_never_clean_is_said_plainly(self):
+        car = self.car()
+
+        def wire(to_host, data, b):
+            return data.replace(b",0x", b",0y") if to_host else data
+
+        out, err = self.grab(self.serve(car), wire=wire, expect=2)
+        self.assertEqual(err.count("failed - the checksum does not match"), 3)
+        self.assertIsNone(self.saved("csv"))                    # no unverified CSV is ever written...
+        self.assertEqual(self.saved("bin"), read(car))          # ...the image came through
+        self.assertIn("decoded from the chip image", out)
+        self.assertIn("Only part of it came out intact", err)
+
+    def test_unplugged_half_way(self):
+        car = self.car()
+
+        def wire(to_host, data, b):
+            if to_host and b.to_host > 150000:                  # well into the chip image
+                b.unplug()
+                return b""
+            return data
+
+        out, err = self.grab(self.serve(car), wire=wire, expect=2)
+        self.assertIn("the gauge went away", err)
+        self.assertEqual(self.saved("csv").decode(), firmware_csv(self.dump(car)))
+        self.assertIsNone(self.saved("bin"))
+        self.assertIn(b"#BBX RAW BEGIN", self.saved("txt"))     # what did arrive is kept
+
+    def test_nothing_on_the_port(self):
+        out, err = self.grab(bench.FakeGauge({}), expect=1)
+        self.assertIn("does not answer", err)
+        self.assertIn("12 V", err)
+        self.assertFalse(os.path.exists(self.path("grab")))
+        self.assertEqual({k for _t, k in self.bench.keys()}, {b"i"})
+
+    def test_a_gauge_on_the_previous_firmware(self):
+        legacy = read(LEGACY_CAPTURE)
+        dump = legacy[legacy.index(b"log: scanning ring"):legacy.index(b"log: dump done") + 16]
+        helptext = (b"FRAM console:  l = dump black box as CSV   f = show fuel slots\r\n"
+                    b"               X then Y = FORMAT (erases fuel record + log)   q = abort dump\r\n")
+        gauge = bench.FakeGauge({b"i": helptext, b"l": dump, b"r": helptext, b"q": helptext},
+                                chatter=b"[SCRN] draw max 2140us, skipped=0\r\n")
+        out, err = self.grab(gauge)
+        self.assertIn("older firmware", err)
+        self.assertIn("NOT VERIFIED", out)
+        self.assertEqual(self.saved("csv").decode(), blackbox.Image(read(LEGACY_IMAGE)).csv(strict=True))
+        self.assertIsNone(self.saved("bin"))
+        self.assertNotIn(b"r", {k for _t, k in self.bench.keys()})
+
+    def test_previous_firmware_with_nothing_logged(self):
+        helptext = b"FRAM console:  l = dump black box as CSV   f = show fuel slots\r\n"
+        gauge = bench.FakeGauge({b"i": helptext, b"l": b"log: empty - nothing to dump\r\n"})
+        out, err = self.grab(gauge)
+        self.assertEqual(self.saved("csv").decode(), blackbox.CSV_HEADER + "\n")
+        self.assertIn("The log is empty.", out)
+
+    def test_previous_firmware_without_a_chip(self):
+        gauge = bench.FakeGauge({b"i": b"FRAM: not available\r\n", b"l": b"FRAM: not available\r\n"})
+        out, err = self.grab(gauge, expect=1)
+        self.assertIn("FRAM is not available", err)
+
+    def test_the_gauge_is_recording_while_it_is_read(self):
+        # An alarm is up, so the recorder runs at 1 Hz - except during a dump.
+        car = self.car()
+        gauge = bench.SimGauge(["--image", car, "--save", self.path("after.bin"), "clock:16:30:00",
+                                "alarm:3", "serve"])
+        out, _ = self.grab(gauge)
+        csv = self.saved("csv").decode()
+        img = blackbox.Image(self.saved("bin"))
+        self.assertGreaterEqual(len(img.history), csv.count("\n") - 1)
+        self.assertEqual(img.csv(strict=True)[:len(csv)], csv)  # the image has the CSV, and what came after
+
+
+class Echo(SimCase):
+    """A tty left in its default mode sends the gauge's own output back to it."""
+
+    def test_an_echoing_tty_cannot_type_commands(self):
+        car = self.car()
+        after = self.path("after.bin")
+        with bench.Bench(bench.SimGauge(["--image", car, "--save", after, "serve"]), raw=False) as b:
+            fd = os.open(b.path, os.O_RDONLY | os.O_NOCTTY)     # "cat": reads, never touches termios
+            heard, end = bytearray(), time.monotonic() + 3.5
+            os.set_blocking(fd, False)
+            while time.monotonic() < end:
+                time.sleep(0.01)
+                try:
+                    heard += os.read(fd, 65536)
+                except OSError:
+                    pass
+            os.close(fd)
+        echoed = b"".join(data for _t, data in b.sent)
+        self.assertGreater(len(echoed), 1000)                   # the tty really did echo...
+        self.assertIn(b"[ECU ]", echoed)
+        self.assertNotIn(b"FRAM console", heard)                # ...and the console took none of it
+        self.assertNotIn(b"FORMAT", heard)
+        self.assertNotIn(b"#BBX", heard)
+        self.assertLess(len(heard), 20000)                      # three debug blocks, not a flood
+        self.assertEqual(read(after), read(car))                # the chip is as it was
+
+
+if __name__ == "__main__":
+    unittest.main()

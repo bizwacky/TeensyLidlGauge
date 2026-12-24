@@ -16,8 +16,9 @@
 //      into the USB port: the host tools' tests point it at a pseudo-
 //      terminal and talk to it exactly as they would to a Teensy.
 //
-// Everything is deterministic: time is a counter (fake/Arduino.h), the
-// "sensor values" are fixed formulas of it, and nothing reads the wall clock.
+// Everything but "serve" is deterministic: time is a counter
+// (fake/Arduino.h), the "sensor values" are fixed formulas of it, and
+// nothing reads the wall clock.
 //
 //   sim [--image in.bin] [--save out.bin] [--no-debug] step...
 //
@@ -28,12 +29,18 @@
 //   bench:N   N seconds as on a bare bench: no CAN, dial and sender open
 //   event:BOX:OUT:VERDICT:AMPS   a PDM output event for the next record
 //   key:TEXT  the host sends these bytes     pump:MS  run the loop MS ms
+//             (the console only takes a key that comes alone: one character
+//             per key step, and a pump of 100 ms or more after it)
 //   host:N    the host takes N bytes per loop pass (0 = stopped reading)
 //   txbuf:N   size of the modelled USB transmit buffer (0 = unlimited)
 //   txexact   report transmit room to the byte (stricter than the Teensy)
 //   fail:N    the next N I2C transfers fail
-//   tear:N    the next record write stops after N bytes (power died mid-write)
-//   serve[:SPEED]  be a serial port on stdin/stdout until it closes
+//   tear:N    the next log record write stops after N bytes and the power is
+//             gone: nothing later reaches the chip (40 = the record lands whole
+//             and its pointer update is what is lost)
+//   tearptr:N, tearfuel:N   the same for the next log pointer / fuel slot write
+//   serve[:SPEED]  be a serial port on stdin/stdout until it closes; gauge
+//             time then runs with the wall clock, SPEED times as fast
 //
 // Whatever the "host" received goes to stdout; notes go to stderr.
 // ---------------------------------------------------------------------------
@@ -44,6 +51,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <poll.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <string>
@@ -191,13 +199,18 @@ static void applyProfile()
         }
     }
 
-static void advanceClock()
+static void showClock()
     {
-    s_clockSecs = (s_clockSecs + 1) % 86400;
     g_data.board.clockValid = s_clockSet;
     g_data.board.hh = (uint8_t)(s_clockSecs / 3600);
     g_data.board.mm = (uint8_t)(s_clockSecs / 60 % 60);
     g_data.board.ss = (uint8_t)(s_clockSecs % 60);
+    }
+
+static void advanceClock()
+    {
+    s_clockSecs = (s_clockSecs + 1) % 86400;
+    showClock();
     }
 
 // A cut-down likeness of main.cpp's debugPrint(): the same line shapes (a
@@ -309,6 +322,13 @@ static void serve(uint32_t speed)
     s_serveFd = STDOUT_FILENO;
     if (Serial.txLimit == 0) Serial.txLimit = 8192;
 
+    // Gauge time follows the wall clock here (times SPEED), however often
+    // poll() returns: the console judges keys by how far apart they arrive,
+    // so two bytes a host sends 10 ms apart must be 10 ms apart in here too.
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    uint64_t passes = 0;
+
     for (;;)
         {
         struct pollfd pfd = { STDIN_FILENO, POLLIN, 0 };
@@ -320,7 +340,11 @@ static void serve(uint32_t speed)
             if (n > 0) Serial.rx.append(buf, (size_t)n);
             else if (n == 0 || (errno != EAGAIN && errno != EINTR)) break; // host went away
             }
-        for (uint32_t i = 0; i < speed; i++) loopPass();
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const uint64_t due = (uint64_t)((now.tv_sec - t0.tv_sec) * 1000
+                                        + (now.tv_nsec - t0.tv_nsec) / 1000000) * speed;
+        while (passes < due) { loopPass(); passes++; }
         }
     }
 
@@ -398,7 +422,13 @@ int main(int argc, char** argv)
         else if (verb == "txbuf") { Serial.txLimit = num; }
         else if (verb == "txexact") { Serial.txExact = true; }
         else if (verb == "fail")  { Master.failNext = num; }
-        else if (verb == "tear")  { Master.tearNextWriteAt = num; }
+        else if (verb == "tear" || verb == "tearptr" || verb == "tearfuel")
+            {
+            // Which write dies is chosen by where it lands (the memory map in config.h).
+            Master.tearNextWriteAt = num;
+            Master.tearLo = (verb == "tear") ? FRAM_ADDR_LOG : (verb == "tearptr") ? FRAM_ADDR_LOGPTR : FRAM_ADDR_FUEL;
+            Master.tearHi = (verb == "tear") ? FRAM_SIZE_BYTES : (verb == "tearptr") ? FRAM_ADDR_LOG : FRAM_ADDR_LOGPTR;
+            }
         else if (verb == "serve") { serve(num ? num : 1); }
         else if (verb == "clock")
             {
@@ -407,6 +437,7 @@ int main(int argc, char** argv)
             else if (sscanf(arg.c_str(), "%u:%u:%u", &hh, &mm, &ss) == 3)
                 { s_clockSet = true; s_clockSecs = hh * 3600 + mm * 60 + ss; }
             else { fprintf(stderr, "sim: bad clock '%s'\n", arg.c_str()); return 2; }
+            showClock();
             }
         else if (verb == "event")
             {

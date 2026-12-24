@@ -562,6 +562,10 @@ static const uint8_t  RAW_LINE_BYTES     = 32;   // chip bytes per hex line. Eve
 static const uint32_t RAW_LINES          = FRAM_SIZE_BYTES / RAW_LINE_BYTES;
 static const uint32_t DUMP_STALL_MS      = 5000; // reader silent this long: give up
 static const uint8_t  CONSOLE_PROTO      = 1;    // bump when a "#BBX" line changes meaning
+static const uint32_t KEY_ALONE_MS       = 50;   // a key counts only if no other byte came
+                                                 // this long before it AND after it
+static const uint8_t  KEYS_PER_PASS      = 64;   // console bytes read per superloop pass
+static const uint32_t FORMAT_ARM_MS      = 5000; // 'Y' must follow 'X' within this
 
 static const char CSV_HEADER[] =
     "seq,session,time,ecu_err,rpm,oil_psi,oil_C,clt_C,map_kPa,tps,"
@@ -578,7 +582,10 @@ static_assert(sizeof(CSV_HEADER) + 80 <= DUMP_LINE_MAX, "the CSV intro (two shor
 static_assert(DUMP_LINE_MAX <= 2048, "a paced send must fit one of the core's USB transmit buffers");
 static_assert(FRAM_SIZE_BYTES % RAW_LINE_BYTES == 0, "the raw dump sends whole lines");
 
-static uint32_t s_formatArmedMs; // 'X' pressed; 'Y' within 5 s formats
+static bool     s_formatArmed;   // 'X' was the last key...
+static uint32_t s_formatArmedMs; // ...at this time; 'Y' within FORMAT_ARM_MS formats
+static char     s_keyHeld;       // a key waiting out KEY_ALONE_MS to prove it came alone (0 = none)
+static uint32_t s_keyAtMs;       // when the last byte that was not a line end arrived
 
 // CRC-32 as zlib, PNG and Ethernet compute it (reflected, polynomial
 // 0xEDB88320), so the other end checks a capture with one library call -
@@ -927,6 +934,64 @@ static void printHelp()
     Serial.println("FRAM console:  l = dump black box as CSV   r = dump the whole chip (raw hex)");
     Serial.println("               f = show fuel slots   i = status line   q = abort a dump");
     Serial.println("               X then Y = FORMAT (erases fuel record + log)");
+    Serial.println("               one key at a time - keys sent in a burst are ignored");
+    }
+
+// One key, already known to have come alone (see framLogPoll).
+static void consoleKey(char c)
+    {
+    // FORMAT is two keys, 'X' then 'Y', with nothing in between: every key
+    // spends the arming, whatever it is.
+    const bool armed = s_formatArmed && millis() - s_formatArmedMs < FORMAT_ARM_MS;
+    s_formatArmed = false;
+
+    if (s_dumpPhase != DUMP_IDLE) // any key aborts a running dump
+        {
+        dumpStop("aborted", "ABORTED");
+        return;
+        }
+    if (c == 'q' || c == 'Q') // "abort" with nothing running: nothing to say
+        return;
+    if (c == 'i' || c == 'I') // answers even with no chip: that is news too
+        {
+        printInfo();
+        return;
+        }
+    if (!g_data.fram.present || !s_mounted)
+        {
+        Serial.println("FRAM: not available");
+        return;
+        }
+
+    switch (c)
+        {
+        case 'l': case 'L':
+            dumpBegin(DUMP_COUNTING);
+            Serial.println(g_data.fram.logRecords ? "log: scanning ring (send 'q' to abort)..."
+                                                  : "log: empty - nothing to dump");
+            break;
+        case 'r': case 'R': dumpBegin(DUMP_RAW); break;
+        case 'f': case 'F': printFuelSlots();    break;
+        case 'X':
+            s_formatArmed   = true;
+            s_formatArmedMs = millis();
+            Serial.println("FORMAT ARMED: send 'Y' within 5 s to erase the FRAM");
+            break;
+        case 'Y':
+            if (armed)
+                {
+                FramHeader h;
+                uint32_t   count = 1;
+                if (framRead(FRAM_ADDR_HEADER, &h, sizeof(h))
+                    && framCrc16(&h, sizeof(h) - 2) == h.crc && h.magic == FRAM_MAGIC)
+                    count = h.formatCount + 1;
+                formatChip(count);
+                Serial.println("FRAM: format complete");
+                }
+            else Serial.println("format not armed (send 'X' first)");
+            break;
+        default: printHelp(); break;
+        }
     }
 
 void framLogPoll()
@@ -940,55 +1005,36 @@ void framLogPoll()
         s_dumpStalled = DUMP_IDLE;
         }
 
-    while (Serial.available())
+    // A KEY ONLY COUNTS IF IT COMES ALONE: no other byte within KEY_ALONE_MS
+    // before it or after it (CR and LF aside, so a terminal that sends whole
+    // lines still works). The reason is the tty at the far end. On Linux a
+    // port opens with ECHO on, and a program that does not switch it to raw
+    // mode - "cat /dev/ttyACM0" is enough - has the kernel send every line
+    // this gauge prints straight back as if it had been typed. Taking keys
+    // as they came, each echoed letter was answered with more text (the
+    // help alone is 200 bytes per unknown key), the loop below never ran
+    // dry, and - because the help names the format keys and the "FORMAT
+    // ARMED" line repeats one of them - the chip was erased within seconds
+    // of the port being opened. (tools/tests plays this through on a real
+    // tty.) Echo comes back a line at a time; a person or a grab tool sends
+    // one byte and waits. So a byte on the heels of another marks both as
+    // noise, and a single key is acted on KEY_ALONE_MS late.
+    //
+    // KEYS_PER_PASS is the second half: whatever the host sends, this
+    // function takes a bounded bite and the superloop goes on. The rest
+    // waits in the USB receive buffers, which is what slows the sender down.
+    for (uint8_t n = 0; n < KEYS_PER_PASS && Serial.available(); n++)
         {
         const char c = Serial.read();
         if (c == '\r' || c == '\n') continue;
-
-        if (s_dumpPhase != DUMP_IDLE) // any key aborts a running dump
-            {
-            dumpStop("aborted", "ABORTED");
-            continue;
-            }
-        if (c == 'i' || c == 'I') // answers even with no chip: that is news too
-            {
-            printInfo();
-            continue;
-            }
-        if (!g_data.fram.present || !s_mounted)
-            {
-            Serial.println("FRAM: not available");
-            continue;
-            }
-
-        switch (c)
-            {
-            case 'l': case 'L':
-                dumpBegin(DUMP_COUNTING);
-                Serial.println(g_data.fram.logRecords ? "log: scanning ring (send 'q' to abort)..."
-                                                      : "log: empty - nothing to dump");
-                break;
-            case 'r': case 'R': dumpBegin(DUMP_RAW); break;
-            case 'f': case 'F': printFuelSlots();    break;
-            case 'X':
-                s_formatArmedMs = millis();
-                Serial.println("FORMAT ARMED: send 'Y' within 5 s to erase the FRAM");
-                break;
-            case 'Y':
-                if (s_formatArmedMs && millis() - s_formatArmedMs < 5000)
-                    {
-                    FramHeader h;
-                    uint32_t   count = 1;
-                    if (framRead(FRAM_ADDR_HEADER, &h, sizeof(h))
-                        && framCrc16(&h, sizeof(h) - 2) == h.crc && h.magic == FRAM_MAGIC)
-                        count = h.formatCount + 1;
-                    formatChip(count);
-                    Serial.println("FRAM: format complete");
-                    }
-                else Serial.println("format not armed (send 'X' first)");
-                s_formatArmedMs = 0;
-                break;
-            default: printHelp(); break;
-            }
+        const uint32_t now = millis();
+        s_keyHeld = (now - s_keyAtMs >= KEY_ALONE_MS) ? c : 0;
+        s_keyAtMs = now;
+        }
+    if (s_keyHeld && millis() - s_keyAtMs >= KEY_ALONE_MS)
+        {
+        const char c = s_keyHeld;
+        s_keyHeld = 0;
+        consoleKey(c);
         }
     }

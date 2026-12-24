@@ -1,0 +1,1402 @@
+#!/usr/bin/env python3
+# ---------------------------------------------------------------------------
+# Rally CAN Gauge - blackbox.py: pull, check and read the FRAM black box
+# ---------------------------------------------------------------------------
+# The gauge keeps a ring of 3251 one-second snapshots in an FM24V10 F-RAM
+# (docs/FRAM_BLACKBOX.md). Its USB serial console prints them on request.
+# This is the laptop end of that conversation:
+#
+#   blackbox.py grab            find the gauge, take the CSV and the chip
+#                               image, check both, save them, summarise
+#   blackbox.py show FILE       summarise a .csv, a .txt capture or a .bin image
+#   blackbox.py decode IMG.bin  chip image -> CSV, including the records the
+#                               gauge's own dump cannot reach
+#   blackbox.py parse CAP.txt   a terminal's session log -> .csv and .bin
+#   blackbox.py ports           list candidate serial ports
+#   blackbox.py serve           serve the web page (docs/blackbox) on localhost
+#
+# Standard library only, Python 3.8 or later, macOS and Linux (it talks to the
+# port through termios; on Windows use the web page).
+#
+# The record layout below is a second copy of the one in src/fram_log.cpp and
+# of the alarm and PDM tables in src/alarms.cpp and src/config.h. A change to
+# any of those bumps FRAM_LAYOUT_VERSION there and must be made here as well;
+# tools/tests checks the tables against the firmware source and the decoder
+# against the firmware's own CSV, so a copy that has drifted fails the tests.
+# ---------------------------------------------------------------------------
+
+import argparse
+import errno
+import glob
+import os
+import re
+import select
+import struct
+import sys
+import time
+import zlib
+
+TOOL = "blackbox.py/1"
+
+# --- the chip, layout version 4 (src/fram_log.cpp, src/config.h) ------------------
+
+LAYOUT      = 4
+CHIP_SIZE   = 131072
+ADDR_HEADER = 0x0000            # 32 B
+ADDR_FUEL   = 0x0020            # 16 x 32 B, slot = seq % 16
+ADDR_LOGPTR = 0x0220            # 2 x 16 B, slot = seq % 2
+ADDR_LOG    = 0x0400            # the ring, to the end of the chip
+FUEL_SLOTS  = 16
+REC_SIZE    = 40
+CAPACITY    = (CHIP_SIZE - ADDR_LOG) // REC_SIZE        # 3251
+MAGIC       = 0x47303345        # on the chip: the bytes "E30G"
+
+HEADER_FMT = "<IHHII14sH"       # magic, version, logRecSize, logCapacity, formatCount, pad, crc
+FUEL_FMT   = "<IddB9sH"         # seq, remainingGal, burnedTotalGal, flags, pad, crc
+PTR_FMT    = "<IIB5sH"          # nextSeq, nextIdx, session, pad, crc
+REC_FMT    = "<IBBBBHH11Bb2B2B2B3B5sH"
+assert struct.calcsize(HEADER_FMT) == 32 and struct.calcsize(FUEL_FMT) == 32
+assert struct.calcsize(PTR_FMT) == 16 and struct.calcsize(REC_FMT) == REC_SIZE
+
+RAW_LINE_BYTES = 32
+RAW_LINES      = CHIP_SIZE // RAW_LINE_BYTES            # 4096
+
+CSV_HEADER = ("seq,session,time,ecu_err,rpm,oil_psi,oil_C,clt_C,map_kPa,tps,"
+              "lambda,lambda_tgt,batt_V,inj_duty,fuel_sender,fuel_calc,"
+              "pack_A,cell_min_V,batt_C,pdme_C,pdml_C,pdme_A,pdml_A,"
+              "pdm_event,event_A,roof_sw,alarm_hex,alarms")
+CSV_FIELDS = CSV_HEADER.split(",")
+
+# The alarm catalogue, in AlarmId order: (name as the dump prints it, colour).
+# The PDM rows have no fixed text; the dump prints their class in brackets.
+ALARMS = [
+    ("OIL LOW", "red"), ("CLT HOT", "red"), ("AFR LEAN", "red"), ("OIL HOT", "red"),
+    ("(ENGINE)", "red"), ("PDME ERR", "red"), ("PDME HOT", "red"), ("VOLT LOW", "red"),
+    ("CELL LOW", "red"), ("BATT HOT", "red"), ("NO GAS", "red"),
+    ("OIL LOW", "yellow"), ("(ENGINE)", "yellow"), ("VOLT LOW", "yellow"),
+    ("CLT HOT", "yellow"), ("OIL HOT", "yellow"), ("(FAN)", "yellow"),
+    ("(PDM)HOT", "yellow"), ("VLT HIGH", "yellow"), ("(VISION)", "yellow"),
+    ("PDML ERR", "yellow"), ("NO CAN", "yellow"), ("(PDM)CAN", "yellow"),
+    ("AFR LEAN", "yellow"), ("CELL BAL", "yellow"), ("BATT HOT", "yellow"),
+    ("OIL HIGH", "yellow"), ("FUEL LOW", "yellow"), ("(BODY)", "yellow"),
+    ("BATT CAN", "yellow"), ("DIALFAIL", "yellow"),
+    ("BATTCOLD", "blue"), ("CRANKING", "green"), ("AFR RICH", "blue"),
+    ("CLT COLD", "blue"), ("OIL COLD", "blue"),
+]
+ALARM_RANK = {"red": 0, "yellow": 1, "blue": 2, "green": 3}
+
+PDM_NAMES = ["PDME", "PDML"]
+PDM_TAGS = [
+    ["FAN1", "FAN2", "STRT", "STRT", "PUMP", "COIL", "MAIN", "YLLO", "YLHI", "WIDE",
+     "BRAK", "HORN", "SPR1", "SPR2"],
+    ["LOBM", "HIBM", "SPOT", "TRNL", "TRNR", "TAIL", "REVS", "WIPR", "WIPH", "WASH",
+     "DFRS", "SEAT", "SHRD", "SHRC"],
+]
+PDM_VERDICTS = {1: "TRP", 2: "OPN", 3: "FLT"}
+
+ENGINE_RUNNING_RPM = 400        # config.h: above this the engine counts as running
+
+
+class Problem(Exception):
+    """Something the user has to hear about, in plain words."""
+
+
+# --- checksums ----------------------------------------------------------------------
+
+def crc16(data):
+    """CRC-16/CCITT-FALSE, as framCrc16() in src/fram.cpp. crc16(b'123456789') == 0x29B1."""
+    crc = 0xFFFF
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
+    return crc
+
+
+def crc32(data):
+    return zlib.crc32(data) & 0xFFFFFFFF
+
+
+# --- reading what the gauge says ---------------------------------------------------
+# One parser for everything: bytes straight off the port, a capture this tool
+# saved, or the log file of some terminal program. It is fed chunks, cuts them
+# into lines and sorts the lines into blocks. Nothing here trusts a block; the
+# verdict() of each block is where a capture is believed or thrown away.
+
+MARKER = b"#BBX "
+# A CSV row, wherever it starts in the line: some terminals put a timestamp in
+# front of every line they log. seq,session,time, and the rest; the time cell
+# is hh:mm:ss, empty (clock not set) or, from older firmware, --:--:--.
+ROW_RE    = re.compile(rb"(\d+,\d+,(?:\d{2,3}:\d{2,3}:\d{2,3}|--:--:--)?,[^\r\n]*)$")
+HEADER_RE = re.compile(rb"(seq,session,time,[^\r\n]*)$")
+RAWLINE_RE = re.compile(rb"([0-9A-Fa-f]{5}):([0-9A-Fa-f]{64}):([0-9A-Fa-f]{4})")
+LEGACY_COUNT_RE = re.compile(rb"log: (\d+) readable records")
+
+
+def _keyvals(tokens):
+    out = {}
+    for tok in tokens:
+        key, sep, val = tok.partition(b"=")
+        if sep:
+            out[key.decode("ascii", "replace")] = val.decode("ascii", "replace")
+    return out
+
+
+def _int(text, base=10):
+    try:
+        return int(text, base)
+    except (TypeError, ValueError):
+        return None
+
+
+class CsvBlock:
+    """One CSV dump as it arrived: the header, the rows, and what closed it."""
+
+    def __init__(self, announced, legacy=False):
+        self.legacy    = legacy     # from firmware without #BBX lines: nothing to check it against
+        self.announced = announced  # rows the gauge said were coming
+        self.header    = None
+        self.rows      = []         # bytes, no line ending
+        self.foreign   = 0          # lines inside the block that were not payload
+        self.end       = None       # the END line's fields
+        self.closed    = False
+
+    def payload(self):
+        lines = ([self.header] if self.header is not None else []) + self.rows
+        return b"".join(line + b"\n" for line in lines)
+
+    def verdict(self):
+        """(good, why). For a legacy block 'good' only means nothing looks wrong."""
+        if not self.closed or self.end is None:
+            return False, "the dump never finished"
+        status = self.end.get("status", "?")
+        if status != "ok":
+            return False, "the gauge ended it with status '%s'" % status
+        if self.header is None:
+            return False, "the header line is missing"
+        if self.legacy:
+            if self.announced is not None and len(self.rows) != self.announced:
+                return False, "%d rows arrived, %d were announced" % (len(self.rows), self.announced)
+            seqs = [_int(row.split(b",", 1)[0]) for row in self.rows]
+            if any(b != a + 1 for a, b in zip(seqs, seqs[1:])):
+                return False, "the record numbers have a gap"
+            return True, "old firmware: no checksum to check it against"
+        rows = _int(self.end.get("rows"))
+        if rows != len(self.rows) or (self.announced is not None and rows != self.announced):
+            return False, "%d rows arrived, the gauge sent %s (announced %s)" % (
+                len(self.rows), self.end.get("rows"), self.announced)
+        want = _int(self.end.get("crc32"), 16)
+        if want is None or crc32(self.payload()) != want:
+            return False, "the checksum does not match"
+        return True, "checksum ok"
+
+
+class RawBlock:
+    """One raw chip dump as it arrived. Each line vouches for itself."""
+
+    def __init__(self, size, line_bytes):
+        self.size       = size
+        self.line_bytes = line_bytes
+        self.lines      = {}        # address -> bytes, only lines whose own CRC passed
+        self.bad        = 0         # lines that looked like payload and failed their CRC
+        self.end        = None
+        self.closed     = False
+
+    def add(self, addr, data, crc):
+        if crc16(addr.to_bytes(3, "big") + data) != crc or len(data) != self.line_bytes:
+            self.bad += 1
+            return
+        self.lines[addr] = data
+
+    def verdict(self):
+        if not self.closed or self.end is None:
+            return False, "the dump never finished"
+        status = self.end.get("status", "?")
+        if status != "ok":
+            return False, "the gauge ended it with status '%s'" % status
+        if self.size <= 0 or self.line_bytes <= 0 or self.size % self.line_bytes:
+            return False, "its BEGIN line is missing"
+        image = assemble(self.lines, self.size, self.line_bytes)
+        if image is None:
+            return False, "%d of %d lines are missing or damaged" % (
+                self.size // self.line_bytes - len(self.lines), self.size // self.line_bytes)
+        if _int(self.end.get("lines")) != self.size // self.line_bytes:
+            return False, "the gauge sent %s lines" % self.end.get("lines")
+        want = _int(self.end.get("crc32"), 16)
+        if want is None or crc32(image) != want:
+            return False, "the image checksum does not match"
+        return True, "checksum ok"
+
+
+def assemble(lines, size=CHIP_SIZE, line_bytes=RAW_LINE_BYTES):
+    """The image from a set of good lines, or None if any line is missing."""
+    if size <= 0 or line_bytes <= 0 or size % line_bytes:
+        return None
+    try:
+        return b"".join(lines[addr] for addr in range(0, size, line_bytes))
+    except KeyError:
+        return None
+
+
+class CaptureParser:
+    def __init__(self):
+        self._buf = bytearray()
+        self.info = None            # the last #BBX INFO line, as a dict
+        self.host = {}              # '#HOST key=value' lines a tool wrote above the transcript
+        self.saw_help = False       # the console's help text: firmware that knows no 'i'
+        self.saw_unavailable = False
+        self.csv_blocks = []
+        self.raw_blocks = []
+        self._csv = None            # the block now open, if any
+        self._raw = None
+        self._legacy_announced = None
+
+    # -- feeding ----------------------------------------------------------------------
+
+    def feed(self, data):
+        self._buf += data
+        while True:
+            nl = self._buf.find(b"\n")
+            if nl < 0:
+                break
+            line = bytes(self._buf[:nl]).rstrip(b"\r")
+            del self._buf[:nl + 1]
+            self._line(line)
+        if len(self._buf) > 1 << 20:    # a megabyte with no line end is not a capture
+            del self._buf[:]
+
+    def finish(self):
+        """End of input: a last line without a line ending still counts."""
+        if self._buf:
+            line = bytes(self._buf).rstrip(b"\r")
+            del self._buf[:]
+            self._line(line)
+        self._close_open()
+
+    def _close_open(self):
+        for blk in (self._csv, self._raw):
+            if blk is not None:
+                blk.closed = True   # with end == None: it never finished
+        self._csv = self._raw = None
+
+    # -- one line ---------------------------------------------------------------------
+
+    def _line(self, line):
+        at = line.find(MARKER)
+        if at >= 0:
+            self._marker(line[at:].split())
+            return
+        if line.startswith(b"#HOST "):
+            self.host.update(_keyvals(line.split()[1:]))
+            return
+
+        if self._raw is not None:
+            m = RAWLINE_RE.search(line)
+            if m:
+                self._raw.add(int(m.group(1), 16), bytes.fromhex(m.group(2).decode("ascii")),
+                              int(m.group(3), 16))
+            return
+        if self._csv is not None:
+            self._csv_line(line)
+            return
+
+        # Outside any block: only the signs of older firmware matter.
+        if b"FRAM console:" in line:
+            self.saw_help = True
+        elif b"FRAM: not available" in line:
+            self.saw_unavailable = True
+        m = LEGACY_COUNT_RE.search(line)
+        if m:
+            self._legacy_announced = int(m.group(1))
+            return
+        if b"log: empty" in line and self.info is None:
+            # All the previous firmware says when there is nothing to dump (the
+            # current one goes on to send an empty CSV block like any other).
+            blk = CsvBlock(0, legacy=True)
+            blk.header, blk.end, blk.closed = CSV_HEADER.encode("ascii"), {"status": "ok"}, True
+            self.csv_blocks.append(blk)
+            return
+        if self._legacy_announced is not None:
+            m = HEADER_RE.search(line)
+            if m:   # header with no BEGIN marker in front of it: an old dump begins
+                self._csv = CsvBlock(self._legacy_announced, legacy=True)
+                self._csv.header = m.group(1)
+                self.csv_blocks.append(self._csv)
+                self._legacy_announced = None
+
+    def _csv_line(self, line):
+        blk = self._csv
+        if blk.legacy:
+            if b"log: dump " in line:
+                blk.end = {"status": "ok" if b"log: dump done" in line else "aborted"}
+                blk.closed = True
+                self._csv = None
+                return
+            m = LEGACY_COUNT_RE.search(line)
+            if m:   # a second dump began before the first one ended
+                blk.closed = True
+                self._csv = None
+                self._legacy_announced = int(m.group(1))
+                return
+        if blk.header is None:
+            m = HEADER_RE.search(line)
+            if m:
+                blk.header = m.group(1)
+                return
+        m = ROW_RE.search(line)
+        if m and (not blk.legacy or (blk.header is not None
+                                     and m.group(1).count(b",") == blk.header.count(b","))):
+            blk.rows.append(m.group(1))
+        elif line.strip():
+            blk.foreign += 1
+
+    def _marker(self, tok):
+        kind = tok[1] if len(tok) > 1 else b""
+        edge = tok[2] if len(tok) > 2 else b""
+        kv = _keyvals(tok[2:])
+        if kind == b"INFO":
+            self.info = kv
+        elif kind == b"CSV" and edge == b"BEGIN":
+            self._close_open()
+            self._legacy_announced = None
+            self._csv = CsvBlock(_int(kv.get("rows")))
+            self.csv_blocks.append(self._csv)
+        elif kind == b"RAW" and edge == b"BEGIN":
+            self._close_open()
+            size, per = _int(kv.get("size")) or 0, _int(kv.get("line")) or 0
+            self._raw = RawBlock(size, per)
+            self.raw_blocks.append(self._raw)
+        elif kind == b"CSV" and edge == b"END":
+            # An END with no BEGIN before it (a dump that was aborted before it
+            # sent a row, or whose BEGIN was lost) is still an answer: record it.
+            if self._csv is None or self._csv.legacy:
+                self._close_open()
+                self.csv_blocks.append(CsvBlock(None))
+                self._csv = self.csv_blocks[-1]
+            self._csv.end, self._csv.closed = kv, True
+            self._csv = None
+        elif kind == b"RAW" and edge == b"END":
+            if self._raw is None:
+                self._close_open()
+                self.raw_blocks.append(RawBlock(0, 0))
+                self._raw = self.raw_blocks[-1]
+            self._raw.end, self._raw.closed = kv, True
+            self._raw = None
+
+    # -- what came of it --------------------------------------------------------------
+
+    def best_csv(self):
+        """The newest good new-style block, else the newest plausible legacy one, else None."""
+        for want_legacy in (False, True):
+            for blk in reversed(self.csv_blocks):
+                if blk.legacy == want_legacy and blk.verdict()[0]:
+                    return blk
+        return None
+
+    def best_image(self):
+        """(image, how). 'verified': one dump, clean from BEGIN to END. 'merged': no dump was,
+        but between them they delivered every line, and each line passed its own CRC-16."""
+        for blk in reversed(self.raw_blocks):
+            if blk.verdict()[0]:
+                return assemble(blk.lines, blk.size, blk.line_bytes), "verified"
+        merged = {}
+        for blk in self.raw_blocks:
+            if blk.size == CHIP_SIZE and blk.line_bytes == RAW_LINE_BYTES:
+                merged.update(blk.lines)
+        image = assemble(merged)
+        return (image, "merged") if image is not None else (None, None)
+
+
+# --- the log as rows ---------------------------------------------------------------
+
+def modernise(header, rows):
+    """Rows from older firmware, rewritten the way the current firmware prints them."""
+    names = header.split(",")
+    try:
+        i_time, i_roof, i_hex = names.index("time"), names.index("roof_sw"), names.index("alarm_hex")
+    except ValueError:
+        return rows
+    out = []
+    for row in rows:
+        cells = row.split(",")
+        if len(cells) == len(names):
+            if cells[i_time] == "--:--:--":
+                cells[i_time] = ""
+            if not cells[i_hex].startswith("0x"):
+                roof = _int(cells[i_roof], 16)
+                cells[i_roof] = str(roof) if roof is not None else cells[i_roof]
+                cells[i_hex] = "0x" + cells[i_hex].upper()
+        out.append(",".join(cells))
+    return out
+
+
+def csv_text(blk):
+    """A block's CSV as text: verbatim if it carried a checksum, modernised if it is legacy."""
+    if not blk.legacy:
+        return blk.payload().decode("ascii", "replace")
+    header = blk.header.decode("ascii", "replace")
+    rows = modernise(header, [r.decode("ascii", "replace") for r in blk.rows])
+    return "".join(line + "\n" for line in [header] + rows)
+
+
+class Row:
+    """One CSV row with the cells turned into numbers. Empty cell = None, never 0."""
+    __slots__ = ("seq", "session", "time", "secs", "cells", "alarms", "bits")
+
+    def __init__(self, names, cells):
+        self.cells = dict(zip(names, cells))
+        self.seq = _int(self.cells.get("seq"))
+        self.session = _int(self.cells.get("session"))
+        self.time = self.cells.get("time") or ""
+        m = re.match(r"^(\d\d):(\d\d):(\d\d)$", self.time)
+        self.secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) if m else None
+        hexmask = self.cells.get("alarm_hex", "")
+        self.bits = _int(hexmask, 16) if hexmask else None
+        names_cell = self.cells.get("alarms", "")
+        self.alarms = [n for n in names_cell.split("+") if n]
+
+    def num(self, name):
+        text = self.cells.get(name, "")
+        if text == "":
+            return None
+        try:
+            return float(text)
+        except ValueError:
+            return None
+
+    def active(self):
+        """The alarms up in this record, as (rank, label). The names are the gauge's own
+        (older firmware printed the PDM rows' text of the moment); the colour comes from
+        the bit mask when mask and names line up one to one, as they do unless the
+        firmware's alarm table has moved on from this tool's."""
+        if self.bits is not None and self.bits >> len(ALARMS) == 0:
+            by_bit = [i for i in range(len(ALARMS)) if self.bits >> i & 1]
+            if len(by_bit) == len(self.alarms):
+                return [(ALARM_RANK[ALARMS[i][1]], "%s (%s)" % (name, ALARMS[i][1]))
+                        for i, name in zip(by_bit, self.alarms)]
+        return [(1, name) for name in self.alarms]
+
+
+def load_rows(text):
+    lines = [ln for ln in text.replace("\r", "").split("\n") if ln]
+    if not lines or not lines[0].startswith("seq,"):
+        raise Problem("that is not a black-box CSV (the first line should start with 'seq,')")
+    names = lines[0].split(",")
+    body = lines[1:]
+    if "alarm_hex" in names and body and not body[0].split(",")[names.index("alarm_hex")].startswith("0x"):
+        body = modernise(lines[0], body)   # a CSV pasted out of an old dump
+    rows = []
+    for line in body:
+        cells = line.split(",")
+        if len(cells) != len(names) or _int(cells[0]) is None:
+            continue
+        rows.append(Row(names, cells))
+    return rows
+
+
+# --- decoding a chip image ---------------------------------------------------------
+
+class Record:
+    __slots__ = ("idx", "seq", "session", "raw", "f")
+
+    def __init__(self, idx, raw):
+        self.idx, self.raw = idx, raw
+        self.f = struct.unpack(REC_FMT, raw)
+        self.seq, self.session = self.f[0], self.f[1]
+
+    def csv(self):
+        """This record as the firmware's formatCsvRow() prints it, character for character."""
+        (seq, session, hh, mm, ss, ecu_err, rpm, oil_psi, oil_c40, clt_c40, map_kpa, tps,
+         lam, lam_tgt, batt10, inj, fuel_send, fuel_calc, pack_a, cell100, batt_c40,
+         pdm_te, pdm_tl, pdm_ae, pdm_al, event, event_a, roof, alarm_bytes, _crc) = self.f
+        clock = "" if hh == 0xFF else "%02u:%02u:%02u" % (hh, mm, ss)
+        pdm_t, pdm_a = ["", ""], ["", ""]
+        for box, (t, a) in enumerate(((pdm_te, pdm_ae), (pdm_tl, pdm_al))):
+            if t:   # 0 = that box was not reporting: both cells stay empty
+                pdm_t[box], pdm_a[box] = str(t - 40), str(a)
+        ev, ev_a = "", ""
+        if event & 0x03:
+            box, out = (event >> 6) & 1, (event >> 2) & 0x0F
+            tag = PDM_TAGS[box][out] if out < len(PDM_TAGS[box]) else "????"
+            ev, ev_a = "%s:%s:%s" % (PDM_NAMES[box], tag, PDM_VERDICTS[event & 0x03]), str(event_a)
+        bits = int.from_bytes(alarm_bytes, "little")
+        names = "+".join(ALARMS[i][0] for i in range(len(ALARMS)) if bits >> i & 1)
+        hundredths = lambda v: "%d.%02d" % (v // 100, v % 100)     # exactly what %.2f gives
+        return ",".join(str(c) for c in (
+            seq, session, clock, ecu_err, rpm, oil_psi, oil_c40 - 40, clt_c40 - 40, map_kpa, tps,
+            hundredths(lam), hundredths(lam_tgt), "%d.%d" % (batt10 // 10, batt10 % 10),
+            inj, fuel_send, fuel_calc, pack_a, hundredths(100 + cell100), batt_c40 - 40,
+            pdm_t[0], pdm_t[1], pdm_a[0], pdm_a[1], ev, ev_a, roof,
+            "0x%010X" % bits, names))
+
+
+class Image:
+    """A chip image taken apart the way the firmware would, and then further."""
+
+    def __init__(self, data):
+        if len(data) != CHIP_SIZE:
+            raise Problem("a chip image is %d bytes; this file has %d" % (CHIP_SIZE, len(data)))
+        self.data = data
+        self.notes = []
+
+        raw = data[ADDR_HEADER:ADDR_HEADER + 32]
+        magic, version, rec_size, capacity, self.format_count, _pad, crc = struct.unpack(HEADER_FMT, raw)
+        self.header_ok = crc16(raw[:-2]) == crc and magic == MAGIC
+        self.version = version if self.header_ok else None
+        if self.header_ok and (version != LAYOUT or rec_size != REC_SIZE or capacity != CAPACITY):
+            raise Problem("this chip was formatted with record layout %d (%d-byte records, %d slots); "
+                          "this tool only knows layout %d" % (version, rec_size, capacity, LAYOUT))
+        if not self.header_ok:
+            self.notes.append("the chip's header is unreadable - reading the records as layout %d anyway"
+                              % LAYOUT)
+
+        # Every slot of the ring whose own CRC passes.
+        self.slots = []
+        for idx in range(CAPACITY):
+            raw = data[ADDR_LOG + idx * REC_SIZE:ADDR_LOG + (idx + 1) * REC_SIZE]
+            good = crc16(raw[:-2]) == struct.unpack_from("<H", raw, REC_SIZE - 2)[0]
+            self.slots.append(Record(idx, raw) if good else None)
+
+        # The head pointer: two slots, the newest valid one wins (as framLogInit()).
+        self.pointers = []
+        best = None
+        for slot in range(2):
+            raw = data[ADDR_LOGPTR + slot * 16:ADDR_LOGPTR + (slot + 1) * 16]
+            next_seq, next_idx, session, _pad, crc = struct.unpack(PTR_FMT, raw)
+            good = crc16(raw[:-2]) == crc and next_idx < CAPACITY and next_seq != 0
+            self.pointers.append((next_seq, next_idx, session) if good else None)
+            if good and (best is None or next_seq > best[0]):
+                best = (next_seq, next_idx, session)
+        self.pointer_inferred = best is None
+        if best is None:
+            newest = max((r for r in self.slots if r is not None), key=lambda r: r.seq, default=None)
+            if newest is None:
+                best = (1, 0, 0)
+            else:
+                best = (newest.seq + 1, (newest.idx + 1) % CAPACITY, newest.session)
+                self.notes.append("both log pointers are unreadable - taking the highest record "
+                                  "number on the chip as the newest record")
+        self.next_seq, self.next_idx, self.ptr_session = best
+        self._sort()
+
+        self.fuel = None            # the newest valid fuel record: (seq, remaining, burned)
+        for slot in range(FUEL_SLOTS):
+            raw = data[ADDR_FUEL + slot * 32:ADDR_FUEL + (slot + 1) * 32]
+            seq, remaining, burned, _flags, _pad, crc = struct.unpack(FUEL_FMT, raw)
+            if crc16(raw[:-2]) == crc and seq and (self.fuel is None or seq > self.fuel[0]):
+                self.fuel = (seq, remaining, burned)
+
+    def _sort(self):
+        cap, nseq, nidx = CAPACITY, self.next_seq, self.next_idx
+        reach = min(cap, nseq - 1)              # how far back the numbering goes
+
+        def at(step):                           # the slot 'step' records behind the head
+            idx, want = (nidx + cap - 1 - step) % cap, nseq - 1 - step
+            rec = self.slots[idx]
+            return idx, want, rec if rec is not None and rec.seq == want else None
+
+        # History: back from the head while the records are intact and numbered in
+        # step - exactly the firmware's own walk, so exactly what its 'l' prints.
+        self.history, step = [], 0
+        while step < reach:
+            rec = at(step)[2]
+            if rec is None:
+                break
+            self.history.append(rec)
+            step += 1
+        self.history.reverse()
+
+        # Beyond the break: the firmware stops there. The numbering does not, so
+        # any slot further back that holds the record number it should is real.
+        self.older, self.unreadable = [], []
+        for step in range(step, reach):
+            idx, want, rec = at(step)
+            if rec is not None:
+                self.older.append(rec)
+            else:
+                self.unreadable.append((idx, want))
+        self.older.reverse()
+        self.unreadable.reverse()
+
+        # The slot the next record would go to. If it already holds that very
+        # record, the record was written and the power died before its pointer.
+        # After a format the same slot can hold a leftover that happens to
+        # carry the same number: the old log's record #1, when nothing has
+        # been logged since. That one has its successors behind it, an orphan
+        # has not (the pointer never lags by more than one record) - and the
+        # session has to fit as well.
+        self.tail = None
+        rec, after = self.slots[nidx], self.slots[(nidx + 1) % cap]
+        if (rec is not None and rec.seq == nseq and not self.pointer_inferred
+                and rec.session in (self.ptr_session, (self.ptr_session + 1) & 0xFF)
+                and not (after is not None and after.seq == nseq + 1)):
+            self.tail = rec
+
+        used = {r.idx for r in self.history + self.older}
+        if self.tail is not None:
+            used.add(self.tail.idx)
+        # What is left carries another numbering: records from before a format.
+        # In the order they were written: by number, runs from different
+        # formats kept apart by where they lie.
+        self.leftovers = sorted((r for r in self.slots if r is not None and r.idx not in used),
+                                key=lambda r: (r.seq, r.idx))
+
+    def records(self, strict=False):
+        """strict: what the gauge's own dump shows. Otherwise everything recoverable, in order."""
+        if strict:
+            return list(self.history)
+        return self.older + self.history + ([self.tail] if self.tail is not None else [])
+
+    def csv(self, strict=False, records=None):
+        records = self.records(strict) if records is None else records
+        return "".join(line + "\n" for line in [CSV_HEADER] + [r.csv() for r in records])
+
+    def report(self):
+        out = ["chip image: layout %s, formatted %s time(s)" % (
+            self.version if self.header_ok else "?", self.format_count if self.header_ok else "?")]
+        out += ["note: " + n for n in self.notes]
+        out.append("log pointer: the next record is #%d, into slot %d (last session to log: %d)"
+                   % (self.next_seq, self.next_idx, self.ptr_session))
+        out.append("history: %s" % _span(self.history, "what the gauge's own dump shows"))
+        if self.older or self.unreadable:
+            out.append("behind %d unreadable record(s): %s" % (
+                len(self.unreadable), _span(self.older, "recovered; the gauge's dump stops short of these")))
+            shown = ", ".join("#%d" % want for _idx, want in self.unreadable[:8])
+            out.append("  unreadable: %s%s" % (shown, " ..." if len(self.unreadable) > 8 else ""))
+        if self.tail is not None:
+            out.append("written but never indexed: record #%d - the power went before the pointer "
+                       "was updated, so the gauge would have overwritten it" % self.tail.seq)
+        if self.leftovers:
+            out.append("left over from before a format: %d record(s), #%d to #%d in the old "
+                       "numbering (not in the CSV; decode --leftovers FILE writes them out)"
+                       % (len(self.leftovers), self.leftovers[0].seq, self.leftovers[-1].seq))
+        if self.fuel is not None:
+            out.append("fuel record: %.3f gal remaining, %.3f gal burned in all (save #%d)"
+                       % (self.fuel[1], self.fuel[2], self.fuel[0]))
+        return out
+
+
+def _span(records, what):
+    if not records:
+        return "no records"
+    return "%d records, #%d to #%d (%s)" % (len(records), records[0].seq, records[-1].seq, what)
+
+
+# --- the summary -------------------------------------------------------------------
+
+def _clock(secs):
+    return "%02d:%02d:%02d" % (secs // 3600, secs // 60 % 60, secs % 60)
+
+
+def _duration(secs):
+    return "%d min %02d s" % (secs // 60, secs % 60) if secs >= 60 else "%d s" % secs
+
+
+def _fmt(value, pattern="%g"):
+    return "-" if value is None else pattern % value
+
+
+def split_sessions(rows):
+    """Runs of rows that share a session number (the number wraps at 255, so it can repeat)."""
+    runs = []
+    for row in rows:
+        if not runs or runs[-1][-1].session != row.session:
+            runs.append([])
+        runs[-1].append(row)
+    return runs
+
+
+def summarise(rows, last=12, out=None):
+    out = [] if out is None else out
+    if not rows:
+        out.append("The log is empty.")
+        return out
+    runs = split_sessions(rows)
+    gaps = sum(1 for a, b in zip(rows, rows[1:]) if b.seq != a.seq + 1)
+    out.append("%d records, #%d to #%d, in %d session(s)%s" % (
+        len(rows), rows[0].seq, rows[-1].seq, len(runs),
+        " - with %d gap(s) in the numbering" % gaps if gaps else ""))
+    if all(r.secs is None for r in rows):
+        out.append("The gauge's clock was not set: no times in this log.")
+
+    for run in runs:
+        timed = [r for r in run if r.secs is not None]
+        when = "clock not set"
+        if timed:
+            span = (timed[-1].secs - timed[0].secs) % 86400
+            when = "%s to %s (%s)" % (timed[0].time, timed[-1].time, _duration(span))
+        out.append("")
+        out.append("Session %s: %d records, #%d to #%d, %s" % (
+            run[0].session, len(run), run[0].seq, run[-1].seq, when))
+
+        def stat(name, pick, only=None):
+            vals = [r.num(name) for r in run if only is None or only(r)]
+            vals = [v for v in vals if v is not None]
+            return pick(vals) if vals else None
+
+        running = lambda r: (r.num("rpm") or 0) > ENGINE_RUNNING_RPM
+        out.append("  rpm max %s | oil min %s psi (engine running) | coolant max %s C | oil max %s C"
+                   % (_fmt(stat("rpm", max)), _fmt(stat("oil_psi", min, running)),
+                      _fmt(stat("clt_C", max)), _fmt(stat("oil_C", max))))
+        out.append("  battery min %s V | fuel %s%% -> %s%% (sender), %s%% -> %s%% (calculated)"
+                   % (_fmt(stat("batt_V", min, lambda r: (r.num("batt_V") or 0) > 0), "%.1f"),
+                      _fmt(run[0].num("fuel_sender")), _fmt(run[-1].num("fuel_sender")),
+                      _fmt(run[0].num("fuel_calc")), _fmt(run[-1].num("fuel_calc"))))
+
+        seen = {}                               # label -> [rank, first row, last row, count]
+        for row in run:
+            for rank, label in row.active():
+                entry = seen.setdefault(label, [rank, row, row, 0])
+                entry[2], entry[3] = row, entry[3] + 1
+        if seen:
+            out.append("  alarms:")
+            for label, (rank, first, lastrow, count) in sorted(
+                    seen.items(), key=lambda kv: (kv[1][0], kv[1][1].seq)):
+                where = "#%d" % first.seq + (" %s" % first.time if first.time else "")
+                until = "#%d" % lastrow.seq + (" %s" % lastrow.time if lastrow.time else "")
+                out.append("    %-18s %4d record(s), first %s, last %s" % (label, count, where, until))
+        else:
+            out.append("  alarms: none")
+        for row in run:
+            if row.cells.get("pdm_event"):
+                out.append("  PDM event at #%d%s: %s, %s A" % (
+                    row.seq, " " + row.time if row.time else "", row.cells["pdm_event"],
+                    row.cells.get("event_A") or "?"))
+
+    tail = rows[-last:] if last else []
+    if tail:
+        out.append("")
+        out.append("The last %d record(s) before the log stops:" % len(tail))
+        out.append("  %7s %-8s %5s %4s %5s %5s %6s %5s %5s  %s" % (
+            "#", "time", "rpm", "oil", "oil C", "clt C", "lambda", "batt", "fuel%", "alarms"))
+        for r in tail:
+            out.append("  %7d %-8s %5s %4s %5s %5s %6s %5s %5s  %s" % (
+                r.seq, r.time or "-", r.cells.get("rpm", ""), r.cells.get("oil_psi", ""),
+                r.cells.get("oil_C", ""), r.cells.get("clt_C", ""), r.cells.get("lambda", ""),
+                r.cells.get("batt_V", ""), r.cells.get("fuel_sender", ""),
+                r.cells.get("alarms", "") or "-"))
+    return out
+
+
+# --- the serial port (POSIX) --------------------------------------------------------
+
+class Port:
+    """The gauge's USB serial port, raw, non-blocking, held exclusively."""
+
+    def __init__(self, path):
+        import fcntl
+        import termios
+        self.path = path
+        try:
+            self.fd = os.open(path, os.O_RDWR | os.O_NOCTTY | os.O_NONBLOCK)
+        except OSError as e:
+            hint = " - is another program (a serial monitor?) holding it?" if e.errno == errno.EBUSY else ""
+            raise Problem("cannot open %s: %s%s" % (path, e.strerror, hint))
+        try:
+            try:    # the lock pyserial takes (pio device monitor, miniterm): do not talk over them
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise Problem("%s is in use by another program (a serial monitor?) - close it first"
+                                  % path)
+            try:
+                fcntl.ioctl(self.fd, termios.TIOCEXCL)
+            except OSError:
+                pass
+            # Raw, at once. A Linux tty opens with ECHO on, and until this
+            # call lands the kernel sends the gauge its own output back.
+            attrs = termios.tcgetattr(self.fd)
+            attrs[0] = 0                                    # iflag: no translation, no flow control
+            attrs[1] = 0                                    # oflag: no post-processing
+            attrs[2] = termios.CS8 | termios.CREAD | termios.CLOCAL
+            attrs[3] = 0                                    # lflag: no echo, no line editing
+            # The Teensy ignores the speed - except 134 baud, which it takes as
+            # "reboot into the bootloader". Anything else will do.
+            attrs[4] = attrs[5] = termios.B115200
+            attrs[6][termios.VMIN], attrs[6][termios.VTIME] = 0, 0
+            termios.tcsetattr(self.fd, termios.TCSANOW, attrs)
+        except Problem:
+            os.close(self.fd)
+            raise
+        except Exception as e:          # termios.error and friends
+            os.close(self.fd)
+            raise Problem("cannot set up %s as a serial port: %s" % (path, e))
+
+    def read(self, timeout):
+        """Whatever arrives within 'timeout' seconds; b'' if nothing does."""
+        try:
+            ready = select.select([self.fd], [], [], max(0.0, timeout))[0]
+            if not ready:
+                return b""
+            data = os.read(self.fd, 65536)
+        except OSError as e:
+            if e.errno in (errno.EAGAIN, errno.EINTR):
+                return b""
+            raise Problem("the gauge went away (%s) - was it unplugged or powered off?" % e.strerror)
+        if not data:
+            raise Problem("the gauge went away - was it unplugged or powered off?")
+        return data
+
+    def write(self, data):
+        try:
+            os.write(self.fd, data)
+        except OSError as e:
+            raise Problem("cannot send to the gauge (%s)" % e.strerror)
+
+    def close(self):
+        try:
+            os.close(self.fd)
+        except OSError:
+            pass
+
+
+# Which port is the gauge? A Teensy says so in its USB id, and asking the
+# operating system is better than sending a byte to every serial device in
+# sight to see what answers: the other one may be the ECU.
+TEENSY_VENDOR = 0x16C0
+
+
+def _usb_id_linux(path):
+    """(vendor, product) of the USB device behind a tty, from sysfs, or None."""
+    node = os.path.realpath(os.path.join("/sys/class/tty", os.path.basename(path), "device"))
+    for _ in range(4):                  # the tty hangs off an interface; the ids are on its device
+        try:
+            with open(os.path.join(node, "idVendor")) as v, open(os.path.join(node, "idProduct")) as pr:
+                return int(v.read().strip(), 16), int(pr.read().strip(), 16)
+        except (OSError, ValueError):
+            node = os.path.dirname(node)
+    return None
+
+
+def usb_ids_in_registry(tree):
+    """{callout device: (vendor, product)} from 'ioreg -a' output already parsed: every
+    serial port node, labelled with the ids of the USB device it sits under."""
+    found = {}
+
+    def walk(node, usb):
+        if isinstance(node, dict):
+            if isinstance(node.get("idVendor"), int) and isinstance(node.get("idProduct"), int):
+                usb = (node["idVendor"], node["idProduct"])
+            device = node.get("IOCalloutDevice")
+            if isinstance(device, str) and usb is not None:
+                found[device] = usb
+            for value in node.values():
+                if isinstance(value, (dict, list)):
+                    walk(value, usb)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, usb)
+
+    walk(tree, None)
+    return found
+
+
+def _usb_ids_macos():
+    import plistlib
+    import subprocess
+    try:
+        out = subprocess.run(["ioreg", "-a", "-r", "-c", "IOUSBHostDevice", "-l"],
+                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=10).stdout
+        return usb_ids_in_registry(plistlib.loads(out)) if out.strip() else {}
+    except Exception:                   # no ioreg, odd output: then the ids are simply not known
+        return {}
+
+
+def candidate_ports():
+    """[(path, (vendor, product) or None)] for the USB serial ports in sight."""
+    if sys.platform == "darwin":
+        ids = _usb_ids_macos()
+        return [(path, ids.get(path)) for path in sorted(glob.glob("/dev/cu.usbmodem*"))]
+    return [(path, _usb_id_linux(path)) for path in sorted(glob.glob("/dev/ttyACM*"))]
+
+
+def find_port():
+    ports = candidate_ports()
+    if not ports:
+        raise Problem("no gauge found. Is it powered (it needs 12 V - USB alone does not run it) "
+                      "and plugged in? Name the port with -p if it has an unusual name.")
+    teensys = [path for path, usb in ports if usb is not None and usb[0] == TEENSY_VENDOR]
+    unknown = [path for path, usb in ports if usb is None]
+    if len(teensys) == 1:
+        return teensys[0]
+    if not teensys and len(unknown) == 1:
+        return unknown[0]
+    if not teensys and not unknown:
+        raise Problem("none of the serial ports here is a Teensy (%s). Is the gauge powered - it needs "
+                      "12 V, USB alone does not run it?" % ", ".join(path for path, _usb in ports))
+    raise Problem("more than one port could be the gauge: %s. Name the right one with -p."
+                  % ", ".join(teensys or unknown))
+
+
+# --- talking to the gauge -----------------------------------------------------------
+
+class Gauge:
+    """One conversation with the console: every byte goes into the transcript and the parser."""
+
+    # The console only takes a key that comes alone - nothing 50 ms either
+    # side of it - so that a tty echoing the gauge's own text back at it
+    # cannot type commands. Keys from here go out well apart.
+    KEY_GAP = 0.2
+
+    def __init__(self, port, say):
+        self.port, self.say = port, say
+        self.parser = CaptureParser()
+        self.transcript = bytearray()
+        self.info_at = None             # host time when the INFO line arrived
+        self._last_key = 0.0
+
+    def pump(self, timeout=0.25):
+        data = self.port.read(timeout)
+        if data:
+            self.transcript += data
+            self.parser.feed(data)
+        return len(data)
+
+    def key(self, byte):
+        while True:
+            wait = self._last_key + self.KEY_GAP - time.monotonic()
+            if wait <= 0:
+                break
+            self.pump(wait)
+        self.port.write(byte)
+        self._last_key = time.monotonic()
+
+    def settle(self, quiet=0.3, limit=3.0, keep=True):
+        """Read until the line has been quiet for 'quiet' seconds (or 'limit' is up)."""
+        end, last = time.monotonic() + limit, time.monotonic()
+        while time.monotonic() < end and time.monotonic() - last < quiet:
+            got = self.pump(0.05) if keep else len(self.port.read(0.05))
+            if got:
+                last = time.monotonic()
+
+    def hello(self):
+        """'new' if the gauge answers 'i' with a status line, 'legacy' if with the old help
+        text, None if with nothing."""
+        # What a freshly opened port delivers first is old news: up to 8 KB that
+        # sat in the Teensy's transmit buffers, starting mid-line. Let it go by.
+        self.settle(keep=False)
+        for _attempt in range(3):
+            self.parser.info, self.parser.saw_help = None, False
+            self.key(b"i")
+            end = time.monotonic() + 1.5
+            while time.monotonic() < end:
+                self.pump(0.1)
+                if self.parser.info is not None:
+                    self.info_at = time.time()
+                    return "new"
+                if self.parser.saw_help or self.parser.saw_unavailable:
+                    self.settle(quiet=0.2, limit=1.0)
+                    return "legacy"
+        return None
+
+    def dump(self, key, blocks, what, total=None):
+        """Send 'key' and follow the dump it starts into a new entry of 'blocks'.
+        Returns that block (closed or not), or None if nothing came."""
+        before = len(blocks)
+        self.key(key)
+        start = last = time.monotonic()
+        shown = -1
+        while True:
+            if self.pump(0.25):
+                last = time.monotonic()
+            blk = blocks[-1] if len(blocks) > before else None
+            if blk is not None and blk.closed:
+                break
+            if blk is not None:
+                done = len(blk.rows) if hasattr(blk, "rows") else len(blk.lines)
+                if done != shown and done % 64 == 0:
+                    shown = done
+                    self.say("\r  %s: %d%s" % (what, done, " of %d" % total if total else ""), end="")
+            # Before the first row the gauge is walking the ring to find where
+            # history starts and sends nothing; once rows flow, a silence of
+            # more than its own 5 s give-up time means the dump is over.
+            idle = 8.0 if blk is not None and not getattr(blk, "legacy", False) else 30.0
+            if time.monotonic() - last > idle or time.monotonic() - start > 300:
+                break
+        self.say("\r" + " " * 60 + "\r", end="")
+        return blocks[-1] if len(blocks) > before else None
+
+    def hush(self):
+        """After a dump that went wrong: stop it if it is still running, let the line go quiet."""
+        self.key(b"q")
+        self.settle(quiet=0.7, limit=6.0)
+
+
+def clock_offset(info, at):
+    """(gauge clock, host clock, gauge minus host in seconds) or None if the gauge's is unset."""
+    m = re.match(r"^(\d\d):(\d\d):(\d\d)$", info.get("rtc", ""))
+    if not m or at is None:
+        return None
+    gauge = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3))
+    lt = time.localtime(at)
+    host = lt.tm_hour * 3600 + lt.tm_min * 60 + lt.tm_sec
+    diff = (gauge - host + 43200) % 86400 - 43200
+    return _clock(gauge), _clock(host), diff
+
+
+def fresh_name(directory, stem):
+    """A file stem no earlier grab is using."""
+    name, n = stem, 1
+    while any(os.path.exists(os.path.join(directory, name + ext)) for ext in (".txt", ".csv", ".bin")):
+        n += 1
+        name = "%s-%d" % (stem, n)
+    return os.path.join(directory, name)
+
+
+def write_file(path, data):
+    try:
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(data)
+    except OSError as e:
+        raise Problem("cannot write %s: %s" % (path, e.strerror))
+    return path
+
+
+def converse(gauge, args, say):
+    """The exchange with the gauge; what it brought is in gauge.parser. Returns the dialect."""
+    dialect = gauge.hello()
+    if dialect is None:
+        raise Problem("%s does not answer. Is the gauge running (12 V on, screens lit)? "
+                      "Is another program holding the port?" % gauge.port.path)
+    info = gauge.parser.info or {}
+    if dialect == "legacy":
+        if gauge.parser.saw_unavailable:
+            raise Problem("the gauge says its FRAM is not available - there is no log to read")
+        say("older firmware: it has no checksums and no chip-image dump. Taking the CSV as it comes.")
+    else:
+        say("firmware speaks dump format %s, record layout %s: %s of %s records, clock %s" % (
+            info.get("proto"), info.get("layout"), info.get("records"), info.get("capacity"),
+            info.get("rtc")))
+        if info.get("present") != "1" or info.get("mounted") != "1":
+            raise Problem("the gauge says its FRAM is not available - there is no log to read")
+
+    if args.csv:
+        total = _int(info.get("records"))
+        for attempt in range(1, args.attempts + 1):
+            blk = gauge.dump(b"l", gauge.parser.csv_blocks, "log", total)
+            good, why = blk.verdict() if blk is not None else (False, "the gauge sent nothing")
+            if good:
+                say("log: %d rows, %s" % (len(blk.rows), why))
+                break
+            say("log: attempt %d failed - %s" % (attempt, why))
+            gauge.hush()
+
+    if args.raw and dialect == "new":
+        for attempt in range(1, args.attempts + 1):
+            blk = gauge.dump(b"r", gauge.parser.raw_blocks, "chip image, lines", RAW_LINES)
+            good, why = blk.verdict() if blk is not None else (False, "the gauge sent nothing")
+            if good:
+                say("chip image: %d bytes, %s" % (blk.size, why))
+                break
+            say("chip image: attempt %d failed - %s" % (attempt, why))
+            gauge.hush()
+            if gauge.parser.best_image()[0] is not None:
+                say("chip image: complete all the same - put together from the good lines of "
+                    "%d attempts, each line with its own checksum" % attempt)
+                break
+        if args.fuel:
+            gauge.key(b"f")                 # the fuel slots, for the record
+            gauge.settle(quiet=0.4, limit=2.0)
+    return dialect
+
+
+def cmd_grab(args):
+    def say(text="", end="\n"):
+        if not args.quiet or end == "\n":
+            sys.stderr.write(text + end)
+            sys.stderr.flush()
+
+    path = args.port or find_port()
+    port = Port(path)
+    gauge = Gauge(port, say if sys.stderr.isatty() and not args.quiet else (lambda *a, **k: None))
+    started = time.time()
+    dialect, failure = None, None
+    say("gauge on %s" % path)
+    try:
+        dialect = converse(gauge, args, say)
+    except Problem as e:                    # what was received so far is still worth keeping
+        failure = str(e)
+    except KeyboardInterrupt:
+        failure = "stopped"
+        try:
+            port.write(b"q")
+        except Problem:
+            pass
+    finally:
+        port.close()
+
+    parser = gauge.parser
+    info = parser.info or {}
+    csv_blk = parser.best_csv() if args.csv else None
+    image, image_how = parser.best_image() if args.raw else (None, None)
+    if not gauge.transcript:
+        raise Problem(failure or "the gauge sent nothing")
+
+    # -- save --------------------------------------------------------------------------
+    stem = fresh_name(args.out, args.name or time.strftime("blackbox-%Y%m%d-%H%M%S", time.localtime(started)))
+    head = ["#HOST tool=%s grabbed=%s port=%s" % (
+        TOOL, time.strftime("%Y-%m-%dT%H:%M:%S%z", time.localtime(started)), path)]
+    off = clock_offset(info, gauge.info_at)
+    if off:
+        head.append("#HOST gauge_clock=%s host_clock=%s gauge_minus_host_s=%+d" % off)
+    saved = [write_file(stem + ".txt", ("\n".join(head) + "\n").encode("ascii") + bytes(gauge.transcript))]
+    if csv_blk is not None:
+        saved.append(write_file(stem + ".csv", csv_text(csv_blk).encode("ascii", "replace")))
+    if image is not None:
+        saved.append(write_file(stem + ".bin", image))
+
+    # -- report ------------------------------------------------------------------------
+    if failure:
+        print("blackbox: %s" % failure, file=sys.stderr)
+    print("Saved: " + "  ".join(saved))
+    if csv_blk is not None and csv_blk.legacy:
+        print("NOT VERIFIED: this firmware sends no checksum. The rows are complete and in order "
+              "as far as can be told.")
+    if image_how == "merged":
+        print("The chip image is put together from several attempts: no single dump of it came "
+              "through clean. Every line passed its own checksum, but a record the gauge wrote "
+              "between two attempts can come out damaged.")
+    today = time.strftime("%Y-%m-%d", time.localtime(started))
+    if off:
+        print("Gauge clock %s, this computer %s: the gauge is %s." % (
+            off[0], off[1], "in step" if abs(off[2]) < 2 else
+            "%s %s" % (_duration(abs(off[2])), "ahead" if off[2] > 0 else "behind")))
+        print("Records carry a time of day and no date. Today is %s." % today)
+    elif dialect == "new":
+        print("The gauge's clock is not set: this log has no times. Today is %s." % today)
+
+    rows_text = csv_text(csv_blk) if csv_blk is not None else None
+    if image is not None and info.get("layout", str(LAYOUT)) == str(LAYOUT):
+        try:
+            img = Image(image)
+        except Problem as e:
+            print("The chip image could not be decoded here: %s" % e)
+        else:
+            extra = len(img.older) + (1 if img.tail is not None else 0)
+            me = os.path.basename(sys.argv[0])
+            if rows_text is None:
+                rows_text = img.csv()
+                print("The log below is decoded from the chip image.")
+            elif extra:
+                print("The chip image holds %d record(s) the gauge's own dump could not reach. "
+                      "Get them with:  %s decode %s" % (extra, me, stem + ".bin"))
+            elif img.csv(strict=True) == rows_text:
+                print("Cross-check: the chip image decodes to exactly the gauge's CSV.")
+            elif not csv_blk.legacy:
+                print("Note: the chip image and the CSV differ (a record written between the two "
+                      "dumps would do that). Compare with:  %s decode --strict %s" % (me, stem + ".bin"))
+            if img.leftovers:
+                print("The chip also holds %d record(s) from before a format. Get them with:  "
+                      "%s decode --leftovers old.csv %s" % (len(img.leftovers), me, stem + ".bin"))
+    elif image is not None:
+        print("This tool does not know record layout %s; the image is saved undecoded." % info.get("layout"))
+    shown = _int(info.get("records"))
+    if csv_blk is not None and shown is not None and shown > len(csv_blk.rows):
+        print("The gauge holds %d records but its dump reached only %d: the history is broken by a "
+              "damaged record.%s" % (shown, len(csv_blk.rows),
+                                     "" if image is None else " The chip image has the rest."))
+    if rows_text is not None:
+        print()
+        print("\n".join(summarise(load_rows(rows_text), args.last)))
+
+    wanted = (1 if args.csv else 0) + (1 if args.raw and dialect != "legacy" else 0)
+    got = (1 if csv_blk is not None else 0) + (1 if image is not None else 0)
+    if got == 0:
+        print("\nNothing usable came out. What the gauge sent is saved; try again.", file=sys.stderr)
+        return 1
+    if got < wanted or failure:
+        print("\nOnly part of it came out intact (see above). Try again for the rest.", file=sys.stderr)
+        return 2
+    return 0
+
+
+# --- files -------------------------------------------------------------------------
+
+def read_file(path):
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError as e:
+        raise Problem("cannot read %s: %s" % (path, e.strerror))
+
+
+def parse_capture(data):
+    parser = CaptureParser()
+    parser.feed(data)
+    parser.finish()
+    return parser
+
+
+def rows_from_file(path):
+    """(csv text, lines of commentary) from a .bin image, a .csv or a capture."""
+    data = read_file(path)
+    if len(data) == CHIP_SIZE and not data.lstrip().startswith((b"seq,", b"#")):
+        img = Image(data)
+        return img.csv(), img.report()
+    text = data.decode("utf-8", "replace").lstrip("\ufeff")
+    if text.lstrip().startswith("seq,"):
+        return text, []
+    parser = parse_capture(data)
+    notes = []
+    if "grabbed" in parser.host:
+        notes.append("captured %s" % parser.host["grabbed"])
+    blk = parser.best_csv()
+    if blk is not None:
+        notes.append("log: %d rows, %s" % (len(blk.rows), blk.verdict()[1]))
+        return csv_text(blk), notes
+    image, how = parser.best_image()
+    if image is not None:
+        img = Image(image)
+        notes.append("no intact CSV in this capture; decoding its chip image (%s)" % how)
+        return img.csv(), notes + img.report()
+    raise Problem("no intact log in %s%s" % (path, _why_not(parser)))
+
+
+def _why_not(parser):
+    reasons = ["log dump: " + b.verdict()[1] for b in parser.csv_blocks]
+    reasons += ["chip image dump: " + b.verdict()[1] for b in parser.raw_blocks]
+    return ": " + "; ".join(reasons) if reasons else " - nothing in it looks like a dump"
+
+
+def cmd_show(args):
+    text, notes = rows_from_file(args.file)
+    rows = load_rows(text)
+    if args.session is not None:
+        rows = [r for r in rows if r.session == args.session]
+    print("\n".join(notes + ([""] if notes else []) + summarise(rows, args.last)))
+    return 0
+
+
+def cmd_decode(args):
+    img = Image(read_file(args.image))
+    out = args.out or os.path.splitext(args.image)[0] + ".csv"
+    write_file(out, img.csv(strict=args.strict).encode("ascii"))
+    print("\n".join(img.report()))
+    print("Wrote %d record(s) to %s%s" % (
+        len(img.records(args.strict)), out,
+        " (strict: only what the gauge's own dump shows)" if args.strict else ""))
+    if args.leftovers:
+        write_file(args.leftovers, img.csv(records=img.leftovers).encode("ascii"))
+        print("Wrote %d leftover record(s) to %s, in the order of their old numbers"
+              % (len(img.leftovers), args.leftovers))
+    return 0
+
+
+def cmd_parse(args):
+    data = read_file(args.capture)
+    parser = parse_capture(data)
+    stem = os.path.join(args.out or os.path.dirname(os.path.abspath(args.capture)),
+                        os.path.splitext(os.path.basename(args.capture))[0])
+    wrote = 0
+    for n, blk in enumerate(parser.csv_blocks, 1):
+        print("log dump %d: %d rows - %s" % (n, len(blk.rows), blk.verdict()[1]))
+    blk = parser.best_csv()
+    if blk is not None:
+        print("  -> %s%s" % (write_file(stem + ".csv", csv_text(blk).encode("ascii", "replace")),
+                             "   NOT VERIFIED (old firmware, no checksum)" if blk.legacy else ""))
+        wrote += 1
+    for n, raw in enumerate(parser.raw_blocks, 1):
+        print("chip image dump %d: %d good lines, %d damaged - %s" % (
+            n, len(raw.lines), raw.bad, raw.verdict()[1]))
+    image, how = parser.best_image()
+    if image is not None:
+        print("  -> %s%s" % (write_file(stem + ".bin", image),
+                             "" if how == "verified" else
+                             "   put together line by line (each has its own checksum): "
+                             "no dump in this file is clean from BEGIN to END"))
+        wrote += 1
+    if not wrote:
+        raise Problem("nothing intact in %s%s" % (args.capture, _why_not(parser)))
+    return 0
+
+
+def cmd_ports(args):
+    ports = candidate_ports()
+    if not ports:
+        print("no USB serial ports here (is the gauge powered and plugged in?)")
+    for path, usb in ports:
+        what = "USB id unknown" if usb is None else "%04X:%04X%s" % (
+            usb[0], usb[1], "  Teensy - the gauge, most likely" if usb[0] == TEENSY_VENDOR else "")
+        print("%-28s %s" % (path, what))
+    return 0
+
+
+def cmd_serve(args):
+    import functools
+    import http.server
+    root = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "docs", "blackbox")
+    if not os.path.isfile(os.path.join(root, "index.html")):
+        raise Problem("the web page is not where it should be (%s)" % root)
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=root)
+    try:
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), handler)
+    except OSError as e:
+        raise Problem("cannot listen on port %d: %s" % (args.port, e.strerror))
+    print("Open http://localhost:%d/ in Chrome or Edge. Ctrl-C stops this." % args.port)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Pull, check and read the gauge's FRAM black box (docs/FRAM_BLACKBOX.md).")
+    sub = ap.add_subparsers(dest="cmd", metavar="command")
+
+    p = sub.add_parser("grab", help="take the log and the chip image from the gauge")
+    p.add_argument("-p", "--port", help="serial port (default: find it)")
+    p.add_argument("-o", "--out", default=".", help="directory for the files (default: here)")
+    p.add_argument("--name", help="file name stem (default: blackbox-DATE-TIME)")
+    p.add_argument("--no-csv", dest="csv", action="store_false", help="skip the CSV dump")
+    p.add_argument("--no-raw", dest="raw", action="store_false", help="skip the chip image")
+    p.add_argument("--no-fuel", dest="fuel", action="store_false", help="do not ask for the fuel slots")
+    p.add_argument("--attempts", type=int, default=3, help="tries per dump (default 3)")
+    p.add_argument("--last", type=int, default=12, help="records in the 'last moments' table")
+    p.add_argument("-q", "--quiet", action="store_true", help="no progress display")
+    p.set_defaults(fn=cmd_grab)
+
+    p = sub.add_parser("show", help="summarise a .csv, a .txt capture or a .bin image")
+    p.add_argument("file")
+    p.add_argument("--last", type=int, default=12, help="records in the 'last moments' table")
+    p.add_argument("--session", type=int, help="only this session")
+    p.set_defaults(fn=cmd_show)
+
+    p = sub.add_parser("decode", help="chip image -> CSV, with everything recoverable")
+    p.add_argument("image")
+    p.add_argument("-o", "--out", help="CSV to write (default: next to the image)")
+    p.add_argument("--strict", action="store_true", help="only what the gauge's own dump shows")
+    p.add_argument("--leftovers", metavar="FILE", help="also write pre-format leftovers to FILE")
+    p.set_defaults(fn=cmd_decode)
+
+    p = sub.add_parser("parse", help="a terminal's session log -> .csv and .bin")
+    p.add_argument("capture")
+    p.add_argument("-o", "--out", help="directory for the files (default: next to the capture)")
+    p.set_defaults(fn=cmd_parse)
+
+    p = sub.add_parser("ports", help="list candidate serial ports")
+    p.set_defaults(fn=cmd_ports)
+
+    p = sub.add_parser("serve", help="serve the web page on http://localhost")
+    p.add_argument("--port", type=int, default=8000)
+    p.set_defaults(fn=cmd_serve)
+
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        ap.print_help()
+        return 1
+    try:
+        return args.fn(args)
+    except Problem as e:
+        print("blackbox: %s" % e, file=sys.stderr)
+        return 1
+    except BrokenPipeError:
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

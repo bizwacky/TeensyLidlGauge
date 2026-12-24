@@ -19,10 +19,14 @@
 // Fault injection for tests:
 //   failNext         that many following transfers end in an error (a NACK),
 //                    as a chip that has stopped answering would.
-//   tearNextWriteAt  the next write stores only that many data bytes and the
-//                    power is then "gone": every later write is thrown away.
-//                    F-RAM commits each byte as it is clocked in, so this is
-//                    exactly what a kill switch mid-record leaves behind.
+//   tearNextWriteAt  the next write that starts inside [tearLo, tearHi)
+//                    stores only that many data bytes and the power is then
+//                    "gone": every later write is thrown away. F-RAM commits
+//                    each byte as it is clocked in, so this is exactly what
+//                    a kill switch mid-record leaves behind. The address
+//                    window picks WHICH write dies: a log record, the log
+//                    pointer or a fuel slot (they follow each other within
+//                    one second).
 // ---------------------------------------------------------------------------
 
 #pragma once
@@ -41,6 +45,8 @@ public:
     uint32_t counter    = 0;     // the chip's 17-bit address counter
     uint32_t failNext   = 0;     // fault injection: fail this many transfers
     uint32_t tearNextWriteAt = NO_TEAR; // fault injection: see above
+    uint32_t tearLo     = 0;     // ...only a write starting in [tearLo, tearHi)
+    uint32_t tearHi     = CHIP_BYTES;
     bool     powerDead  = false; // a torn write happened: nothing more is stored
     uint32_t transfers  = 0;     // completed transfers (either direction)
     uint32_t bytesRead  = 0;
@@ -63,7 +69,7 @@ public:
             return;
         counter = ((uint32_t)(address & 1) << 16) | ((uint32_t)buffer[0] << 8) | buffer[1];
         size_t stored = n - 2;
-        if (stored > 0 && tearNextWriteAt != NO_TEAR)
+        if (stored > 0 && tearNextWriteAt != NO_TEAR && counter >= tearLo && counter < tearHi)
             {
             if (stored > tearNextWriteAt) stored = tearNextWriteAt;
             tearNextWriteAt = NO_TEAR;
