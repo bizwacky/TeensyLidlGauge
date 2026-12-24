@@ -152,30 +152,315 @@ written. Each raises a yellow or red alarm, so the 1 s cadence is already
 running when it lands. If several happen inside one second the worst one is
 kept: this is a backup log, not a sequence-of-events recorder.
 
-## Reading it: the serial console
+## Getting the log out
 
-Open the monitor (`pio device monitor`, 115200) and press a key:
+Everything comes out of the gauge's USB-C socket as text, over the Teensy's
+USB serial port. Three ways to take it, all speaking the same console
+(described further down):
 
-* `l` - dump the log as **CSV**, oldest record first (decoded units +
-  alarm names). Runs chunked through the superloop so the gauge keeps
-  working during the few-second dump; new records pause, fuel saves continue.
-  Any key aborts. Copy the output into a `.csv` file and open it in any
-  spreadsheet; the `session` column splits runs, the `time` column (RTC)
-  aligns rows with the ECU's own log, and `ecu_err` shows any warning code
-  rusEFI was raising. `pdm_event` reads like `PDME:PUMP:TRP`. The PDM alarm
-  rows have no fixed text, so the `alarms` column prints them as whatever
-  they say at dump time, or a placeholder such as `(ENGINE)`; `pdm_event`
-  is the record of which load it was.
-* `f` - show all 16 fuel slots (the persistence machinery, visible).
-* `X` then `Y` (within 5 s) - **format**: erases the fuel record and
-  restarts the log numbering. For bench use; a layout-version bump formats
-  automatically.
-* anything else - help.
+| | needs | use it for |
+|---|---|---|
+| **The web page** - `docs/blackbox/` | Chrome or Edge on a Mac or PC, or Chrome on an Android phone | trackside: one button grabs the log, checks it, shows it and saves it |
+| **`tools/blackbox.py`** | Python 3 on macOS or Linux, nothing to install | the laptop: grab, decode a chip image, summarise, convert |
+| **Any serial terminal** | `pio device monitor`, `screen`, a USB terminal app on a phone | when nothing else is to hand - log the session to a file, feed it to `blackbox.py parse` later |
+
+**None of this has been run against the real gauge, a real Mac or a real
+phone yet.** The firmware side and both tools are tested against the
+*virtual gauge* (`tools/sim`: this firmware's own logger and console built
+for a laptop, see the end of this page). First time on hardware, do it on
+the bench, not at a crash.
+
+### Before you plug in
+
+* **The gauge needs 12 V. USB cannot power it.** On this board the USB
+  socket's 5 V goes to the Teensy's USB input and nowhere else; the 3.3 V
+  rail is made from the 12 V feed. A phone or laptop on its own gets no
+  answer from a dead car. No 12 V on the car: feed J2 pin 26 (+12 V) and
+  pin 5, 8 or 13 (GND) from a jump pack, a bench supply or a spare
+  battery. The regulator wants 6.5 V or more; give it 9-16 V.
+* **A USB-A port at the far end is the safe cable.** With the Adafruit 6153
+  panel-mount lead, each CC line has *two* 5.1 kΩ pull-downs - one inside
+  the lead (Adafruit's product page says so), one on the board (R24, R25) -
+  2.55 kΩ together. USB-C defines 5.1 kΩ there for a device (4.08 kΩ at the
+  least) and about 1 kΩ for the electronics in a cable; 2.55 kΩ is neither,
+  and it lands in the band where the standard leaves it to each host where
+  to draw the line. Over a USB-C-to-C cable a given phone or laptop may
+  therefore decide nothing is attached and never switch the port on.
+  A USB-A port and an A-to-C cable take CC out of the picture: a phone or a
+  USB-C-only MacBook gets its USB-A port from a USB-C "OTG" adapter or a
+  hub. The proper fix is to leave R24 and R25 off the board when that lead
+  is used. Or try your own phone and cable once, on the bench - if the port
+  shows up, it works.
+* **Every powered minute can cost history.** The ring holds the last 3251
+  records. A stopped engine does not stop the recorder if a yellow or red
+  alarm is still up - FUEL LOW, DIALFAIL, a tripped PDM output - and it
+  then writes one record a second over the oldest ones: 54 minutes and the
+  ring has gone right round. So after an incident: power the gauge down,
+  and power it up again only to take the dump. A dump itself is safe: the
+  recorder waits while one runs.
+
+### The web page (Mac, PC, Android phone)
+
+`docs/blackbox/index.html` is one self-contained page. Plug the gauge in,
+press **Connect**, pick the gauge, press **Grab**. It takes the CSV and the
+chip image, checks both against the gauge's checksums, shows the sessions,
+alarms, PDM events and the last moments before the log stops, draws the
+traces, and saves three files:
+
+| file | what it is |
+|---|---|
+| `blackbox-YYYYMMDD-HHMMSS.txt` | the capture: everything the gauge said, as it said it. Keep this one - the other two can be remade from it |
+| `...csv` | the log, ready for a spreadsheet |
+| `...bin` | the chip image, 131072 bytes, for `blackbox.py decode` |
+
+It can also open a capture or CSV saved earlier, so the phone that took the
+dump can show it again later with no gauge attached.
+
+Where it runs:
+
+* **Mac / PC:** Chrome or Edge (it uses Web Serial; Safari has neither that
+  nor WebUSB). Open the file straight from the checkout, or serve it:
+  `python3 tools/blackbox.py serve` and browse to the address it prints.
+* **Android:** Chrome. The page talks to the gauge over WebUSB there, which
+  needs nothing but the phone's ordinary USB host support; keep Chrome up
+  to date (from version 140 it takes the port over from the phone's own
+  serial driver by itself). From Chrome 148 on Android 17, Web Serial works
+  for wired ports too, and the page offers both.
+* **iPhone / iPad:** no. No browser there offers either interface.
+
+A phone needs the page from an **https** address - browsers only hand USB
+to pages they got securely. The simplest host is this repository's own
+GitHub Pages: Settings -> Pages -> Deploy from a branch -> `main`, `/docs`.
+The page is then at `https://<owner>.github.io/<repo>/blackbox/`. Open it
+once with a signal and it keeps working without one (it stores itself for
+offline use; "Add to Home screen" puts it one tap away).
+
+### The command line (macOS, Linux)
+
+```
+python3 tools/blackbox.py grab            # find the gauge, take CSV + image, check, save, summarise
+python3 tools/blackbox.py show FILE       # summarise a .csv, .txt capture or .bin image
+python3 tools/blackbox.py decode IMG.bin  # chip image -> CSV, including what the gauge's own dump cannot reach
+python3 tools/blackbox.py parse CAP.txt   # a terminal's session log -> .csv and .bin
+python3 tools/blackbox.py ports           # list the USB serial ports and say which is a Teensy
+python3 tools/blackbox.py serve           # serve the web page on http://localhost:8000
+```
+
+`grab` writes the same three files as the web page into the current
+directory (`-o DIR` to put them elsewhere, `-p PORT` to name the port). It
+asks again by itself if a dump arrives damaged, keeps whatever did arrive
+if the cable comes out half way, and works with a gauge still on the
+previous firmware too - without the checksums, and it says so. Standard
+library only: it runs on the `python3` that comes with Apple's command
+line tools.
+
+`decode` is the forensic one. The gauge's own CSV stops at the first record
+it cannot read; the image keeps everything, and `decode` recovers what is
+recoverable:
+
+* records on the far side of a damaged one;
+* **the record that was being written when the power went.** The gauge
+  writes a record and then the pointer that makes it count. Cut the power
+  between the two and the record is on the chip but not in the gauge's own
+  dump - and the next record the gauge logs goes on top of it;
+* with `--leftovers FILE`, records from before a format (a format restarts
+  the numbering but does not wipe the ring; they last until new records
+  overwrite them, oldest slot first).
+
+It says exactly what it found and what it could not use.
+
+### Any serial terminal
+
+Open the port (the speed setting does not matter), turn on the terminal's
+log-to-file, press `l`, wait for `log: dump done`, press `r`, wait for
+`raw: dump done`. Then `python3 tools/blackbox.py parse that-log.txt`
+checks it and writes the `.csv` and `.bin`. A capture with a hole in it
+fails the check instead of passing for a log.
+
+* Mac: `pio device monitor`, or `screen /dev/cu.usbmodem*`.
+* Android: a USB terminal app that handles CDC serial devices and can log
+  to a file, e.g. "Serial USB Terminal" (its driver library lists the
+  Teensy). Turn per-line timestamps off, or leave them at the start of the
+  line - `parse` copes with that, not with lines broken in two.
+* Linux: a terminal program, never `cat /dev/ttyACM0`. See the box.
+
+Two things never to do:
+
+* **Do not set the port to 134 baud.** The Teensy takes that as the request
+  to reboot into its bootloader.
+* **On a gauge with firmware from before this console, do not read the
+  port on Linux with anything that leaves it in its default mode** (`cat`,
+  `tail`, a bare `open()`). Linux opens a serial port with echo on: the
+  kernel sends the gauge's own text back to it as keystrokes, the old
+  console answered every one, and its help text spells out the format
+  keys - the chip formats itself within seconds. (Terminal programs and
+  both tools here switch echo off. macOS opens serial ports without echo,
+  and Android apps do not go through a tty at all.) This firmware ignores
+  bytes that arrive in a burst, which is what echo is - see "The serial
+  console". If it has happened: stop, take the image (`r`), and
+  `blackbox.py decode --leftovers` gets back what has not been overwritten.
+
+### After a crash or a failure
+
+1. **Power the gauge down** and leave it off until you are ready (see
+   above). Above all, do not run the engine again first.
+2. **Do not reflash first.** Firmware with a different record layout
+   reformats the chip at boot. The old records are still on the chip (the
+   ring is not wiped) but that firmware's `l` no longer shows them.
+3. Power the gauge, plug in, **grab straight away** - the image as well as
+   the CSV. Web page or `blackbox.py grab`; a terminal if that is all you
+   have.
+4. Look at the summary before you unplug: the last session should end at
+   the time of the incident. Note the date and the gauge-vs-phone clock
+   difference it reports - records carry a time of day, not a date.
+5. **Keep the `.txt` and the `.bin`.** Copy them somewhere else.
+
+### If the gauge will not run
+
+The log is in U8 (FM24V10, SOIC-8) and survives without power. If the
+board is beyond booting, read the chip with any 3.3 V I2C master: device
+address 0x50 holds the first 64 KB and 0x51 the second, each with a
+two-byte address and plain sequential reads. Save the 131072 bytes, lower
+half first, and give the file to `blackbox.py decode`. Moving the chip to a
+working gauge and pressing `r` works as well - but that gauge will mount
+the chip and may start recording onto it, so dump it at once.
+
+## The serial console
+
+One-character commands.
+
+| key | does |
+|---|---|
+| `i` | one status line for programs: `#BBX INFO ...` |
+| `l` | the log as **CSV**, oldest record first |
+| `r` | the **whole chip, raw**, as hex lines |
+| `f` | the 16 fuel slots (the persistence machinery, visible) |
+| any key during a dump | abort it (`q` by convention; `q` with nothing running does nothing) |
+| `X`, then `Y` within 5 s | **format**: erases the fuel record and restarts the log numbering. Any other key in between calls it off. For bench use; a layout-version bump formats automatically |
+| anything else | help |
+
+**A key only counts if it comes alone**: no other byte within 50 ms before
+or after it. CR and LF do not count as bytes for this, so a terminal that
+sends whole lines works (`l`, Enter). Type at human speed and you will
+never notice; a program must leave 100 ms or more between the keys it
+sends. Anything that arrives in a burst is dropped whole - that is what
+keeps a port left in echo mode (see above), a modem prober or a pasted
+paragraph from typing commands.
+
+Both dumps run a few records per superloop pass, so the gauge keeps working
+while they run. New black-box records wait until the dump ends; fuel saves
+continue. The dump only sends as fast as the other end takes the data, and
+gives up on a reader that takes nothing for 5 s.
+
+### The CSV
+
+One row per record. Every cell is either a plain number, a time, empty, or
+text that cannot be mistaken for a number - it imports into a spreadsheet
+as it stands.
+
+| column | meaning |
+|---|---|
+| `seq` | record number, counts up for ever (a format restarts it) |
+| `session` | run number: goes up by one on each power-up that logs (0-255, then round again) |
+| `time` | gauge clock, `HH:MM:SS`; empty if the clock was not set. Lines this log up with the ECU's own |
+| `ecu_err` | rusEFI's last warning/error code |
+| `rpm`, `oil_psi`, `oil_C`, `clt_C`, `map_kPa`, `tps` | as named (`tps` in %) |
+| `lambda`, `lambda_tgt` | measured and target lambda; `0.00` = no reading |
+| `batt_V` | system voltage as the ECU measures it |
+| `inj_duty` | injector duty, % |
+| `fuel_sender`, `fuel_calc` | tank level from the sender, and as calculated, % |
+| `pack_A`, `cell_min_V`, `batt_C` | BMS: pack current (+ = discharge), lowest cell, hottest cell |
+| `pdme_C`, `pdml_C`, `pdme_A`, `pdml_A` | each PDM's board temperature and total current; empty = that box was not reporting |
+| `pdm_event`, `event_A` | a PDM output event since the previous record, as `PDME:PUMP:TRP` (box : load : TRP tripped / OPN open load / FLT fault), and its current; empty = none |
+| `roof_sw` | roof switches as a number: 1 = SW1, 2 = SW2, 4 = SW3 ... 32 = SW6, added up |
+| `alarm_hex` | the 40-bit alarm mask, `0x` and ten hex digits; bit n = alarm n of the catalogue in `vehicle_data.h` |
+| `alarms` | the same as names joined by `+`. Several names occur twice in the catalogue, once red and once yellow (OIL LOW, CLT HOT ...) - the mask tells them apart. The PDM rows have no fixed text, so they print as their class - `(ENGINE)`, `(FAN)`, `(VISION)`, `(BODY)`, `(PDM)HOT`, `(PDM)CAN`; `pdm_event` says which load it was |
+
+### Wire format, for tool writers
+
+Lines a program needs start with `#BBX`. Everything else (`log: ...`,
+`raw: ...`, the 1 Hz debug block, boot messages) is for people and may
+appear between blocks at any time. Payload lines end in a bare LF.
+
+```
+i   ->  #BBX INFO proto=1 layout=4 recsize=40 capacity=3251 chip=131072 present=1 mounted=1
+        records=61 nextseq=62 nextidx=61 session=3 logging=0 rtc=09:05:32 uptime=3      (one line)
+
+l   ->  log: scanning ring (send 'q' to abort)...
+        log: 61 readable records, oldest first:
+        #BBX CSV BEGIN rows=61
+        seq,session,time,...                                  header   } payload
+        1,1,14:20:03,0,2452,...                               61 rows  }
+        #BBX CSV END rows=61 crc32=9559202D status=ok
+        log: dump done
+
+r   ->  raw: the whole chip as hex, 4096 lines (send 'q' to abort)
+        #BBX RAW BEGIN size=131072 line=32
+        00000:<64 hex digits>:<CCCC>                          4096 lines, in address order
+        #BBX RAW END lines=4096 crc32=559CDB89 status=ok
+        raw: dump done
+```
+
+* `INFO`: `proto` is this format's version. `records` is how many records
+  the ring holds by the gauge's count; the CSV can have fewer rows when the
+  history is broken by a damaged record - the image then has the rest.
+  `session` is the number this power-up's records carry. `rtc` is the
+  gauge's clock now, or `unset`. `uptime` is in seconds. Firmware older
+  than this format answers `i` with its help text (`FRAM console: ...`).
+* `status` is `ok`, `aborted` (a key was pressed), `read-error` (the chip
+  did not answer) or `stalled` (the reader took nothing for 5 s; this END
+  line arrives when it starts reading again). **A capture is good only if
+  status is `ok`, the count matches BEGIN and the CRC matches.** Otherwise
+  throw it away and ask again.
+* CSV `crc32`: CRC-32 as zlib computes it, over every payload byte - the
+  header line and each row, each with its LF.
+* RAW line: five hex digits of chip address, the 32 bytes at that address,
+  then CRC-16/CCITT-FALSE (the same CRC the records use) over the three
+  address bytes, most significant first, followed by the 32 data bytes.
+  Each line vouches for itself, so good lines from two bad captures can be
+  put together. RAW `crc32`: CRC-32 over the chip bytes themselves, in
+  order.
+* The gauge prints nothing of its own between BEGIN and END, but a reader
+  should still skip any line there that does not match the payload shape,
+  and look for `#BBX` anywhere in a line: the first thing a newly opened
+  port delivers can be the cut-off tail of something old.
+* **Keys: one at a time, 100 ms or more apart** (the rule above), and none
+  while a dump runs unless to abort it. Never `X` or `Y`.
+* An empty log is a CSV block like any other: `rows=0`, the header line,
+  `crc32=6E2E7251`.
+
+Firmware before this format (no `i`, no `r`): `l` prints
+`log: N readable records, oldest first:`, the header, the rows and
+`log: dump done` (for an empty log just `log: empty - nothing to dump`),
+with the 1 Hz debug lines mixed in between rows and no check on any of it.
+Its `time` is `--:--:--` when unset, `roof_sw` is two hex digits and
+`alarm_hex` ten hex digits without the prefix. Both tools read it.
 
 The 1 Hz `[FRAM]` debug line shows health at a glance:
 `REC`/`idle` (gating verdict), `log 123/3251` (records in ring), `s2`
 (session), `w=`/`err=`/`drop=` (write/error/queue-drop counters - the
 latter two should sit at 0 forever).
+
+## Testing without a gauge
+
+`tools/sim` builds this firmware's own `fram_log.cpp` and `fram.cpp` for
+the laptop, against a modelled FM24V10 and USB port ("virtual gauge"). It
+writes real chip images - drive ten minutes, raise an alarm, cut the power
+in the middle of a record - and it can stand in for the gauge on a serial
+port, which is how the tools are tested:
+
+```
+tools/sim/build.sh                                  # needs a C++17 compiler
+tools/sim/build/sim --save car.bin clock:14:20:00 drive:600 alarm:30
+tools/sim/build/sim --image car.bin key:l pump:3000 # what the gauge would print
+python3 tools/tests/run_tests.py                    # the whole suite
+```
+
+The suite checks the tables `blackbox.py` copies against the firmware
+source, the decoder against the firmware's own CSV, torn and damaged
+chips, damaged captures, whole grabs over a pseudo-terminal with faults
+put on the wire, the echo case on a real tty, and the web page in a
+headless browser with a virtual gauge behind a fake USB port.
 
 ## Bench checklist
 
@@ -189,4 +474,6 @@ latter two should sit at 0 forever).
    than one second's burn.
 4. Fake an alarm (unplug the sender -> FUEL LOW after its persistence
    delay) and watch the `[FRAM]` line flip to `REC` at 1 s cadence.
-5. `l`, paste the CSV somewhere, admire.
+5. `python3 tools/blackbox.py grab` - it should report both dumps verified
+   and show the session you just made. Then the same from the phone, over
+   the cable you mean to carry.
