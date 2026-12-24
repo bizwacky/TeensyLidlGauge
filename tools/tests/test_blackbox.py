@@ -1024,6 +1024,201 @@ class Captures(SimCase):
                 len(oil_low), oil_low[0][0], oil_low[0][2], oil_low[-1][0], oil_low[-1][2]), text)
 
 
+# --- what 'show' says of a log: the second review's findings -----------------------------------
+
+class Reading(SimCase):
+    FMT = ["key:X", "pump:300", "key:Y", "pump:500"]
+
+    def rows_of(self, image):
+        return blackbox.load_rows(blackbox.Image(read(image)).csv())
+
+    def write(self, name, data):
+        with open(self.path(name), "wb") as f:
+            f.write(data)
+        return self.path(name)
+
+    def test_readings_after_the_engine_computer_goes_quiet_are_not_a_turning_engine(self):
+        # The gauge logs ecu.rpm as it stands: with the computer off the bus every record
+        # repeats the last values received. NO CAN takes 3 s to come up.
+        lost = self.make("lost.bin", "clock:14:00:00", "drive:20", "lost:60")
+        rows = self.rows_of(lost)
+        blind = next(i for i, r in enumerate(rows) if "NO CAN" in r.alarms)
+        ecu = lambda r: [r.cells[c] for c in blackbox.ECU_CELLS]
+        live = blind
+        while live > 0 and ecu(rows[live - 1]) == ecu(rows[blind]):
+            live -= 1
+        self.assertGreater(blind - live, 1)                 # a repeat before the alarm came up
+        self.assertGreater(rows[-1].num("rpm"), 0)          # ... and the rpm stays frozen to the end
+        self.assertEqual(blackbox.stale_rows(rows), {id(r) for r in rows[live + 1:]})
+        out, _ = self.tool("show", lost)
+        self.assertIn("The last record that shows the engine turning is #%d at %s, session 1. Right after "
+                      "it the gauge lost the engine computer (NO CAN" % (rows[live].seq, rows[live].time), out)
+        self.assertIn("the log does not say when the engine stopped", out)
+        self.assertEqual(out.count("<- repeats the last engine readings received (NO CAN follows)"),
+                         blind - live - 1)
+        self.assertNotIn("stops with the engine turning", out)
+        self.assertNotIn("with the engine stopped", out)
+        # a drive that just ends is still a log that stops with the engine turning
+        out, _ = self.tool("show", self.car())
+        self.assertIn("The log stops with the engine turning", out)
+        self.assertNotIn("repeats the last engine readings", out)
+        self.assertNotIn("NO CAN", out)
+        # ... and a log that is nothing but frozen readings does not have a turning engine in it
+        text = "\n".join(blackbox.summarise(rows[blind:]))
+        self.assertIn("No record in this log shows the engine turning while the engine computer was on "
+                      "line", text)
+        self.assertIn("no record shows the engine turning with the engine computer on line", text)
+
+    def test_show_says_when_a_chip_image_dump_did_not_come_through(self):
+        capture = self.dump(self.car())
+        raw = capture.index(b"#BBX RAW BEGIN")
+        out, _ = self.tool("show", self.write("cut.txt", capture[:raw + 40000]))
+        self.assertIn("chip image: none came through (dump 1: ", out)
+        self.assertIn("The image is the only place a record written as the power went can be read from", out)
+        out, _ = self.tool("show", self.write("log.txt", capture[:capture.index(b"raw: the whole chip")]))
+        self.assertNotIn("chip image", out)                 # no image was asked for: nothing to say
+        out, _ = self.tool("show", self.write("whole.txt", capture))
+        self.assertIn("chip image: " + blackbox.IMAGE_HOW["verified"], out)
+
+    def test_show_session_does_not_count_what_it_left_out_as_gaps(self):
+        # One number, two power-ups: it wraps after 255. Clock unset, so only the numbers speak.
+        line = blackbox.Image(read(self.car())).csv().splitlines()
+        sessions = [1, 1] + list(range(2, 256)) + [0] + [1, 1]
+        body = []
+        for n, session in enumerate(sessions, 1):
+            cells = line[1].split(",")
+            cells[0], cells[1], cells[2] = str(n), str(session), ""
+            body.append(",".join(cells))
+        path = self.write("wrapped.csv", ("\n".join([line[0]] + body) + "\n").encode())
+        out, _ = self.tool("show", path, "--session", "1")
+        self.assertIn("4 records, #1 to #259, in 2 session(s)", out)
+        self.assertNotIn("gap", out)
+        out, _ = self.tool("show", path)
+        self.assertIn("259 records, #1 to #259, in 257 session(s)", out)
+        self.assertNotIn("gap", out)
+        _, err = self.tool("show", path, "--session", "300", expect=1)
+        self.assertIn("no session 300 in this log", err)
+        # a real hole inside a session that is shown is still a gap
+        path = self.write("hole.csv", ("\n".join([line[0]] + body[:-2] + body[-1:]) + "\n").encode())
+        out, _ = self.tool("show", path, "--session", "0")
+        self.assertNotIn("gap", out)
+        body[1] = body[1].replace("2,1,", "2,7,", 1)        # (not a stray: nothing proves where it belongs)
+        path = self.write("hole.csv", ("\n".join([line[0], body[0]] + body[2:]) + "\n").encode())
+        out, _ = self.tool("show", path, "--session", "1")
+        self.assertIn("3 records, #1 to #259, in 2 session(s)", out)
+        self.assertNotIn("gap", out)                        # #2 is missing between two sessions, not inside one
+        rows = [line[0]] + [",".join([str(n), "4", ""] + line[1].split(",")[3:]) for n in (1, 2, 4, 5)]
+        out, _ = self.tool("show", self.write("hole.csv", ("\n".join(rows) + "\n").encode()), "--session", "4")
+        self.assertIn("4 records, #1 to #5, in 1 session(s) - with 1 gap(s) in the numbering", out)
+
+    def test_parse_does_not_write_over_a_file_that_holds_something_else(self):
+        cap = self.write("cap.txt", self.dump(self.car()))
+        self.tool("parse", cap)
+        kept_csv, kept_bin = read(self.path("cap.csv")), read(self.path("cap.bin"))
+        self.tool("parse", cap)                             # the same again: fine
+        with open(self.path("cap.csv"), "ab") as f:
+            f.write(b"my notes\n")
+        mine = read(self.path("cap.csv"))
+        os.remove(self.path("cap.bin"))
+        _, err = self.tool("parse", cap, expect=1)
+        self.assertIn("cap.csv is already there and holds something else", err)
+        self.assertEqual(read(self.path("cap.csv")), mine)
+        self.assertFalse(os.path.exists(self.path("cap.bin")))      # nothing at all was written
+        self.tool("parse", cap, "-o", self.path("elsewhere"))
+        self.assertEqual(read(self.path("elsewhere", "cap.csv")), kept_csv)
+        self.assertEqual(read(self.path("elsewhere", "cap.bin")), kept_bin)
+
+    def test_two_captures_in_one_file_keep_their_own_lines(self):
+        monday = self.make("mon.bin", "clock:12:00:00", "alarm:22")
+        saturday = self.make("sat.bin", "clock:15:00:00", "drive:60", "alarm:10", image=monday)
+
+        def host(day, gauge, device, gap):
+            return ("#HOST tool=test version=0\n#HOST grabbed=2026-12-%sT12:01:00+00:00 transport=serial\n"
+                    "#HOST gauge_clock=%s host_clock=%s gauge_minus_host_s=%d\n"
+                    % (day, gauge, device, gap)).encode()
+        a = host("21", "12:00:40", "12:01:00", -20) + self.dump(monday, "clock:12:00:40")
+        b = host("26", "15:02:10", "15:05:00", -170) + self.dump(saturday, "clock:15:02:10")
+        out, _ = self.tool("show", self.write("both.txt", a + b))
+        self.assertIn("captured 2026-12-26T12:01:00+00:00", out)
+        self.assertIn("gauge clock 15:02:10, the device that took the capture 15:05:00: the gauge is "
+                      "2 min 50 s behind", out)
+        self.assertNotIn("2026-12-21", out)
+        self.assertNotIn("NOTE", out)
+        # the newer grab failed: Monday's log, with Monday's lines - and the tool says it is not the last
+        text = b.decode("latin-1")
+        hurt = bytearray(b)
+        hurt[text.index(",", text.index("#BBX CSV BEGIN") + 400) + 1] ^= 0x01
+        out, _ = self.tool("show", self.write("both.txt", a + bytes(hurt)[:text.index("#BBX RAW BEGIN") + 30000]))
+        self.assertIn("captured 2026-12-21T12:01:00+00:00", out)
+        self.assertIn("gauge clock 12:00:40, the device that took the capture 12:01:00: the gauge is "
+                      "20 s behind", out)
+        self.assertNotIn("2026-12-26", out)
+        self.assertIn("NOTE: the last log dump in this file did not come through", out)
+        self.assertIn("NOTE: the last chip image dump in this file did not come through", out)
+        self.assertIn("22 records, #1 to #22, in 1 session(s)", out)
+        # a terminal's log with no host lines at all: the status line used is the one above the dump
+        parser = blackbox.parse_capture(self.dump(monday, "clock:12:00:40") + self.dump(saturday, "clock:15:02:10"))
+        parser.facts_of(parser.csv_blocks[0])
+        self.assertTrue(parser.info["rtc"].startswith("12:00:4"))
+        parser.facts_of(parser.best_csv())
+        self.assertTrue(parser.info["rtc"].startswith("15:02:1"))
+
+    def test_one_power_up_through_the_night_is_one_session(self):
+        # The gauge cannot set its clock: a step back in the time of day is the next day.
+        night = self.make("night.bin", "clock:23:00:00", "alarm:6", "idle:46800", "alarm:6")
+        out, _ = self.tool("show", night)
+        self.assertRegex(out, r"\d+ records, #1 to #\d+, in 1 session\(s\)\n")
+        self.assertRegex(out, r"Session 1: \d+ records, #1 to #\d+, 23:00:01 to 12:00:\d\d \(13 h 00 min\)")
+        self.assertNotIn("cannot have been written", out)
+
+    def test_a_record_left_in_place_by_a_failed_write_is_named(self):
+        # After a format every log starts again at slot 0 with #1. The write of #6 fails
+        # on the bus: its slot keeps the old log's #6, and the gauge's own dump prints it.
+        old = self.make("old.bin", "clock:10:00:00", "alarm:30")
+        new = self.make("new.bin", *(self.FMT + ["clock:16:00:00", "alarm:5", "fail:2", "alarm:5"]), image=old)
+        img = blackbox.Image(read(new))
+        self.assertEqual([r.seq for r in img.history], list(range(1, 11)))
+        self.assertEqual([r.secs // 3600 for r in img.history], [16] * 5 + [10] + [16] * 4)
+        out, _ = self.tool("show", new)
+        self.assertIn("9 records, #1 to #10, in 1 session(s) - and 1 more that cannot belong to it "
+                      "(see the NOTE)", out)
+        self.assertIn("NOTE: record #6 (session 1, 10:00:06) cannot have been written where it stands: #5 "
+                      "before it and #7 after it are from one power-up (session 1, 16:00:05 and 16:00:07)", out)
+        self.assertIn("\n  " + img.history[5].csv() + "\n", out)
+        self.assertIn("Session 1: 9 records, #1 to #10, 16:00:01 to 16:00:10 (9 s)", out)
+        self.assertNotIn("gap", out)
+        # the files keep it - they are the gauge's words - and so does the gauge's own dump
+        self.tool("decode", new, "-o", self.path("new.csv"))
+        self.assertEqual(read(self.path("new.csv")).decode(), img.csv())
+        self.assertEqual(img.csv(), img.csv(strict=True))
+        capture = self.dump(new)
+        self.assertEqual(firmware_csv(capture), img.csv())
+        out, _ = self.tool("show", self.write("new.txt", capture))
+        self.assertIn("NOTE: record #6 (session 1, 10:00:06) cannot have been written where it stands", out)
+        # healthy logs have none: two outings, a full ring, no clock, a night
+        for steps in (None, ["clock:09:00:00", "alarm:3300"], ["clock:unset", "drive:60", "alarm:10"],
+                      ["clock:23:59:50", "alarm:30"]):
+            image = self.car() if steps is None else self.make("ok.bin", *steps)
+            self.assertEqual(blackbox.strays_among(self.rows_of(image)), [])
+
+    def test_old_logs_are_written_with_an_empty_line_between_them(self):
+        a = self.make("a.bin", "clock:08:00:00", "alarm:30")
+        b = self.make("b.bin", *(self.FMT + ["clock:11:00:00", "alarm:20"]), image=a)
+        c = self.make("c.bin", *(self.FMT + ["clock:15:00:00", "alarm:8"]), image=b)
+        self.tool("decode", c, "-o", self.path("new.csv"), "--leftovers", self.path("old.csv"))
+        text = read(self.path("old.csv")).decode()
+        img = blackbox.Image(read(c))
+        self.assertEqual(text, blackbox.CSV_HEADER + "\n" + "\n".join(
+            "".join(r.csv() + "\n" for r in run) for run in img.leftover_runs))
+        self.assertEqual(text.count("\n\n"), 1)
+        rows = blackbox.load_rows(text)
+        self.assertEqual([r.seq for r in rows if r.brk], [21])
+        self.assertEqual([len(run) for run in blackbox.split_sessions(rows)], [12, 10])
+        # without the empty line nothing tells the two apart: the numbers run on
+        joined = blackbox.load_rows(text.replace("\n\n", "\n"))
+        self.assertEqual(len(blackbox.split_sessions(joined)), 1)
+
+
 # --- the grab tool, on a serial port ---------------------------------------------------------
 
 class Grab(SimCase):

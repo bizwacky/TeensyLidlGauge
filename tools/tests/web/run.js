@@ -96,6 +96,8 @@ const RECIPES = {
   // nothing on the chip says which of the two it is (no clock on the old one; or no other old record around)
   doubt: [['clock:unset', 'alarm:30'], FORMAT.concat(['clock:11:00:00', 'alarm:8'])],
   doubtAlone: [['clock:13:00:00', 'alarm:9'], FORMAT.concat(['clock:11:00:00', 'alarm:8'])],
+  // after a format, the write of record #6 fails on the bus: its slot keeps the old log's #6
+  stray: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:16:00:00', 'alarm:5', 'fail:2', 'alarm:5'])],
   // two formats: what the newest log has not overwritten is left over from two older ones
   twoFormats: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:11:00:00', 'alarm:20']), FORMAT.concat(['clock:12:00:00', 'alarm:8'])],
   // the power goes as a record is written: the record is on the chip, the pointer that counts it is not
@@ -1240,6 +1242,47 @@ test('the chip image dumped before the log: a record that was overwritten in bet
   const ours = pythonCsv('image-first', bytes);
   sameBytes((await saved(s, '.csv')).bytes, ours.csv, 'the saved .csv against tools/blackbox.py parse');
   has(ours.said, 'was dumped before the log. It holds a record the log does not: #' + py.tail, 'tools/blackbox.py says the same');
+  eq(s.errors, [], 'script errors');
+});
+
+test('a record left in place by a failed write, and a file of old logs: named and kept apart, as tools/blackbox.py does', async () => {
+  const s = await session(null, {});
+  const tool = (...args) => { const d = require('child_process').spawnSync('python3', [path.join(REPO, 'tools', 'blackbox.py')].concat(args), { cwd: REPO }); if (d.status !== 0) throw new Failure('tools/blackbox.py ' + args.join(' ') + ': ' + d.stderr); return d.stdout.toString(); };
+  // the write of #6 fails on a formatted chip: its slot keeps the old log's #6, and the gauge prints that one
+  const bytes = transcript(image('stray'), ['clock:16:30:00']);
+  let r = await openFile(s, 'stray.txt', bytes);
+  eq([r.level, r.csv, r.image, +r.dumpRows, +r.rows, +r.strays, +r.sessions], ['warn', 'verified', 'verified', 10, 9, 1, 1], 'verdict');
+  const note = 'NOTE: record #6 (session 1, 10:00:06) cannot have been written where it stands: #5 before it and #7 after it are from one power-up (session 1, 16:00:05 and 16:00:07), and it does not come between them.';
+  has(r.verdict, note, 'said in words');
+  has(r.verdict, 'It is left out of what is shown below; the saved files keep it. Its readings: ', 'and what is done with it');
+  const last = await lastRows(s.page);
+  eq(last.rows.map((x) => x.seq).includes('6'), false, 'it is not in the last-moments table');
+  const csv = await saved(s, '.csv');
+  sameBytes(csv.bytes, pythonCsv('stray', bytes).csv, 'the saved .csv against tools/blackbox.py parse');
+  eq(csv.bytes.toString('latin1').trimEnd().split('\n').length, 11, 'the file keeps all ten records');
+  const file = path.join(TMP, 'stray.txt');
+  has(tool('show', file), note, 'tools/blackbox.py show says the same');
+  // a healthy log has none
+  r = await openFile(s, 'multi.txt', (await stockGrab()).txt.bytes);
+  eq([r.level, +r.strays], ['good', 0], 'a healthy log');
+
+  // old logs written out by decode --leftovers: an empty line between them, and each shown apart from the next
+  const old = path.join(TMP, 'old-logs.csv'), py = pythonImage(image('twoFormats'));
+  tool('decode', image('twoFormats'), '-o', path.join(TMP, 'old-logs-new.csv'), '--leftovers', old);
+  const text = fs.readFileSync(old, 'latin1');
+  eq(text.split('\n\n').length, 2, 'the file holds two runs');
+  r = await openFile(s, 'old-logs.csv', Buffer.from(text, 'latin1'));
+  eq([r.level, r.csv, +r.rows, +r.sessions], ['warn', 'unverified', py.leftovers, 2], 'the old logs');
+  has(r.verdict, 'This file holds 2 runs of records with an empty line between them', 'said in words');
+  has(tool('show', old), py.leftovers + ' records, #9 to #30, in 2 session(s)', 'tools/blackbox.py show agrees');
+  // the numbers of one run on into the other: without the empty line nothing tells them apart
+  r = await openFile(s, 'joined.csv', Buffer.from(text.replace('\n\n', '\n'), 'latin1'));
+  eq([+r.rows, +r.sessions], [py.leftovers, 1], 'the same rows with the empty line taken out');
+  // ... and an empty line in a capture means nothing
+  const cap = (await stockGrab()).txt.bytes.toString('latin1');
+  const at = cap.indexOf('\n', cap.indexOf('#BBX CSV BEGIN') + 600) + 1;
+  r = await openFile(s, 'blank-line.txt', Buffer.from(cap.slice(0, at) + '\r\n' + cap.slice(at), 'latin1'));
+  eq(+r.sessions, +(await openFile(s, 'multi.txt', (await stockGrab()).txt.bytes)).sessions, 'an empty line inside a capture');
   eq(s.errors, [], 'script errors');
 });
 

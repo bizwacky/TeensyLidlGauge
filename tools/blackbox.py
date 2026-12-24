@@ -1004,6 +1004,32 @@ def split_sessions(rows):
     return runs
 
 
+def strays_among(rows):
+    """Rows that cannot have been written where they stand: one or two records, in
+    unbroken numbering, between two of the same power-up - with another session number,
+    or a time that does not lie between theirs. The gauge numbers its records and its
+    power-ups in step and cannot set its clock, so a healthy log has no such record.
+    A chip that has been formatted can: every log starts again at slot 0 with #1, so
+    when the write of a record fails on the bus, its slot still holds an older log's
+    record of the same number - and the gauge's own dump prints that one in its place."""
+    def between(a, r, c):
+        return r.session == a.session and (a.secs is None or c.secs is None or (
+            r.secs is not None and (r.secs - a.secs) % 86400 <= (c.secs - a.secs) % 86400))
+
+    found = []
+    for i in range(len(rows) - 2):
+        for g in (2, 3):
+            run = rows[i:i + g + 1]
+            if len(run) <= g or any(y.seq != x.seq + 1 for x, y in zip(run, run[1:])):
+                break
+            a, c = run[0], run[-1]
+            if a.session != c.session or not _follows(a, c):
+                continue
+            found += [r for r in run[1:-1] if not between(a, r, c) and all(r is not f for f in found)]
+            break
+    return found
+
+
 def _run_span(timed):
     """Seconds from the first to the last timed record of one power-up. Time only runs
     forward within one (see split_sessions), so a step back is the next day."""
@@ -1069,25 +1095,54 @@ def _table(out, rows, stale=()):
 AFTER_STOP = 3      # records shown after the engine's last turn, to show how it stopped
 
 
-def summarise(rows, last=12, out=None, runs=None):
-    """The log in words. 'runs': the sessions to show, if not all of them."""
+def summarise(rows, last=12, out=None, session=None):
+    """The log in words. 'session': show only the power-ups with that session number."""
     out = [] if out is None else out
-    picked = runs is not None
+    strays = strays_among(rows)
+    if strays:
+        every = rows
+        rows = [r for r in rows if all(r is not f for f in strays)]
+    runs = split_sessions(rows)
+    picked = session is not None
     if picked:
+        # By power-up, not by number: the number wraps at 255, so one number can name
+        # two power-ups hours apart.
+        have = sorted({r.session for r in rows if r.session is not None})
+        runs = [run for run in runs if run[0].session == session]
+        if not runs:
+            raise Problem("no session %d in this log%s" % (
+                session, " (it has %s)" % ", ".join(str(n) for n in have) if have else " - it is empty"))
         rows = [row for run in runs for row in run]
     if not rows:
         out.append("The log is empty.")
         return out
-    runs = split_sessions(rows) if runs is None else runs
     # (with sessions picked out, the records between them are not missing: only a jump
     # inside a session is a gap)
     pairs = [pair for run in runs for pair in zip(run, run[1:])] if picked else zip(rows, rows[1:])
     gaps = sum(1 for a, b in pairs if b.seq != a.seq + 1)
     stale = stale_rows(rows)
     turning = lambda r: _turning(r) and id(r) not in stale
-    out.append("%d records, #%d to #%d, in %d session(s)%s" % (
+    if strays:                              # (a record left out here is not a gap in the numbering)
+        gone = {r.seq for r in strays}
+        gaps = sum(1 for a, b in pairs
+                   if b.seq != a.seq + 1 and not all(n in gone for n in range(a.seq + 1, b.seq)))
+    strays = [r for r in strays if rows[0].seq < r.seq < rows[-1].seq]
+    out.append("%d records, #%d to #%d, in %d session(s)%s%s" % (
         len(rows), rows[0].seq, rows[-1].seq, len(runs),
-        " - with %d gap(s) in the numbering" % gaps if gaps else ""))
+        " - with %d gap(s) in the numbering" % gaps if gaps else "",
+        " - and %d more that cannot belong to it (see the NOTE)" % len(strays) if strays else ""))
+    for r in strays:
+        at = next(i for i, x in enumerate(every) if x is r)
+        a, c = every[at - 1], every[at + 1]
+        a = a if all(a is not f for f in strays) else every[at - 2]
+        c = c if all(c is not f for f in strays) else every[at + 2]
+        say = lambda x: "session %s%s" % (x.session, ", " + x.time if x.time else "")
+        out.append("NOTE: record #%d (%s) cannot have been written where it stands: #%d before it and "
+                   "#%d after it are from one power-up (%s and %s), and it does not come between them. "
+                   "It is most likely an older log's record of the same number, still in its slot "
+                   "because the write of the real #%d failed. It is left out of what follows. Its row:"
+                   % (r.seq, say(r), a.seq, c.seq, say(a), c.time or "no clock", r.seq))
+        out.append("  " + ",".join(r.cells.values()))
     if all(r.secs is None for r in rows):
         out.append("The gauge's clock was not set: no times in this log.")
 
@@ -1871,16 +1926,8 @@ def _why_not(parser):
 
 def cmd_show(args):
     text, notes = rows_from_file(args.file)
-    rows, runs = load_rows(text), None
-    if args.session is not None:
-        # By power-up, not by number: the number wraps at 255, so one number can
-        # name two power-ups hours apart.
-        runs = [run for run in split_sessions(rows) if run[0].session == args.session]
-        if not runs:
-            have = sorted({r.session for r in rows if r.session is not None})
-            raise Problem("no session %d in this log%s" % (
-                args.session, " (it has %s)" % ", ".join(str(n) for n in have) if have else " - it is empty"))
-    print("\n".join(notes + ([""] if notes else []) + summarise(rows, args.last, runs=runs)))
+    print("\n".join(notes + ([""] if notes else [])
+                    + summarise(load_rows(text), args.last, session=args.session)))
     return 0
 
 

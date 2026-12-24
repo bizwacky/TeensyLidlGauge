@@ -1302,6 +1302,35 @@ function follows(a, b) {     // how well b fits as the record written straight a
   return b.session === ((a.session + 1) & 0xFF) ? 1 : 0;
 }
 
+// Rows that cannot have been written where they stand: one or two records, in unbroken numbering, between two of
+// the same power-up - with another session number, or a time that does not lie between theirs. A healthy log has
+// none. A chip that has been formatted can: every log starts again at slot 0 with #1, so when the write of a
+// record fails on the bus, its slot still holds an older log's record of the same number - and the gauge's own
+// dump prints that one in its place. (strays_among() in tools/blackbox.py.) Returns their indexes.
+function straysAmong(header, rows) {
+  const cSeq = header.indexOf('seq'), cSes = header.indexOf('session'), cTime = header.indexOf('time');
+  if (cSeq < 0 || cSes < 0 || cTime < 0) return [];
+  const rec = rows.map((row) => {
+    const c = row.split(','), t = /^(\d\d):(\d\d):(\d\d)$/.exec(c[cTime] || '');
+    return { seq: parseInt(c[cSeq], 10), session: parseInt(c[cSes], 10), secs: t ? t[1] * 3600 + t[2] * 60 + +t[3] : null };
+  });
+  const between = (a, r, c) => r.session === a.session
+    && (a.secs === null || c.secs === null || (r.secs !== null && dayGap(a.secs, r.secs) <= dayGap(a.secs, c.secs)));
+  const out = new Set();
+  for (let i = 0; i + 2 < rec.length; i++) {
+    for (let g = 2; g <= 3 && i + g < rec.length; g++) {
+      let run = true;
+      for (let j = i; j < i + g; j++) if (rec[j + 1].seq !== rec[j].seq + 1) run = false;
+      if (!run) break;
+      const a = rec[i], c = rec[i + g];
+      if (a.session !== c.session || !follows(a, c)) continue;
+      for (let j = i + 1; j < i + g; j++) if (!between(a, rec[j], c)) out.add(j);
+      break;
+    }
+  }
+  return Array.from(out).sort((x, y) => x - y);
+}
+
 // One record as a row of the CSV, character for character as the firmware prints it (formatCsvRow() in
 // src/fram_log.cpp, Record.csv() in tools/blackbox.py). 'at' is where its 40 bytes begin.
 function recordRow(bytes, v, at) {
@@ -1519,6 +1548,20 @@ function buildModel(bytes, meta) {
     if (b.tail) m.log.src[m.log.n - 1] = 2;
   }
   m.extra = extra;
+  // A record that cannot belong where it stands (straysAmong) is left out of what is shown, and named in the
+  // verdict. The files keep it: they are the gauge's words.
+  m.strays = [];
+  if (m.log) {
+    const all = m.rows || m.csv.rows, at = straysAmong(m.csv.header, all);
+    if (at.length) {
+      const drop = new Set(at), src = m.log.src;
+      const near = (i, step) => { let j = i + step; while (drop.has(j)) j += step; return all[j]; };
+      m.strays = at.map((i) => ({ row: all[i], before: near(i, -1), after: near(i, 1) }));
+      const breaks = (m.csv.breaks || []).map((k) => k - at.filter((i) => i < k).length);
+      m.log = readLog({ header: m.csv.header, rows: all.filter((_, i) => !drop.has(i)), breaks }, m.layout);
+      if (src) m.log.src = src.filter((_, i) => !drop.has(i));
+    }
+  }
   m.verdict = judge(m);
   return m;
 }
@@ -1608,6 +1651,16 @@ function judge(m) {
   const worse = (level) => { if (level === 'bad' || v.level === 'good') v.level = level; };
   const n = log ? log.n : 0, own = c ? c.rows.length : 0;       // 'own': the rows of the dump itself, without what the image adds
 
+  const strayLines = [];
+  for (const st of m.strays || []) {
+    const cell = (row, name) => row.split(',')[c.header.indexOf(name)];
+    const say = (row) => 'session ' + cell(row, 'session') + (cell(row, 'time') ? ', ' + cell(row, 'time') : '');
+    strayLines.push('NOTE: record #' + cell(st.row, 'seq') + ' (' + say(st.row) + ') cannot have been written where it stands: #' + cell(st.before, 'seq')
+      + ' before it and #' + cell(st.after, 'seq') + ' after it are from one power-up (' + say(st.before) + ' and ' + (cell(st.after, 'time') || 'no clock')
+      + '), and it does not come between them. It is most likely an older log\'s record of the same number, still in its slot because the write of the real #'
+      + cell(st.row, 'seq') + ' failed. It is left out of what is shown below; the saved files keep it.'
+      + (c.header.join(',') === KNOWN_HEADER ? ' Its readings: ' + readingWords(st.row, m.layout) + '.' : ''));
+  }
   if (m.result === 'unplugged') v.lines.push('The gauge was unplugged (or lost power) before the grab finished.');
   else if (m.result === 'stopped') v.lines.push('The grab was stopped before it finished.');
   else if (m.result === 'silent') v.lines.push('The gauge stopped answering.');
@@ -1760,6 +1813,7 @@ function judge(m) {
   }
   if (m.info && m.info.proto !== '1') v.notes.push('This gauge speaks a newer version of the dump format (' + m.info.proto + ') than this page was written for.');
 
+  if (strayLines.length) { worse('warn'); v.lines.push(...strayLines); }
   if (v.level === 'good') v.label = 'VERIFIED';
   else if (v.level === 'warn' && v.csv === 'verified') v.label = 'VERIFIED, WITH A WARNING';
   return v;
@@ -2776,7 +2830,8 @@ function show(m, kept) {
     level: v.level, csv: v.csv, image: v.image, rows: log ? log.n : 0, sessions: log ? log.sessions.length : 0,
     old: m.old ? '1' : '0', name: m.name, result: m.result || '', logTries: m.host.get('log_tries') || '', imageTries: m.host.get('image_tries') || '',
     beyond: m.beyond.tail ? 'tail:' + m.beyond.tail.seq : m.beyond.doubt ? 'doubt:' + m.beyond.doubt.seq : m.beyond.lost ? 'lost:' + m.beyond.lost.seq : '',
-    newer: m.beyond.newer.length, older: m.beyond.older.length, apart: m.beyond.same === false ? '1' : '0', dumpRows: m.csv ? m.csv.rows.length : 0
+    newer: m.beyond.newer.length, older: m.beyond.older.length, apart: m.beyond.same === false ? '1' : '0', dumpRows: m.csv ? m.csv.rows.length : 0,
+    strays: (m.strays || []).length
   });
   $('resultH').textContent = m.source === 'gauge' ? 'The log, just read from the gauge' : m.source === 'kept' ? 'Kept log ' + m.name : 'From the file ' + m.fileName;
 
