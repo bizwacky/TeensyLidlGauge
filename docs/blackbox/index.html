@@ -2392,7 +2392,7 @@ function advise(kind, error) {
       title = 'The gauge would not let this page in over USB.';
       items = env.android
         ? ['Update Chrome: from version 140 it takes the port back from the phone\'s own driver by itself.', busy]
-        : ['On a Mac or PC the system\'s own driver holds the gauge, so "USB directly" cannot work there.'];
+        : ['On a Mac or Windows PC the system\'s own driver holds the gauge, so "USB directly" does not work there.'];
       if (other) buttons.push(h('button', { type: 'button', id: 'btnOtherWay', onclick: () => { setKind(other, true); connect(null); } }, 'Try the other way (' + KIND_WORDS[other] + ')'));
     }
   } else {
@@ -3153,9 +3153,9 @@ function boot() {
   }
   app.kind = kind;
   $('optSerialSub').textContent = !env.serial ? 'Not available in this browser.'
-    : env.android ? 'Works on Android 17 with Chrome 148 or later. Older phones list only Bluetooth devices here.' : 'The usual way on a Mac or PC.';
+    : env.android ? 'Newer phones only (Android 17 with Chrome 148 or later), and untried with this gauge. If the gauge is not in the list, use USB directly.' : 'The usual way on a Mac or PC.';
   $('optUsbSub').textContent = !env.usb ? 'Not available in this browser.'
-    : env.android ? 'The usual way on an Android phone.' : 'For Android phones. On a Mac or PC the system\'s own driver holds the gauge and this fails.';
+    : env.android ? 'The usual way on an Android phone.' : 'For Android phones. On a Mac or Windows PC the system\'s own driver holds the gauge and this fails.';
   if (!kind) {
     const why = !window.isSecureContext
       ? 'This page was not loaded securely, and browsers only hand USB to pages they got over https (or opened from this device). Open it from its https address.'
