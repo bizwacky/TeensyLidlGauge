@@ -520,7 +520,7 @@ class Captures(SimCase):
             self.assertIn("in 2 session(s)", out)
             self.assertIn("PDM event at", out)
             self.assertIn("OIL LOW (red)", out)
-            self.assertIn("before the log stops", out)
+            self.assertIn("The log stops with the engine turning (#127 at 15:02:56, session 2)", out)
         out, _ = self.tool("show", LEGACY_CAPTURE)
         self.assertIn("no checksum", out)
         with open(self.path("junk.txt"), "wb") as f:
@@ -529,6 +529,54 @@ class Captures(SimCase):
         self.assertIn("nothing intact", err)
         _, err = self.tool("show", self.path("nope.bin"), expect=1)
         self.assertIn("cannot read", err)
+
+    def test_a_capture_gives_the_same_log_as_a_grab(self):
+        # A damaged record stops the gauge's own dump; the image in the same
+        # capture has what lies behind it, and parse/show use it.
+        data = bytearray(read(self.image))
+        data[blackbox.ADDR_LOG + 40 * 40 + 9] ^= 0x10            # record #41
+        hurt = self.path("hurt.bin")
+        with open(hurt, "wb") as f:
+            f.write(data)
+        cap = self.path("hurt.txt")
+        with open(cap, "wb") as f:
+            f.write(self.dump(hurt))
+        img = blackbox.Image(bytes(data))
+        out, _ = self.tool("parse", cap, "-o", self.path("out"))
+        self.assertIn("From the chip image: 40 record(s), #1 to #40, that the gauge's own dump cannot reach", out)
+        self.assertEqual(read(self.path("out/hurt.csv")).decode(), img.csv())
+        out, _ = self.tool("show", cap)
+        self.assertIn("%d records, #1 to #127, in 2 session(s) - with 1 gap(s)" % (len(img.records())), out)
+        # decode says no rather than replace a CSV that holds something else
+        with open(self.path("out/hurt.csv"), "a") as f:
+            f.write("edited\n")
+        _, err = self.tool("decode", self.path("out/hurt.bin"), expect=1)
+        self.assertIn("is already there and holds something else", err)
+
+    def test_summary_points_at_the_engine_not_at_the_end_of_the_log(self):
+        rows = blackbox.load_rows(self.csv)
+        stopped = [r for r in rows if r.session == 2]
+        text = "\n".join(blackbox.summarise(rows))
+        self.assertIn("The log stops with the engine turning (#127 at 15:02:56, session 2). The last 12", text)
+        # the same log with the engine stopped for its last eight records
+        lines = self.csv.splitlines()
+        for i in range(len(lines) - 8, len(lines)):
+            cells = lines[i].split(",")
+            cells[4] = "0"
+            lines[i] = ",".join(cells)
+        text = "\n".join(blackbox.summarise(blackbox.load_rows("\n".join(lines) + "\n")))
+        self.assertIn("The engine last turns in #119 at 15:02:47, session 2. "
+                      "The 12 record(s) up to there, and the first 3 after:", text)
+        self.assertIn("... then 5 more record(s) with the engine stopped: 5 in the same session, to 15:02:56.", text)
+        self.assertEqual(len(stopped), 27)
+        # and a log in which it never turns at all
+        for i in range(1, len(lines)):
+            cells = lines[i].split(",")
+            cells[4] = "0"
+            lines[i] = ",".join(cells)
+        text = "\n".join(blackbox.summarise(blackbox.load_rows("\n".join(lines) + "\n")))
+        self.assertIn("The engine does not turn anywhere in this log. Its last 12 record(s):", text)
+        self.assertEqual(text.count("the engine never turned"), 2)
 
     def test_summary_numbers(self):
         rows = blackbox.load_rows(self.csv)
@@ -661,9 +709,11 @@ class Grab(SimCase):
 
         out, err = self.grab(self.serve(car), wire=wire, expect=2)
         self.assertEqual(err.count("failed - the checksum does not match"), 3)
-        self.assertIsNone(self.saved("csv"))                    # no unverified CSV is ever written...
-        self.assertEqual(self.saved("bin"), read(car))          # ...the image came through
-        self.assertIn("decoded from the chip image", out)
+        self.assertEqual(self.saved("bin"), read(car))          # the image came through...
+        self.assertIn("No intact CSV dump: the log is decoded from the chip image", out)
+        # ...so the log saved is its decode, record by record - never the CSV that failed
+        self.assertEqual(self.saved("csv").decode(), firmware_csv(self.dump(car)))
+        self.assertNotIn(b",0y", self.saved("csv"))
         self.assertIn("Only part of it came out intact", err)
 
     def test_unplugged_half_way(self):
@@ -722,8 +772,47 @@ class Grab(SimCase):
         out, _ = self.grab(gauge)
         csv = self.saved("csv").decode()
         img = blackbox.Image(self.saved("bin"))
-        self.assertGreaterEqual(len(img.history), csv.count("\n") - 1)
-        self.assertEqual(img.csv(strict=True)[:len(csv)], csv)  # the image has the CSV, and what came after
+        sent = blackbox.csv_text(blackbox.parse_capture(self.saved("txt")).best_csv())
+        self.assertEqual(img.csv(strict=True)[:len(sent)], sent)  # the image: the CSV, and what came after
+        self.assertEqual(csv, img.csv())                        # ...and the saved log has both
+        if csv != sent:
+            self.assertIn("logged after the CSV dump was taken", out)
+
+    def test_a_full_ring_that_is_still_being_written(self):
+        # Every record logged between the two dumps costs the image the oldest
+        # one the CSV has: the saved log is the two put together.
+        image = self.make("round.bin", "clock:10:00:00", "alarm:3400")
+        gauge = bench.SimGauge(["--image", image, "clock:16:30:00", "alarm:3", "serve"])
+        out, _ = self.grab(gauge)
+        sent = blackbox.csv_text(blackbox.parse_capture(self.saved("txt")).best_csv())
+        img = blackbox.Image(self.saved("bin"))
+        seqs = [int(row.split(",")[0]) for row in self.saved("csv").decode().splitlines()[1:]]
+        first, last = int(sent.splitlines()[1].split(",")[0]), img.history[-1].seq
+        self.assertEqual(seqs, list(range(first, last + 1)))
+        self.assertEqual(self.saved("csv").decode()[:len(sent)], sent)
+
+    def test_the_record_written_as_the_power_went_is_in_the_saved_log(self):
+        car = self.make("cut.bin", "clock:14:20:00", "drive:60", "alarm:5", "tear:40", "alarm:3")
+        whole = blackbox.Image(read(car))
+        self.assertIsNotNone(whole.tail)
+        out, _ = self.grab(self.serve(car))                     # powered up with nothing to record
+        self.assertEqual(self.saved("csv").decode(), whole.csv())
+        self.assertEqual(blackbox.csv_text(blackbox.parse_capture(self.saved("txt")).best_csv()),
+                         whole.csv(strict=True))                # the capture: what the gauge itself sent
+        self.assertIn("record #%d, written as the power went" % whole.tail.seq, out)
+        self.assertIn("The log stops with the engine turning (#%d at" % whole.tail.seq, out)
+
+    def test_a_power_up_for_the_dump_is_told_from_the_outing(self):
+        # A gauge fed on the bench has an alarm up (the dial reads open) and
+        # records: the newest session in the log is then the dump's own.
+        car = self.car()
+        last = blackbox.Image(read(car)).history[-1]
+        out, _ = self.grab(self.serve(car, "bench:20"))
+        self.assertIn("The engine last turns in #%d at 15:02:56, session 2." % last.seq, out)
+        self.assertIn("the engine never turned", out)
+        self.assertRegex(out, r"then \d+ more record\(s\) with the engine stopped: \d+ in 1 later session")
+        table = out[out.index("The engine last turns"):].splitlines()
+        self.assertEqual(int(table[-2].split()[0]), last.seq)   # the table ends where the engine did
 
 
 class Echo(SimCase):

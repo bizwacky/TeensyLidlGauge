@@ -706,6 +706,25 @@ def split_sessions(rows):
     return runs
 
 
+def _turning(row):
+    """The engine was turning in this record (the firmware's own test: rpm above zero)."""
+    return (row.num("rpm") or 0) > 0
+
+
+def _table(out, rows):
+    out.append("  %7s %-8s %5s %4s %5s %5s %6s %5s %5s  %s" % (
+        "#", "time", "rpm", "oil", "oil C", "clt C", "lambda", "batt", "fuel%", "alarms"))
+    for r in rows:
+        out.append("  %7d %-8s %5s %4s %5s %5s %6s %5s %5s  %s" % (
+            r.seq, r.time or "-", r.cells.get("rpm", ""), r.cells.get("oil_psi", ""),
+            r.cells.get("oil_C", ""), r.cells.get("clt_C", ""), r.cells.get("lambda", ""),
+            r.cells.get("batt_V", ""), r.cells.get("fuel_sender", ""),
+            r.cells.get("alarms", "") or "-"))
+
+
+AFTER_STOP = 3      # records shown after the engine's last turn, to show how it stopped
+
+
 def summarise(rows, last=12, out=None):
     out = [] if out is None else out
     if not rows:
@@ -728,6 +747,8 @@ def summarise(rows, last=12, out=None):
         out.append("")
         out.append("Session %s: %d records, #%d to #%d, %s" % (
             run[0].session, len(run), run[0].seq, run[-1].seq, when))
+        if not any(_turning(r) for r in run):
+            out.append("  the engine never turned: the gauge was powered with an alarm showing")
 
         def stat(name, pick, only=None):
             vals = [r.num(name) for r in run if only is None or only(r)]
@@ -763,18 +784,46 @@ def summarise(rows, last=12, out=None):
                     row.seq, " " + row.time if row.time else "", row.cells["pdm_event"],
                     row.cells.get("event_A") or "?"))
 
-    tail = rows[-last:] if last else []
-    if tail:
-        out.append("")
-        out.append("The last %d record(s) before the log stops:" % len(tail))
-        out.append("  %7s %-8s %5s %4s %5s %5s %6s %5s %5s  %s" % (
-            "#", "time", "rpm", "oil", "oil C", "clt C", "lambda", "batt", "fuel%", "alarms"))
-        for r in tail:
-            out.append("  %7d %-8s %5s %4s %5s %5s %6s %5s %5s  %s" % (
-                r.seq, r.time or "-", r.cells.get("rpm", ""), r.cells.get("oil_psi", ""),
-                r.cells.get("oil_C", ""), r.cells.get("clt_C", ""), r.cells.get("lambda", ""),
-                r.cells.get("batt_V", ""), r.cells.get("fuel_sender", ""),
-                r.cells.get("alarms", "") or "-"))
+    if not last:
+        return out
+    # The moment that matters is where the engine last turned - not the end of
+    # the log, which is often the gauge sitting powered with an alarm up: after
+    # the car stopped, or switched on again to take this very dump.
+    stop = max((i for i, r in enumerate(rows) if _turning(r)), default=None)
+    out.append("")
+    if stop is None:
+        tail = rows[-last:]
+        out.append("The engine does not turn anywhere in this log. Its last %d record(s):" % len(tail))
+        _table(out, tail)
+        return out
+    here = rows[stop]
+    lead = rows[max(0, stop + 1 - last):stop + 1]
+    after = rows[stop + 1:]
+    same = [r for r in after if r.session == here.session and r.seq > here.seq]
+    same = same[:next((i for i, r in enumerate(same) if r.seq != here.seq + 1 + i), len(same))]
+    shown = same[:AFTER_STOP]
+    where = "#%d%s, session %s" % (here.seq, " at " + here.time if here.time else "", here.session)
+    if not after:
+        out.append("The log stops with the engine turning (%s). The last %d record(s):"
+                   % (where, len(lead)))
+    else:
+        out.append("The engine last turns in %s. The %d record(s) up to there%s:" % (
+            where, len(lead), ", and the first %d after" % len(shown) if shown else ""))
+    _table(out, lead + shown)
+    rest = after[len(shown):]
+    if rest:
+        later = split_sessions([r for r in rest if r not in same])
+        parts = []
+        stay = [r for r in rest if r in same]
+        if stay:
+            parts.append("%d in the same session%s" % (
+                len(stay), ", to " + stay[-1].time if stay[-1].time else ""))
+        if later:
+            parts.append("%d in %d later session(s) - power-ups with an alarm showing and the "
+                         "engine stopped, such as one to take a dump" % (
+                             sum(len(run) for run in later), len(later)))
+        out.append("  ... then %d more record(s) with the engine stopped: %s." % (
+            len(rest), "; ".join(parts)))
     return out
 
 
@@ -1022,6 +1071,68 @@ class Gauge:
         self.settle(quiet=0.7, limit=6.0)
 
 
+def fullest(csv_blk, image, me="blackbox.py", image_path="IMAGE.bin"):
+    """The log to show and to save, from what a capture brought: (csv text, Image, remarks).
+    That is the gauge's own CSV plus whatever only the chip image holds: records behind
+    a damaged one, the one written as the power went, ones logged after the CSV was
+    dumped. Each record in the image vouches for itself with its own CRC, so a decoded
+    row is as good as a dumped one. Either input may be None."""
+    remarks, img = [], None
+    mine = csv_text(csv_blk) if csv_blk is not None else None
+    if image is not None:
+        try:
+            img = Image(image)
+        except Problem as e:
+            remarks.append("The chip image could not be decoded here: %s" % e)
+    if img is None:
+        return mine, None, remarks
+
+    older, fresh, tail = list(img.older), [], [img.tail] if img.tail is not None else []
+    if mine is None:
+        text = img.csv()
+        remarks.append("No intact CSV dump: the log is decoded from the chip image.")
+    else:
+        rows = {}
+        for line in mine.splitlines()[1:]:
+            rows[_int(line.split(",", 1)[0])] = line
+        clash = [r.seq for r in img.records() if r.seq in rows and rows[r.seq] != r.csv()]
+        if csv_blk.legacy or clash:
+            if clash:
+                remarks.append("Note: the chip image and the CSV disagree about %d record(s), #%d the "
+                               "first. The log here is the CSV as the gauge sent it; compare with:  "
+                               "%s decode --strict %s" % (len(clash), clash[0], me, image_path))
+            older, tail = [], []
+            text = mine
+        else:
+            older = [r for r in older if r.seq not in rows]
+            fresh = [r for r in img.history if r.seq not in rows]
+            tail = [r for r in tail if r.seq not in rows]
+            for r in older + fresh + tail:
+                rows[r.seq] = r.csv()
+            text = "".join(line + "\n" for line in [CSV_HEADER] + [rows[seq] for seq in sorted(rows)])
+            if not (older or fresh or tail):
+                remarks.append("Cross-check: the chip image decodes to exactly the gauge's CSV."
+                               if img.csv(strict=True) == mine else
+                               "Cross-check: the chip image agrees with the CSV on every record "
+                               "it still holds.")
+    if older:
+        remarks.append("From the chip image: %d record(s), #%d to #%d, that the gauge's own dump "
+                       "cannot reach - they lie behind %d damaged one(s)." % (
+                           len(older), older[0].seq, older[-1].seq, len(img.unreadable)))
+    if fresh:
+        remarks.append("From the chip image: %d record(s), #%d to #%d, logged after the CSV dump "
+                       "was taken." % (len(fresh), fresh[0].seq, fresh[-1].seq))
+    if tail:
+        remarks.append("From the chip image: record #%d, written as the power went. Its pointer "
+                       "never was, so the gauge does not count it - and writes its next record "
+                       "over it." % tail[0].seq)
+    if img.leftovers:
+        remarks.append("The chip also holds %d record(s) from before a format (not in the log). "
+                       "Get them with:  %s decode --leftovers old.csv %s" % (
+                           len(img.leftovers), me, image_path))
+    return text, img, remarks
+
+
 def clock_offset(info, at):
     """(gauge clock, host clock, gauge minus host in seconds) or None if the gauge's is unset."""
     m = re.match(r"^(\d\d):(\d\d):(\d\d)$", info.get("rtc", ""))
@@ -1143,8 +1254,11 @@ def cmd_grab(args):
     if off:
         head.append("#HOST gauge_clock=%s host_clock=%s gauge_minus_host_s=%+d" % off)
     saved = [write_file(stem + ".txt", ("\n".join(head) + "\n").encode("ascii") + bytes(gauge.transcript))]
-    if csv_blk is not None:
-        saved.append(write_file(stem + ".csv", csv_text(csv_blk).encode("ascii", "replace")))
+    me = os.path.basename(sys.argv[0])
+    known = info.get("layout", str(LAYOUT)) == str(LAYOUT)
+    rows_text, img, remarks = fullest(csv_blk, image if known else None, me, stem + ".bin")
+    if rows_text is not None:
+        saved.append(write_file(stem + ".csv", rows_text.encode("ascii", "replace")))
     if image is not None:
         saved.append(write_file(stem + ".bin", image))
 
@@ -1168,36 +1282,15 @@ def cmd_grab(args):
     elif dialect == "new":
         print("The gauge's clock is not set: this log has no times. Today is %s." % today)
 
-    rows_text = csv_text(csv_blk) if csv_blk is not None else None
-    if image is not None and info.get("layout", str(LAYOUT)) == str(LAYOUT):
-        try:
-            img = Image(image)
-        except Problem as e:
-            print("The chip image could not be decoded here: %s" % e)
-        else:
-            extra = len(img.older) + (1 if img.tail is not None else 0)
-            me = os.path.basename(sys.argv[0])
-            if rows_text is None:
-                rows_text = img.csv()
-                print("The log below is decoded from the chip image.")
-            elif extra:
-                print("The chip image holds %d record(s) the gauge's own dump could not reach. "
-                      "Get them with:  %s decode %s" % (extra, me, stem + ".bin"))
-            elif img.csv(strict=True) == rows_text:
-                print("Cross-check: the chip image decodes to exactly the gauge's CSV.")
-            elif not csv_blk.legacy:
-                print("Note: the chip image and the CSV differ (a record written between the two "
-                      "dumps would do that). Compare with:  %s decode --strict %s" % (me, stem + ".bin"))
-            if img.leftovers:
-                print("The chip also holds %d record(s) from before a format. Get them with:  "
-                      "%s decode --leftovers old.csv %s" % (len(img.leftovers), me, stem + ".bin"))
-    elif image is not None:
+    for remark in remarks:
+        print(remark)
+    if image is not None and not known:
         print("This tool does not know record layout %s; the image is saved undecoded." % info.get("layout"))
     shown = _int(info.get("records"))
     if csv_blk is not None and shown is not None and shown > len(csv_blk.rows):
-        print("The gauge holds %d records but its dump reached only %d: the history is broken by a "
-              "damaged record.%s" % (shown, len(csv_blk.rows),
-                                     "" if image is None else " The chip image has the rest."))
+        print("The gauge holds %d records but its own dump reached only %d: the history is broken "
+              "by a damaged record.%s" % (shown, len(csv_blk.rows),
+                                          "" if img is not None else " A chip image would have the rest."))
     if rows_text is not None:
         print()
         print("\n".join(summarise(load_rows(rows_text), args.last)))
@@ -1244,15 +1337,16 @@ def rows_from_file(path):
     if "grabbed" in parser.host:
         notes.append("captured %s" % parser.host["grabbed"])
     blk = parser.best_csv()
-    if blk is not None:
-        notes.append("log: %d rows, %s" % (len(blk.rows), blk.verdict()[1]))
-        return csv_text(blk), notes
     image, how = parser.best_image()
+    if blk is not None:
+        notes.append("log dump: %d rows, %s" % (len(blk.rows), blk.verdict()[1]))
     if image is not None:
-        img = Image(image)
-        notes.append("no intact CSV in this capture; decoding its chip image (%s)" % how)
-        return img.csv(), notes + img.report()
-    raise Problem("no intact log in %s%s" % (path, _why_not(parser)))
+        notes.append("chip image: %s" % ("checksum ok" if how == "verified" else
+                                         "put together from the good lines of several dumps"))
+    text, _img, remarks = fullest(blk, image, os.path.basename(sys.argv[0]), "IMAGE.bin")
+    if text is None:
+        raise Problem("no intact log in %s%s" % (path, _why_not(parser)))
+    return text, notes + remarks
 
 
 def _why_not(parser):
@@ -1273,7 +1367,11 @@ def cmd_show(args):
 def cmd_decode(args):
     img = Image(read_file(args.image))
     out = args.out or os.path.splitext(args.image)[0] + ".csv"
-    write_file(out, img.csv(strict=args.strict).encode("ascii"))
+    text = img.csv(strict=args.strict).encode("ascii")
+    if not args.out and os.path.exists(out) and read_file(out) != text:
+        raise Problem("%s is already there and holds something else - name the file to write "
+                      "with -o" % out)
+    write_file(out, text)
     print("\n".join(img.report()))
     print("Wrote %d record(s) to %s%s" % (
         len(img.records(args.strict)), out,
@@ -1293,21 +1391,25 @@ def cmd_parse(args):
     wrote = 0
     for n, blk in enumerate(parser.csv_blocks, 1):
         print("log dump %d: %d rows - %s" % (n, len(blk.rows), blk.verdict()[1]))
-    blk = parser.best_csv()
-    if blk is not None:
-        print("  -> %s%s" % (write_file(stem + ".csv", csv_text(blk).encode("ascii", "replace")),
-                             "   NOT VERIFIED (old firmware, no checksum)" if blk.legacy else ""))
-        wrote += 1
     for n, raw in enumerate(parser.raw_blocks, 1):
         print("chip image dump %d: %d good lines, %d damaged - %s" % (
             n, len(raw.lines), raw.bad, raw.verdict()[1]))
+    blk = parser.best_csv()
     image, how = parser.best_image()
+    text, _img, remarks = fullest(blk, image, os.path.basename(sys.argv[0]), stem + ".bin")
+    if text is not None:
+        print("  -> %s%s" % (write_file(stem + ".csv", text.encode("ascii", "replace")),
+                             "   NOT VERIFIED (old firmware, no checksum)"
+                             if blk is not None and blk.legacy else ""))
+        wrote += 1
     if image is not None:
         print("  -> %s%s" % (write_file(stem + ".bin", image),
                              "" if how == "verified" else
                              "   put together line by line (each has its own checksum): "
                              "no dump in this file is clean from BEGIN to END"))
         wrote += 1
+    for remark in remarks:
+        print(remark)
     if not wrote:
         raise Problem("nothing intact in %s%s" % (args.capture, _why_not(parser)))
     return 0
