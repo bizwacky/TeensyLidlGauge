@@ -221,6 +221,8 @@ tr.brk td { text-align: left; font-weight: 600; color: var(--muted); background:
 td.nodata { color: var(--ink2); }
 td.badcell { text-decoration: underline wavy; }
 .seqsub { display: block; color: var(--ink2); font-size: 0.8rem; font-weight: 400; }
+/* a record's tag ("engine last turning", "from the chip image") may wrap, within a column that stays readable */
+.seqsub.tagged { white-space: normal; min-width: 9rem; max-width: 15rem; }
 
 /* ---- the last moments ------------------------------------------------------------------
    One record per row. On a wide screen the alarms have a column of their own; on a phone that column would push
@@ -2967,7 +2969,7 @@ function drawLast(m) {
       + (src === 2 ? ' · written as the power went (from the chip image)' : src === 1 ? ' · from the chip image' : '')
       + (log.stale[i] && !log.noCan[i] ? ' · repeats the last engine readings received (NO CAN follows)' : '');
     body.append(h('tr', { class: 'rec' + (any ? ' has' : '') + (last || stop ? ' last' : ''), dataset: { seq: log.cells[i][0], src: src ? (src === 2 ? 'tail' : 'image') : 'log' } },
-      h('th', { scope: 'row' }, isNaN(log.tod[i]) ? '' : hms(log.tod[i]), h('span', { class: 'seqsub' }, '#' + log.cells[i][0] + tag)),
+      h('th', { scope: 'row' }, isNaN(log.tod[i]) ? '' : hms(log.tod[i]), h('span', { class: tag ? 'seqsub tagged' : 'seqsub' }, '#' + log.cells[i][0] + tag)),
       h('td', { class: 'l wrap ac' }, any ? marks() : '–'),
       cols.map((c) => h('td', null, cellText(log, i, c[2])))));
     if (any) body.append(h('tr', { class: 'ar' }, h('td', { colspan: cols.length + 2 }, h('div', { class: 'stick' }, marks()))));
