@@ -1051,23 +1051,164 @@ class Reading(SimCase):
         self.assertGreater(rows[-1].num("rpm"), 0)          # ... and the rpm stays frozen to the end
         self.assertEqual(blackbox.stale_rows(rows), {id(r) for r in rows[live + 1:]})
         out, _ = self.tool("show", lost)
-        self.assertIn("The last record that shows the engine turning is #%d at %s, session 1. Right after "
-                      "it the gauge lost the engine computer (NO CAN" % (rows[live].seq, rows[live].time), out)
-        self.assertIn("the log does not say when the engine stopped", out)
-        self.assertEqual(out.count("<- repeats the last engine readings received (NO CAN follows)"),
-                         blind - live - 1)
+        self.assertIn("The last record that shows the engine turning is #%d at %s, session 1. After it the "
+                      "rpm does not move: %d record(s), to #%d at %s, repeat it to the digit, with NO CAN "
+                      "showing from #%d (the alarm takes 3 s to come up)." % (
+                          rows[live].seq, rows[live].time, len(rows) - live - 1, rows[-1].seq, rows[-1].time,
+                          rows[blind].seq), out)
+        self.assertIn("so those records do not show a turning engine, and the log does not say when the "
+                      "engine stopped.", out)
+        self.assertEqual(out.count("<- repeats the last rpm received (NO CAN follows)"), blind - live - 1)
         self.assertNotIn("stops with the engine turning", out)
         self.assertNotIn("with the engine stopped", out)
+        self.assertNotIn("NO CAN with the rpm moving", out)
         # a drive that just ends is still a log that stops with the engine turning
         out, _ = self.tool("show", self.car())
         self.assertIn("The log stops with the engine turning", out)
-        self.assertNotIn("repeats the last engine readings", out)
+        self.assertNotIn("repeats the last rpm", out)
         self.assertNotIn("NO CAN", out)
+        self.assertNotIn("carry the same engine readings", out)
         # ... and a log that is nothing but frozen readings does not have a turning engine in it
         text = "\n".join(blackbox.summarise(rows[blind:]))
-        self.assertIn("No record in this log shows the engine turning while the engine computer was on "
-                      "line", text)
-        self.assertIn("no record shows the engine turning with the engine computer on line", text)
+        self.assertIn("No record in this log shows the engine turning: where the rpm is above zero it does "
+                      "not move, with NO CAN showing", text)
+        self.assertIn("  no record shows the engine turning: where the rpm is above zero it does not move", text)
+
+    def test_no_can_with_a_live_rpm_is_a_turning_engine(self):
+        # NO CAN is up when ANY of the engine computer's messages is missing. With only the target-AFR
+        # broadcast gone the rpm message arrives all the same: the engine turns, and the log shows it.
+        chip = self.make("nodash.bin", "clock:14:00:00", "drive:20", "nodash:300")
+        rows = self.rows_of(chip)
+        blind = [r for r in rows if "NO CAN" in r.alarms]
+        self.assertGreater(len(blind), 140)
+        self.assertGreater(len({r.cells["rpm"] for r in blind}), 5)          # the rpm moves under NO CAN
+        stale = blackbox.stale_rows(rows)
+        self.assertEqual([r.seq for r in rows if id(r) in stale], [])
+        out, _ = self.tool("show", chip)
+        self.assertIn("The log stops with the engine turning (#%d at %s, session 1)." % (rows[-1].seq, rows[-1].time),
+                      out)
+        self.assertIn("NO CAN with the rpm moving in %d record(s): the rpm message was arriving there" % len(blind),
+                      out)
+        self.assertNotIn("does not move", out.replace("A reading that does not move in those", ""))
+        self.assertNotIn("no record shows the engine turning", out)
+        # the same car, and then the whole computer goes quiet: from there on the rpm does stand still
+        both = self.rows_of(self.make("both.bin", "clock:14:00:00", "nodash:60", "lost:20"))
+        stale = blackbox.stale_rows(both)
+        frozen = [r for r in both if id(r) in stale]
+        self.assertEqual(len({r.cells["rpm"] for r in frozen}), 1)
+        self.assertEqual([r.seq for r in frozen], list(range(frozen[0].seq, both[-1].seq + 1)))
+        last_live = both[both.index(frozen[0]) - 1]
+        self.assertNotEqual(last_live.cells["rpm"], "0")
+        text = "\n".join(blackbox.summarise(both))
+        self.assertIn("The last record that shows the engine turning is #%d at %s, session 1. After it the rpm "
+                      "does not move: %d record(s), to #%d at %s, repeat it to the digit, with NO CAN showing. " % (
+                          last_live.seq, last_live.time, len(frozen), both[-1].seq, both[-1].time), text)
+
+    def test_one_repeat_of_the_rpm_under_no_can_is_not_taken_for_a_dead_feed(self):
+        # Under NO CAN an rpm that repeats once while other readings move is chance on a live engine; twice
+        # running, or with every engine reading standing still, it is the rpm message that is gone.
+        def log(*recs):
+            lines = [blackbox.CSV_HEADER]
+            for n, (rpm, oil, alarms) in enumerate(recs, 1):
+                cells = dict.fromkeys(blackbox.CSV_HEADER.split(","), "0")
+                cells.update(seq=str(n), session="1", time="10:00:%02d" % n, rpm=str(rpm), oil_psi=str(oil),
+                             inj_duty="30", pdm_event="", event_A="", alarm_hex="0x0000000000", alarms=alarms)
+                lines.append(",".join(cells[c] for c in blackbox.CSV_HEADER.split(",")))
+            return blackbox.load_rows("\n".join(lines) + "\n")
+
+        def stale(rows):
+            marked = blackbox.stale_rows(rows)
+            return [r.seq for r in rows if id(r) in marked]
+
+        nc = "NO CAN"
+        self.assertEqual(stale(log((3000, 50, nc), (3100, 51, nc), (3100, 52, nc), (3200, 53, nc))), [1])
+        self.assertEqual(stale(log((3000, 50, ""), (3100, 51, nc), (3100, 51, nc), (3200, 53, nc))), [3])
+        self.assertEqual(stale(log((3000, 50, ""), (3100, 51, nc), (3100, 52, nc), (3100, 53, nc), (3200, 5, nc))),
+                         [3, 4])
+        # the up to four records before NO CAN comes up, when it comes up over an rpm that does not move
+        self.assertEqual(stale(log((2900, 50, ""), (3000, 50, ""), (3000, 50, ""), (3000, 50, ""), (3000, 50, nc))),
+                         [3, 4, 5])
+        self.assertEqual(stale(log(*[(3000, 50, "")] * 7 + [(3000, 50, nc)])), [4, 5, 6, 7, 8])
+        # ... and not when the rpm has moved in the record that brings the alarm
+        self.assertEqual(stale(log((3000, 50, ""), (3000, 50, ""), (3100, 50, nc), (3200, 50, nc))), [])
+        # a stopped engine is not a turning one either way, and is not marked as a repeat in the table
+        rows = log((900, 50, ""), (0, 0, ""), (0, 0, ""), (0, 0, nc), (0, 0, nc))
+        text = "\n".join(blackbox.summarise(rows))
+        self.assertIn("The engine last turns in #1 at 10:00:01, session 1.", text)
+        self.assertNotIn("repeats the last rpm received", text)
+
+    def test_the_engine_computer_comes_back(self):
+        # The computer drops off the bus with the engine turning and is back ten seconds later, engine
+        # stopped. The readings after that are live again - and the tools say so, not "from there on".
+        chip = self.make("back.bin", "clock:14:00:00", "drive:20", "lost:10", "idle:40")
+        rows = self.rows_of(chip)
+        frozen = [r for r in rows if id(r) in blackbox.stale_rows(rows)]
+        back = rows[rows.index(frozen[-1]) + 1]
+        live = rows[rows.index(frozen[0]) - 1]
+        self.assertEqual((back.cells["rpm"], back.alarms), ("0", []))
+        self.assertGreater(len(rows) - rows.index(back), 5)
+        out, _ = self.tool("show", chip)
+        self.assertIn("The last record that shows the engine turning is #%d at %s, session 1." % (live.seq, live.time),
+                      out)
+        self.assertIn("%d record(s), to #%d at %s, repeat it to the digit" % (len(frozen), frozen[-1].seq,
+                                                                           frozen[-1].time), out)
+        self.assertIn("so those records do not show a turning engine. In #%d at %s the rpm is live again and "
+                      "reads 0: the engine stopped somewhere in between, and the log does not say when." % (
+                          back.seq, back.time), out)
+        self.assertNotIn("and the log does not say when the engine stopped", out)
+
+    def test_a_power_up_that_ends_in_repeats_may_have_lost_the_engine_computer(self):
+        # The computer goes quiet and the power goes 2 s later: NO CAN never came up, and the last records
+        # repeat one another to the digit. The tools say what is sure and what is not.
+        chip = self.make("end.bin", "clock:14:00:00", "drive:60", "lost:2")
+        rows = self.rows_of(chip)
+        self.assertEqual(blackbox._ecu(rows[-1]), blackbox._ecu(rows[-2]))
+        self.assertNotEqual(blackbox._ecu(rows[-2]), blackbox._ecu(rows[-3]))
+        self.assertFalse(any("NO CAN" in r.alarms for r in rows))
+        self.assertEqual(blackbox.end_repeats(rows), 1)
+        out, _ = self.tool("show", chip)
+        self.assertIn("The log stops with the engine turning (#%d at %s, session 1). But the last 2 records of "
+                      "that power-up, from #%d at %s, carry the same engine readings to the digit" % (
+                          rows[-1].seq, rows[-1].time, rows[-2].seq, rows[-2].time), out)
+        self.assertIn("The last record sure to show live readings is #%d." % rows[-2].seq, out)
+        # ... the same when the gauge is powered again afterwards to take the dump
+        later = self.make("end2.bin", "clock:16:00:00", "bench:8", image=chip)
+        out, _ = self.tool("show", later)
+        self.assertIn("The engine last turns in #%d at %s, session 1. But the last 2 records of that power-up"
+                      % (rows[-1].seq, rows[-1].time), out)
+        # five or more records that agree are no quiet computer (NO CAN would be up): nothing is said
+        self.assertEqual(blackbox.end_repeats(rows + [rows[-1]] * 4), 0)
+        self.assertEqual(blackbox.end_repeats(rows[:-1]), 0)
+
+    def test_a_picked_session_is_not_called_the_log(self):
+        a = self.make("s1.bin", "clock:08:12:00", "drive:60")
+        b = self.make("s2.bin", "clock:09:40:10", "drive:60", image=a)
+        c = self.make("s3.bin", "clock:16:45:00", "bench:14", image=b)
+        out, _ = self.tool("show", c, "--session", "1")
+        self.assertIn("The records of session 1 stop with the engine turning (#30 at 08:12:59, session 1).", out)
+        self.assertNotIn("The log stops", out)
+        out, _ = self.tool("show", c, "--session", "3")
+        self.assertIn("The engine does not turn anywhere in session 3.", out)
+        self.assertNotIn("in this log", out)
+        out, _ = self.tool("show", c)
+        self.assertIn("The engine last turns in #60 at 09:41:09, session 2.", out)
+
+    def test_decode_does_not_write_the_leftovers_over_the_log_it_has_just_written(self):
+        old = self.make("old.bin", "clock:10:00:00", "alarm:30")
+        chip = self.make("IMG.bin", *self.FMT, "clock:12:00:00", "alarm:6", image=old)
+        for extra in (["--leftovers", self.path("IMG.csv")], ["-o", self.path("one.csv"), "--leftovers",
+                                                             self.path("sub", "..", "one.csv")]):
+            out, err = self.tool("decode", chip, *extra, expect=1)
+            self.assertIn("--leftovers names the file the log itself goes to", err)
+            self.assertFalse(os.path.exists(self.path("IMG.csv")) or os.path.exists(self.path("one.csv")))
+        out, err = self.tool("decode", chip, "-o", chip, expect=1)
+        self.assertIn("-o names the chip image itself", err)
+        out, err = self.tool("decode", chip, "--leftovers", chip, expect=1)
+        self.assertIn("--leftovers names the chip image itself", err)
+        self.assertEqual(read(chip), read(self.path("IMG.bin")))
+        out, _ = self.tool("decode", chip, "--leftovers", self.path("old.csv"))
+        self.assertIn("Wrote 6 record(s)", out)
+        self.assertIn("leftover record(s) to", out)
 
     def test_show_says_when_a_chip_image_dump_did_not_come_through(self):
         capture = self.dump(self.car())
@@ -1200,6 +1341,45 @@ class Reading(SimCase):
                       ["clock:23:59:50", "alarm:30"]):
             image = self.car() if steps is None else self.make("ok.bin", *steps)
             self.assertEqual(blackbox.strays_among(self.rows_of(image)), [])
+
+    def test_two_records_left_in_place_do_not_take_a_good_one_with_them(self):
+        # Two writes fail in a row, and the old records left in their slots carry this log's session
+        # number and times of day right beside the new ones. Old #13 has the very second of #11: held
+        # against #11 it would make the good #12 the odd one out. But the gauge writes one record a
+        # second at most, so #11 and that #13 are not one power-up's: #12 stays, the two old ones go.
+        old = self.make("old8.bin", "clock:10:00:08", "alarm:30")
+        new = self.make("new8.bin", *(self.FMT + ["clock:10:00:00", "drive:24", "fail:5", "alarm:5"]), image=old)
+        rows = self.rows_of(new)
+        self.assertEqual([(r.seq, r.time) for r in rows[10:15]], [
+            (11, "10:00:21"), (12, "10:00:23"), (13, "10:00:21"), (14, "10:00:22"), (15, "10:00:27")])
+        self.assertEqual([r.seq for r in blackbox.strays_among(rows)], [13, 14])
+        out, _ = self.tool("show", new)
+        self.assertIn("15 records, #1 to #17, in 1 session(s) - and 2 more that cannot belong to it", out)
+        for seq, time in ((13, "10:00:21"), (14, "10:00:22")):
+            self.assertIn("NOTE: record #%d (session 1, %s) cannot have been written where it stands: #12 before "
+                          "it and #15 after it are from one power-up (session 1, 10:00:23 and 10:00:27), and it "
+                          "does not come between them." % (seq, time), out)
+        self.assertNotIn("NOTE: record #12", out)
+
+        # the same in small: what a record is named with are the nearest records that are not strays
+        def strays(*times):
+            lines = [blackbox.CSV_HEADER]
+            for n, secs in enumerate(times, 1):
+                cells = dict.fromkeys(blackbox.CSV_HEADER.split(","), "0")
+                cells.update(seq=str(n), session="1", time="10:00:%02d" % secs, pdm_event="", event_A="",
+                             alarm_hex="0x0000000000", alarms="")
+                lines.append(",".join(cells[c] for c in blackbox.CSV_HEADER.split(",")))
+            return [r.seq for r in blackbox.strays_among(blackbox.load_rows("\n".join(lines) + "\n"))]
+
+        self.assertEqual(strays(10, 12, 14, 16, 18, 20), [])
+        self.assertEqual(strays(10, 12, 40, 16, 18, 20), [3])                 # one left behind
+        self.assertEqual(strays(10, 12, 40, 41, 18, 20), [3, 4])              # two, with later times
+        self.assertEqual(strays(10, 12, 5, 6, 18, 20), [3, 4])                # two, with earlier times
+        self.assertEqual(strays(16, 18, 16, 17, 21, 22), [3, 4])              # ... right beside the good ones
+        self.assertEqual(strays(16, 18, 14, 15, 21, 22), [3, 4])
+        self.assertEqual(strays(10, 10, 11, 12, 13, 14), [])                  # a tick that ran late is no stray
+        # where an old record fits between its neighbours to the second, nothing can tell it from a new one
+        self.assertEqual(strays(16, 18, 19, 20, 21, 22), [])
 
     def test_old_logs_are_written_with_an_empty_line_between_them(self):
         a = self.make("a.bin", "clock:08:00:00", "alarm:30")
@@ -1383,6 +1563,18 @@ class Grab(SimCase):
         self.assertEqual(self.saved("csv").count(b"\n") - 1, 300)
         self.assertEqual(blackbox.Image(read(self.after)).csv(), self.saved("csv").decode())
         self.assertIn("Cross-check: the chip image decodes to exactly the gauge's CSV.", out)
+
+    def test_grab_of_a_full_ring_with_a_record_written_as_the_power_went(self):
+        # On a full ring the next record goes into the slot of the oldest one. Written but never counted,
+        # it leaves the gauge's own dump one record short of its count - with nothing damaged.
+        full = self.make("full.bin", "clock:10:00:00", "alarm:3400", "tear:40", "alarm:3")
+        out, err = self.grab(self.serve(full))
+        self.assertIn("The gauge counts 3251 records and its own dump shows 3250: nothing is damaged. Its memory "
+                      "was full, so the record written as the power went (#3400) took the slot of the oldest "
+                      "one, which is gone.", out)
+        self.assertNotIn("history is broken", out + err)
+        self.assertIn("From the chip image: record #3400, written as the power went", out)
+        self.assertEqual(self.saved("csv").count(b"\n") - 1, 3251)
 
     def test_grab(self):
         car = self.car()

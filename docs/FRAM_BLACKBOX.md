@@ -189,17 +189,38 @@ the next drive, which would show it at the wrong time.
 its own.** rpm, oil, coolant, MAP, throttle, lambda, battery and injector
 duty come from the engine computer over CAN, and a record carries them as
 they stand. If the computer goes quiet while the gauge stays powered - a
-cut harness, a dead feed - the recorder runs on for its 30 s (longer while
-a yellow or red alarm is up), and every one of those records repeats the
-last values received. An rpm that stands still to the digit is a computer
-that has stopped talking, not an engine holding its speed. NO CAN marks
-those records, but it takes 3 s to come up (after the 0.5 s that makes a
-frame stale), so the record or two before it are repeats with no mark of
-their own. Both tools go by this: they do not count such a record as a
-turning engine, they point at the last live one, and they say that the log
-cannot tell when the engine stopped. The BMS columns do the same under
-BATT CAN. The fuel sender level is the gauge's own measurement, and a PDM
-that stops reporting leaves its columns empty.
+cut harness, a dead feed - the recorder runs on for its 30 s (up to five
+minutes while a yellow or red alarm is up), and every one of those records
+repeats the last values received. An rpm that stands still to the digit is
+a computer that has stopped talking, not an engine holding its speed.
+
+**NO CAN alone does not say which.** That alarm comes up when *any* of the
+nine messages the gauge reads from the engine computer has been missing
+for 3 s (after the 0.5 s that makes a frame stale). With a dead feed that
+is all nine. But with only the target-AFR broadcast switched off in the
+ECU it is one: NO CAN is then up on a healthy, running engine, and the rpm
+in every record is live. So both tools go by the readings, not by the
+alarm:
+
+* Under NO CAN, a record whose rpm has moved since the record before it is
+  live - a stale value cannot change.
+* A record under NO CAN that repeats the one before it - in every engine
+  reading, or in rpm and injector duty (the two columns the rpm message
+  fills) for two records running - is not counted as a turning engine. Nor
+  are the one to four records just before NO CAN comes up that already
+  repeat the same way: the alarm takes 3 s, so they carry no mark of their
+  own.
+* The tools point at the last live record, count the repeats after it, and
+  say that the log cannot tell when the engine stopped - or, if the
+  computer came back, in which record the rpm is live again.
+* A power-up that ends with the engine turning, in two to five records
+  that agree in every engine reading and no NO CAN, gets a remark: the
+  computer may have gone quiet in those last seconds, before the alarm
+  could come up.
+
+The BMS columns go stale the same way under BATT CAN (the tools do not
+look into those). The fuel sender level is the gauge's own measurement,
+and a PDM that stops reporting leaves its columns empty.
 
 ## Getting the log out
 
@@ -372,7 +393,9 @@ What `show` and the page say about a log, beyond the numbers:
   not lie between theirs. On a chip that has been formatted this is what a
   failed write leaves behind - the slot still holds an older log's record
   of the same number, and the gauge's own dump prints it. Such a record is
-  named and left out of the summary; the files keep it.
+  named and left out of the summary; the files keep it. (One or two in a
+  row are found. An old record whose session number and time of day happen
+  to fit between its neighbours cannot be told from a new one.)
 
 `decode` is the forensic one. The gauge's own CSV stops at the first record
 it cannot read; the image keeps everything, and `decode` recovers what is
@@ -407,16 +430,21 @@ nothing older with that number is left - or when it comes within 5 s of the
 last record, in the same power-up, and does not run on into an old log
 behind it. Where that is not enough it says so, prints the record, and
 keeps it out of the CSV. The test leans on the time of day, so a
-coincidence can fool it: the last record of an old log that happens to lie
-0-5 s after the new log's last one, under the same session number, is
-taken for the record written as the power went; and a record cut off by
-the power loss as the first of its power-up, 0-5 s before the old record
-behind it, is taken for a leftover.
+coincidence can fool it, either way. An old log's record that happens to
+lie 0-5 s after the new log's last one, under the same session number,
+with nothing following it within 5 s (the last of its power-up, or the
+last before a pause in the recording), is taken for the record written as
+the power went. And a record that really was cut off by the power loss is
+taken for a leftover when it does not come within 5 s of the record before
+it (the first of its power-up, or the first after a pause) and happens to
+lie 0-5 s before the old record behind it, under that record's session
+number.
 
 It says exactly what it found and what it could not use. `decode` and
 `parse` will not write over a file that already exists and holds something
-else: `-o` names another file (`decode`) or folder (`parse`). `grab` picks
-a free name by itself.
+else: `-o` names another file (`decode`) or folder (`parse`). `decode`
+also refuses a `--leftovers` file that is the log's own file, and either
+of them being the chip image. `grab` picks a free name by itself.
 
 ### Any serial terminal
 
@@ -470,11 +498,11 @@ Two things never to do:
    engine turned* should end at the time of the incident; sessions after
    it with the engine never turning are the gauge standing powered,
    this dump included (five minutes of records each, at most). If the
-   harness or the engine computer's feed was
-   cut, the gauge logged on for about half a minute with the last readings
-   it had received: both tools mark those records and point at the last
-   live one. Note the date and the gauge-vs-phone clock difference it
-   reports - records carry a time of day, not a date.
+   harness or the engine computer's feed was cut, the gauge logged on for
+   half a minute (up to five with an alarm up) with the last readings it
+   had received: both tools point at the last live record and count the
+   repeats after it. Note the date and the gauge-vs-phone clock difference
+   it reports - records carry a time of day, not a date.
 5. Power the gauge down again.
 6. **Keep the `.txt` and the `.bin`.** Copy them somewhere else.
 
@@ -653,8 +681,9 @@ python3 tools/tests/run_tests.py                    # the whole suite
 The steps a run can be made of are listed at the top of
 `tools/sim/sim_main.cpp`: a drive, an alarm, a bare bench, a parked car
 with an alarm up (`parked:N`), an engine computer that goes quiet
-(`lost:N`), a PDM event, a write that fails or is cut off by a power loss,
-keys from the host.
+(`lost:N`) or stops sending just one of its messages (`nodash:N`), a PDM
+event, a write that fails or is cut off by a power loss, keys from the
+host.
 
 The suite checks the tables `blackbox.py` copies against the firmware
 source, the decoder against the firmware's own CSV, torn and damaged

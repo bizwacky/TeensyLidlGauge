@@ -82,6 +82,18 @@ const RECIPES = {
   stopped: [['clock:13:00:00', 'drive:90', 'alarm:12', 'idle:60'], ['clock:16:45:00', 'bench:14']],
   // the engine computer drops off the bus in mid-drive (a cut harness): the gauge logs on with its last readings
   lost: [['clock:14:00:00', 'drive:20', 'lost:60']],
+  // ... and is back ten seconds later, with the engine stopped
+  back: [['clock:14:00:00', 'drive:20', 'lost:10', 'idle:40']],
+  // ... or goes quiet 2 s before the power goes: NO CAN never comes up, the last records repeat one another
+  endRepeats: [['clock:14:00:00', 'drive:60', 'lost:2']],
+  endRepeatsThenDump: [['clock:14:00:00', 'drive:60', 'lost:2'], ['clock:16:00:00', 'bench:8']],
+  // only ONE of the engine computer's messages is missing (the target-AFR broadcast): NO CAN is up, the rpm is live
+  noDash: [['clock:14:00:00', 'drive:20', 'nodash:300']],
+  noDashThenLost: [['clock:14:00:00', 'nodash:60', 'lost:20']],
+  // a full ring, and the power goes as the next record is written: it lies in the slot of the oldest one
+  fullTail: [['clock:10:00:00', 'alarm:3400', 'tear:40', 'alarm:3']],
+  // after a format the writes of #2 and #3 fail: an old #2 stays in its slot, with a later time than the new #4
+  holeAfterFormat: [['clock:15:55:29', 'alarm:2'], ['clock:15:55:22'].concat(FORMAT, ['alarm:1', 'fail:5', 'alarm:3'])],
   // Monday on the bench; and the same chip after Saturday's drive, which ends in a power cut as a record is written
   monday: [['clock:12:00:00', 'alarm:22']],
   saturday: [['clock:12:00:00', 'alarm:22'], ['clock:15:00:00', 'drive:60', 'alarm:10', 'tear:40', 'alarm:3']],
@@ -98,6 +110,8 @@ const RECIPES = {
   doubtAlone: [['clock:13:00:00', 'alarm:9'], FORMAT.concat(['clock:11:00:00', 'alarm:8'])],
   // after a format, the write of record #6 fails on the bus: its slot keeps the old log's #6
   stray: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:16:00:00', 'alarm:5', 'fail:2', 'alarm:5'])],
+  // ... two writes fail in a row (#13, #14), and the old records left there carry times right beside the new ones
+  strayPair: [['clock:10:00:08', 'alarm:30'], FORMAT.concat(['clock:10:00:00', 'drive:24', 'fail:5', 'alarm:5'])],
   // two formats: what the newest log has not overwritten is left over from two older ones
   twoFormats: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:11:00:00', 'alarm:20']), FORMAT.concat(['clock:12:00:00', 'alarm:8'])],
   // the power goes as a record is written: the record is on the chip, the pointer that counts it is not
@@ -1156,9 +1170,12 @@ test('the engine computer drops off the bus: readings that are only repeats are 
   const marked = last.rows.filter((x) => x.bold);
   eq(marked.map((x) => x.seq), [a.rows[live][0]], 'the row that is marked');
   has(marked[0].head, 'engine last known to be turning', 'its label');
-  has(last.rows.find((x) => x.seq === a.rows[live + 1][0]).head, 'repeats the last engine readings received', 'the repeat is called a repeat');
-  has(last.note, 'The last record that shows the engine turning is #' + a.rows[live][0] + ' at ' + a.rows[live][2], 'the note says where');
-  has(last.note, 'lost the engine computer (NO CAN)', 'and why nothing more is known');
+  has(last.rows.find((x) => x.seq === a.rows[live + 1][0]).head, 'repeats the last rpm received (NO CAN follows)', 'the repeat is called a repeat');
+  has(last.note, 'The last record that shows the engine turning is #' + a.rows[live][0] + ' at ' + a.rows[live][2] + '. After it the rpm does not move: '
+    + (a.rows.length - 1 - live) + ' records, to #' + a.rows[a.rows.length - 1][0] + ' at ' + a.rows[a.rows.length - 1][2] + ', repeat it to the digit, with NO CAN showing from #'
+    + a.rows[firstBlind][0] + ' (the alarm takes 3 s to come up).', 'the note says where, and what is seen after it');
+  has(last.note, 'so those records do not show a turning engine, and the log does not say when the engine stopped.', 'and why nothing more is known');
+  eq(last.asides.filter((t) => /more record/.test(t)).map((t) => /with the engine stopped|NO CAN/.test(t)), [false], 'the records after it are not called anything they may not be');
   lacks(last.note, 'stops with the engine turning', 'a frozen rpm is not a turning engine');
   lacks(last.note, 'with the engine stopped', 'nor a stopped one');
   // tools/blackbox.py says the same of the saved capture
@@ -1166,6 +1183,70 @@ test('the engine computer drops off the bus: readings that are only repeats are 
   fs.writeFileSync(file, (await saved(s, '.txt')).bytes);
   const show = require('child_process').spawnSync('python3', [path.join(REPO, 'tools', 'blackbox.py'), 'show', file], { cwd: REPO });
   has(show.stdout.toString(), 'The last record that shows the engine turning is #' + a.rows[live][0] + ' at ' + a.rows[live][2], 'tools/blackbox.py show');
+  await rules(s);
+});
+
+// What tools/blackbox.py show says of a capture: how many power-ups, and its closing words up to where it turns to
+// the table - in the page's spelling ("3 records", no session number after a record).
+function pythonShow(name, bytes) {
+  const file = path.join(TMP, name + '.txt');
+  fs.writeFileSync(file, bytes);
+  const done = require('child_process').spawnSync('python3', [path.join(REPO, 'tools', 'blackbox.py'), 'show', file], { cwd: REPO, maxBuffer: 64 << 20 });
+  if (done.status !== 0) throw new Failure('tools/blackbox.py show: ' + done.stderr + done.stdout);
+  const out = done.stdout.toString(), lines = out.split('\n');
+  const head = lines.find((line) => /^\d+ records, #/.test(line)) || '';
+  const closing = lines.filter((line) => /^(The (log|engine|last record|records of)|No record in) /.test(line)).pop() || '';
+  const words = closing.replace(/ (The last \d+ record\(s\):|The \d+ record\(s\) up to there.*|Its last \d+ record\(s\):)$/, '')
+    .replace(/, session \d+/g, '').replace(/ \(#\d+[^)]*\)\./, '.').replace(/\b1 record\(s\)/g, '1 record').replace(/record\(s\)/g, 'records');
+  return { out, sessions: +(/ in (\d+) session\(s\)/.exec(head) || [0, 0])[1], words, moving: (out.match(/NO CAN with the rpm moving in (\d+) record/g) || []).length };
+}
+const pageWords = (note) => note.replace(/ (The final \d+ records? before it stops.*|The \d+ records? up to there.*|Its final \d+ records?,.*)$/, '')
+  .replace(/\b1 record, to (#\S+( at [\d:]+)?), repeats it/, '1 record, to $1, repeat it').replace(': the gauge was powered with an alarm showing.', '.');
+
+test('where the engine last turned: the page and tools/blackbox.py show say the same, word for word', async () => {
+  const s = await session(null, {});
+  const said = {};
+  for (const name of ['multi', 'stopped', 'lost', 'back', 'endRepeats', 'endRepeatsThenDump', 'noDash', 'noDashThenLost', 'night', 'monday', 'saturday', 'holeAfterFormat', 'unset']) {
+    const bytes = transcript(image(name), ['clock:17:00:00']);
+    const r = await openFile(s, name + '.txt', bytes), last = await lastRows(s.page), py = pythonShow('words-' + name, bytes);
+    ok(py.words.length > 20, name + ': no closing words found in what tools/blackbox.py show printed: ' + py.out.slice(-300));
+    eq(pageWords(last.note), py.words, name + ': the closing words');
+    eq(+r.sessions, py.sessions, name + ': how many power-ups');
+    eq(await s.page.evaluate(() => document.querySelectorAll('#sessions p[data-moving]').length), py.moving, name + ': sessions with NO CAN over a live rpm');
+    said[name] = last;
+  }
+  // ... and they say the right thing. One message missing: NO CAN is up, the rpm moves, the engine turns.
+  has(said.noDash.note, 'The log stops with the engine turning.', 'NO CAN with a live rpm');
+  lacks(said.noDash.note, 'does not move', 'NO CAN with a live rpm is not a frozen one');
+  eq(said.noDash.title, 'The last moments', 'NO CAN with a live rpm: heading');
+  has(await (async () => { await openFile(s, 'noDash.txt', transcript(image('noDash'), ['clock:17:00:00'])); return s.page.evaluate(() => document.getElementById('sessions').innerText); })(),
+    'NO CAN with the rpm moving in 149 records: the rpm message was arriving there', 'the session card says what NO CAN meant there');
+  // the whole computer goes quiet after that: now the rpm does stand still
+  has(said.noDashThenLost.note, 'After it the rpm does not move: 10 records, to #40 at 14:01:19', 'one message missing, then all of them');
+  has(said.noDashThenLost.note, 'repeat it to the digit, with NO CAN showing. That is what', 'NO CAN was up already: no "from #"');
+  // the computer comes back, engine stopped: the readings are live again, and the page says from where
+  has(said.back.note, 'so those records do not show a turning engine. In #16 at 14:00:31 the rpm is live again and reads 0: the engine stopped somewhere in between, and the log does not say when.', 'the computer came back');
+  lacks(said.back.note, 'and the log does not say when the engine stopped', 'the computer came back: not "from there on"');
+  // the power goes 2 s after the computer went quiet: the last records repeat, NO CAN never came up
+  has(said.endRepeats.note, 'The log stops with the engine turning. But the last 2 records of that power-up, from #30 at 14:00:59, carry the same engine readings to the digit', 'a power-up that ends in repeats');
+  has(said.endRepeats.note, 'The last record sure to show live readings is #30.', 'what is sure');
+  has(said.endRepeatsThenDump.note, 'The engine last turns in #31 at 14:01:01. But the last 2 records of that power-up, from #30 at 14:00:59', 'the same with a later power-up behind it');
+  lacks(said.multi.note, 'carry the same engine readings', 'a drive that just ends');
+  // one session number, two power-ups: across the hole in the numbering the clock runs backwards
+  eq(await (async () => { const r = await openFile(s, 'holeAfterFormat.txt', transcript(image('holeAfterFormat'), ['clock:17:00:00'])); return +r.sessions; })(), 2, 'a hole in the numbering with the clock running backwards splits a session');
+  has((await lastRows(s.page)).asides.join(' | '), 'Another power-up of the gauge begins here, under the same session number', 'and the table says so');
+  eq(s.errors, [], 'script errors');
+});
+
+test('a full ring and a record written as the power went: one record short, and nothing damaged', async () => {
+  const s = await session(new SimGauge({ image: image('fullTail'), steps: ['clock:11:30:00'] }), { fake: {} });
+  await connect(s);
+  await grab(s);
+  const r = await result(s.page);
+  eq([r.level, r.csv, r.image, r.dumpRows, r.rows, r.beyond], ['warn', 'verified', 'verified', '3250', '3251', 'tail:3400'], 'verdict');
+  has(r.verdict, 'The gauge counts 3,251 records and its own log shows 3,250: nothing is damaged. Its memory was full, so the record written as the power went took the slot of the oldest one, which is gone.', 'said in words');
+  lacks(r.verdict, 'a damaged record breaks the history', 'not called damage');
+  has(r.verdict, 'The chip image holds one record more than the log the gauge printed: #3400', 'the record itself');
   await rules(s);
 });
 
@@ -1301,6 +1382,17 @@ test('a record left in place by a failed write, and a file of old logs: named an
   eq(csv.bytes.toString('latin1').trimEnd().split('\n').length, 11, 'the file keeps all ten records');
   const file = path.join(TMP, 'stray.txt');
   has(tool('show', file), note, 'tools/blackbox.py show says the same');
+  // two writes fail in a row, and old #13 has the very second of the new #11: the good #12 between them stays
+  const pair = transcript(image('strayPair'), ['clock:16:30:00']);
+  fs.writeFileSync(path.join(TMP, 'strayPair.txt'), pair);
+  r = await openFile(s, 'strayPair.txt', pair);
+  eq([r.level, +r.dumpRows, +r.rows, +r.strays], ['warn', 17, 15, 2], 'two old records in a row');
+  for (const [seq, time] of [[13, '10:00:21'], [14, '10:00:22']]) {
+    const two = 'NOTE: record #' + seq + ' (session 1, ' + time + ') cannot have been written where it stands: #12 before it and #15 after it are from one power-up (session 1, 10:00:23 and 10:00:27), and it does not come between them.';
+    has(r.verdict, two, 'the old record is named, with the good records on either side');
+    has(tool('show', path.join(TMP, 'strayPair.txt')), two, 'tools/blackbox.py show says the same');
+  }
+  lacks(r.verdict, 'NOTE: record #12', 'the good record before them is not thrown out');
   // a healthy log has none
   r = await openFile(s, 'multi.txt', (await stockGrab()).txt.bytes);
   eq([r.level, +r.strays], ['good', 0], 'a healthy log');

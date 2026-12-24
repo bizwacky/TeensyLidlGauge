@@ -31,6 +31,9 @@
 //             talking and FUEL LOW up: an alarm that stays, engine off
 //   lost:N    N seconds after the ECU went quiet (a cut harness, a dead feed):
 //             its last values stay as they were, NO CAN comes up after 3 s
+//   nodash:N  N seconds running with ONE of the ECU's messages missing (the
+//             target-AFR broadcast): the rpm is live, and NO CAN is up all
+//             the same after 3 s - the firmware raises it for any of them
 //   event:BOX:OUT:VERDICT:AMPS   a PDM output event for the next record
 //   key:TEXT  the host sends these bytes     pump:MS  run the loop MS ms
 //   stall:MS  MS ms go by with the loop not running (one slow pass)
@@ -92,14 +95,16 @@ void fuelCalcGetState(double& remainingGal, double& burnedTotalGal, bool& valid)
 
 // --- the pretend car --------------------------------------------------------------
 
-enum Profile : uint8_t { PROFILE_IDLE = 0, PROFILE_DRIVE, PROFILE_ALARM, PROFILE_BENCH, PROFILE_LOST, PROFILE_PARKED };
+enum Profile : uint8_t { PROFILE_IDLE = 0, PROFILE_DRIVE, PROFILE_ALARM, PROFILE_BENCH, PROFILE_LOST, PROFILE_PARKED,
+                         PROFILE_NODASH };
 
 static Profile  s_profile      = PROFILE_IDLE;
 static bool     s_debugPrint   = true;   // the 1 Hz snapshot main.cpp prints
 static bool     s_clockSet     = true;
 static uint32_t s_clockSecs    = 9 * 3600; // seconds since midnight
 static uint32_t s_runSecs;               // seconds simulated since boot
-static uint32_t s_lostAt;                // s_runSecs when the ECU went quiet (PROFILE_LOST)
+static uint32_t s_lostAt;                // s_runSecs when the ECU went quiet (PROFILE_LOST), or one message did (PROFILE_NODASH)
+static bool     s_lostBlind;             // NO CAN was up already when the ECU went quiet: it stays up
 static uint32_t s_eventAlarmSecs;        // a PDM event keeps its alarm row up this long
 
 static size_t   s_hostRate     = (size_t)-1; // bytes the host takes per pass
@@ -161,11 +166,22 @@ static void applyProfile()
         stampPdmFresh(PDM_E);
         stampPdmFresh(PDM_L);
         g_data.bms.frameLastRxMs[BMS_F_PACK] = millis();
-        g_data.alarms.active[ALARM_NO_CAN] = (t - s_lostAt) >= 3;
+        g_data.alarms.active[ALARM_NO_CAN] = s_lostBlind || (t - s_lostAt) >= 3;
         return;
         }
 
-    stampEcuFresh();
+    if (s_profile == PROFILE_NODASH)
+        {
+        // Every rusEFI frame arrives; the MS dash frame with the AFR target does
+        // not. ecuOnline() (the rpm frame) holds, ecuDataComplete() does not,
+        // and that is what NO CAN watches (alarms.cpp, condNoCan; setMs 3 s).
+        const uint32_t afrSeen = g_data.ecu.frameLastRxMs[ECU_F_AFR_TARGET];
+        stampEcuFresh();
+        g_data.ecu.frameLastRxMs[ECU_F_AFR_TARGET] = afrSeen;
+        g_data.alarms.active[ALARM_NO_CAN] = (t - s_lostAt) >= 3;
+        }
+    else
+        stampEcuFresh();
     stampPdmFresh(PDM_E);
     if (t % 97 < 90) stampPdmFresh(PDM_L); // PDM-L drops out now and then
     g_data.bms.frameLastRxMs[BMS_F_PACK] = millis();
@@ -439,7 +455,14 @@ int main(int argc, char** argv)
         else if (verb == "alarm") { s_profile = PROFILE_ALARM; runMs(num * 1000); }
         else if (verb == "bench") { s_profile = PROFILE_BENCH; runMs(num * 1000); }
         else if (verb == "parked") { s_profile = PROFILE_PARKED; runMs(num * 1000); }
-        else if (verb == "lost")  { s_profile = PROFILE_LOST; s_lostAt = s_runSecs; runMs(num * 1000); }
+        else if (verb == "lost")
+            {
+            s_lostBlind = g_data.alarms.active[ALARM_NO_CAN];
+            s_profile   = PROFILE_LOST;
+            s_lostAt    = s_runSecs;
+            runMs(num * 1000);
+            }
+        else if (verb == "nodash") { s_profile = PROFILE_NODASH; s_lostAt = s_runSecs; runMs(num * 1000); }
         else if (verb == "pump")  { runMs(num); }
         else if (verb == "stall") { g_simMillis += num; } // gauge time passes, the superloop does not run: one slow pass
         else if (verb == "key")   { Serial.rx += arg; }
