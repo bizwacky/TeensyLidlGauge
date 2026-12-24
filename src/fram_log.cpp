@@ -40,6 +40,12 @@
 // longer: the 30 s AFTER a stall or alarm is exactly the evidence a black
 // box exists to keep.
 //
+// One limit on top of that: with the engine NOT turning, at most
+// LOG_ENGINE_OFF_MAX_S seconds are recorded, whatever the alarms do. An
+// alarm that stays up on a parked car - or on a gauge powered by itself to
+// have its log taken - would otherwise write over the whole ring in under
+// an hour. The count starts again when the engine turns, and at power-up.
+//
 // FIELD ENCODING: 8-bit scaled integers, chosen so range and resolution
 // beat the sensors' own honesty (1 kPa, 0.1 V, 1 C at +40 offset, 0.01
 // lambda, 10 mV/cell). A float per field would triple the record and halve
@@ -175,6 +181,8 @@ static double s_lastSavedBurned    = NAN;
 
 static uint32_t s_worthyUntilMs;       // black box records until millis() passes this
 static uint8_t  s_ticksSinceRec = 255; // big, so the first worthy tick logs immediately
+static uint32_t s_engineOffRecS;       // seconds recorded since the engine last turned
+                                       // (or since boot): see LOG_ENGINE_OFF_MAX_S
 
 // --- small helpers ----------------------------------------------------------------
 
@@ -302,10 +310,36 @@ static bool s_dumpSuspendsLog; // console dump in progress - hold new records
 static void blackBoxTick()
     {
     // Update the "worth remembering" window.
-    if (engineTurning() || spicyAlarmActive())
+    const bool turning = engineTurning();
+    if (turning || spicyAlarmActive())
         s_worthyUntilMs = millis() + LOG_GRACE_MS;
     const bool inWindow = (int32_t)(millis() - s_worthyUntilMs) < 0;
-    g_data.fram.logging = inWindow && !s_dumpSuspendsLog;
+
+    // The engine-off allowance. The window above stays open for as long as
+    // a yellow or red alarm does, and a parked car can hold one up for
+    // hours. Every second recorded with the engine not turning is counted;
+    // when the count is full the recorder stops, alarm or no alarm, and
+    // starts again when the engine turns. ("Not turning" is this module's
+    // own test: no fresh rpm frame counts as not turning, so a gauge that
+    // has lost the ECU is limited like a parked one - it cannot tell them
+    // apart.)
+    if (turning)
+        s_engineOffRecS = 0;
+    const bool spent = !turning && s_engineOffRecS >= LOG_ENGINE_OFF_MAX_S;
+    g_data.fram.logHeld = inWindow && spent;
+    if (spent)
+        {
+        // A PDM event rides in "the next record written" (pdm.cpp). With
+        // the recorder stopped that record may be hours away, at the next
+        // engine start, and would put the trip at a time it did not happen.
+        // What cannot be recorded now is not recorded later either.
+        g_data.pdmEvent.pending = false;
+        }
+
+    g_data.fram.logging = inWindow && !spent && !s_dumpSuspendsLog;
+    if (g_data.fram.logging && !turning)
+        s_engineOffRecS++; // this second counts, whether or not a record falls on it
+    g_data.fram.logEngineOffS = s_engineOffRecS;
     if (!g_data.fram.logging)
         return;
 
@@ -930,12 +964,14 @@ static void printInfo()
     else
         strcpy(clock, "unset");
     Serial.printf("#BBX INFO proto=%u layout=%u recsize=%u capacity=%lu chip=%lu present=%u mounted=%u "
-                  "records=%lu nextseq=%lu nextidx=%lu session=%u logging=%u rtc=%s uptime=%lu\n",
+                  "records=%lu nextseq=%lu nextidx=%lu session=%u logging=%u rtc=%s uptime=%lu "
+                  "held=%u offrec=%lu offmax=%lu\n",
                   CONSOLE_PROTO, FRAM_LAYOUT_VERSION, (unsigned)sizeof(LogRecord),
                   (unsigned long)LOG_CAPACITY, (unsigned long)FRAM_SIZE_BYTES,
                   fr.present, s_mounted,
                   (unsigned long)fr.logRecords, (unsigned long)s_logSeq, (unsigned long)s_logIdx,
-                  s_session, fr.logging, clock, (unsigned long)(millis() / 1000));
+                  s_session, fr.logging, clock, (unsigned long)(millis() / 1000),
+                  fr.logHeld, (unsigned long)fr.logEngineOffS, (unsigned long)LOG_ENGINE_OFF_MAX_S);
     }
 
 static void printHelp()

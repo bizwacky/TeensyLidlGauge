@@ -27,6 +27,8 @@
 //   drive:N   N seconds of nominal running (records every 2 s)
 //   alarm:N   N seconds running with OIL LOW up (records every second)
 //   bench:N   N seconds as on a bare bench: no CAN, dial and sender open
+//   parked:N  N seconds powered in the car with the engine stopped, the ECU
+//             talking and FUEL LOW up: an alarm that stays, engine off
 //   lost:N    N seconds after the ECU went quiet (a cut harness, a dead feed):
 //             its last values stay as they were, NO CAN comes up after 3 s
 //   event:BOX:OUT:VERDICT:AMPS   a PDM output event for the next record
@@ -90,7 +92,7 @@ void fuelCalcGetState(double& remainingGal, double& burnedTotalGal, bool& valid)
 
 // --- the pretend car --------------------------------------------------------------
 
-enum Profile : uint8_t { PROFILE_IDLE = 0, PROFILE_DRIVE, PROFILE_ALARM, PROFILE_BENCH, PROFILE_LOST };
+enum Profile : uint8_t { PROFILE_IDLE = 0, PROFILE_DRIVE, PROFILE_ALARM, PROFILE_BENCH, PROFILE_LOST, PROFILE_PARKED };
 
 static Profile  s_profile      = PROFILE_IDLE;
 static bool     s_debugPrint   = true;   // the 1 Hz snapshot main.cpp prints
@@ -168,7 +170,7 @@ static void applyProfile()
     if (t % 97 < 90) stampPdmFresh(PDM_L); // PDM-L drops out now and then
     g_data.bms.frameLastRxMs[BMS_F_PACK] = millis();
 
-    const bool running = (s_profile != PROFILE_IDLE);
+    const bool running = (s_profile != PROFILE_IDLE && s_profile != PROFILE_PARKED);
     e.rpm          = running ? (uint16_t)(3600.0f + wobble(t, 23, 2400.0f)) : 0;
     e.oilPressPsi  = running ? 52.0f + wobble(t, 23, 14.0f) : 0.0f;
     e.oilTempC     = 104.0f + wobble(t, 301, 9.0f);
@@ -208,6 +210,8 @@ static void applyProfile()
         g_data.alarms.active[ALARM_OIL_LOW_CRIT] = true;
         if (t % 9 < 5) g_data.alarms.active[ALARM_CLT_HOT_WARN] = true;
         }
+    if (s_profile == PROFILE_PARKED)
+        g_data.alarms.active[ALARM_FUEL_LOW] = true; // yellow, and it stays: the recorder's engine-off limit is what stops it
     if (e.cltC < 85.0f) g_data.alarms.active[ALARM_CLT_COLD] = true; // blue: never triggers logging
 
     if (s_eventAlarmSecs)
@@ -261,7 +265,7 @@ static void debugPrintLikeness()
     const FramData& fr = g_data.fram;
     if (fr.present)
         Serial.printf("[FRAM] %s log %lu/%lu s%u seq=%lu fuelSaves=%lu w=%lu err=%lu drop=%lu\n",
-                      fr.logging ? "REC " : "idle",
+                      fr.logging ? "REC " : fr.logHeld ? "held" : "idle",
                       (unsigned long)fr.logRecords, (unsigned long)fr.logCapacity,
                       fr.session, (unsigned long)fr.logSeq,
                       (unsigned long)fr.fuelSaves, (unsigned long)fr.writesDone,
@@ -434,6 +438,7 @@ int main(int argc, char** argv)
         else if (verb == "drive") { s_profile = PROFILE_DRIVE; runMs(num * 1000); }
         else if (verb == "alarm") { s_profile = PROFILE_ALARM; runMs(num * 1000); }
         else if (verb == "bench") { s_profile = PROFILE_BENCH; runMs(num * 1000); }
+        else if (verb == "parked") { s_profile = PROFILE_PARKED; runMs(num * 1000); }
         else if (verb == "lost")  { s_profile = PROFILE_LOST; s_lostAt = s_runSecs; runMs(num * 1000); }
         else if (verb == "pump")  { runMs(num); }
         else if (verb == "stall") { g_simMillis += num; } // gauge time passes, the superloop does not run: one slow pass

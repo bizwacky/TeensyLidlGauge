@@ -219,7 +219,7 @@ static void debugPrint()
     const FramData& fr = g_data.fram;
     if (fr.present)
         Serial.printf("[FRAM] %s log %lu/%lu s%u seq=%lu fuelSaves=%lu w=%lu err=%lu drop=%lu\n",
-                      fr.logging ? "REC " : "idle",
+                      fr.logging ? "REC " : fr.logHeld ? "held" : "idle",
                       (unsigned long)fr.logRecords, (unsigned long)fr.logCapacity,
                       fr.session, (unsigned long)fr.logSeq,
                       (unsigned long)fr.fuelSaves, (unsigned long)fr.writesDone,

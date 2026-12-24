@@ -1335,6 +1335,17 @@ static const uint32_t LOG_NOMINAL_EVERY_S = 2;
 static const uint32_t LOG_ALARM_EVERY_S   = 1;
 static const uint32_t LOG_GRACE_MS        = 30000;
 
+// An alarm that STAYS up was the hole in "then halts": FUEL LOW, a tripped
+// output, the open dial input of a gauge powered by itself - each kept the
+// recorder writing a record a second for as long as the power lasted, and
+// 54 minutes of that is the whole ring, crash included. So with the engine
+// NOT turning the recorder gets LOG_ENGINE_OFF_MAX_S seconds of recording
+// and no more - the grace period counted in, however many alarms come and
+// go. Five minutes keeps the aftermath of a stall or a crash and costs at
+// most 300 records (9 % of the ring). The allowance is whole again the
+// moment the engine turns, and at every power-up.
+static const uint32_t LOG_ENGINE_OFF_MAX_S = 300;
+
 // --- watchdog -------------------------------------------------------------------------
 // Hardware watchdog timeout. The 20 ms tick feeds it; if the firmware ever
 // hangs for this long the chip hard-resets and the gauge is back in ~1 s.

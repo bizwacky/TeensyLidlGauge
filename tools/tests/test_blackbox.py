@@ -1221,6 +1221,112 @@ class Reading(SimCase):
 
 # --- the grab tool, on a serial port ---------------------------------------------------------
 
+class Recorder(SimCase):
+    """When the firmware records - the part of it a host tool can see from outside: the records a script
+    of the virtual gauge leaves on the chip, and the status line."""
+
+    LIMIT = int(re.search(r"LOG_ENGINE_OFF_MAX_S\s*=\s*(\d+)\s*;", source("config.h")).group(1))
+    GRACE = int(re.search(r"LOG_GRACE_MS\s*=\s*(\d+)\s*;", source("config.h")).group(1)) // 1000
+
+    def rows_after(self, name, *steps, image=None):
+        return blackbox.load_rows(blackbox.Image(read(self.make(name, *steps, image=image))).csv())
+
+    def status(self, *steps, image=None):
+        return info(bench.sim(*(list(steps) + ["key:i", "pump:300"]), image=image)[0])
+
+    def test_the_limit_is_five_minutes(self):
+        self.assertEqual(self.LIMIT, 300)
+        self.assertEqual(self.GRACE, 30)
+
+    def test_an_alarm_with_the_engine_off_is_recorded_for_the_allowance_and_no_longer(self):
+        # A bare gauge (no CAN, DIALFAIL up) and a parked car (ECU talking, rpm 0, FUEL LOW up):
+        # a record a second, and after LOG_ENGINE_OFF_MAX_S seconds the recorder stops by itself.
+        for script in ("bench", "parked"):
+            rows = self.rows_after(script + ".bin", "clock:10:00:00", "%s:%d" % (script, self.LIMIT * 3 + 17))
+            self.assertEqual(len(rows), self.LIMIT, script)
+            self.assertEqual([r.seq for r in rows], list(range(1, self.LIMIT + 1)), script)
+            self.assertEqual(rows[-1].time, "10:05:00", script)          # one a second, from 10:00:01
+            self.assertTrue(all(r.alarms for r in rows), script)        # the alarm was up to the end
+        short = self.rows_after("short.bin", "clock:10:00:00", "parked:%d" % (self.LIMIT - 40))
+        self.assertEqual(len(short), self.LIMIT - 40)                   # under the limit nothing is cut
+
+    def test_a_running_engine_is_never_limited(self):
+        # alarm: the engine runs with OIL LOW up - a record a second for as long as it lasts
+        rows = self.rows_after("alarm.bin", "clock:10:00:00", "alarm:%d" % (self.LIMIT * 3))
+        self.assertEqual(len(rows), self.LIMIT * 3)
+        rows = self.rows_after("drive.bin", "clock:10:00:00", "drive:%d" % (self.LIMIT * 4))
+        self.assertEqual(len(rows), self.LIMIT * 2)                     # nominal: every 2 s
+
+    def test_the_engine_turning_or_a_power_up_makes_the_allowance_whole(self):
+        much = "parked:%d" % (self.LIMIT + 100)
+        rows = self.rows_after("again.bin", "clock:10:00:00", much, "drive:20", much)
+        off = [r for r in rows if r.cells["rpm"] == "0"]
+        self.assertEqual(len(rows) - len(off), 10)                      # the 20 s of driving
+        self.assertEqual(len(off), 2 * self.LIMIT)
+        # a second power-up on the same chip starts with a whole allowance again
+        first = self.make("p1.bin", "clock:10:00:00", much)
+        both = self.rows_after("p2.bin", "clock:11:00:00", much, image=first)
+        self.assertEqual([sum(1 for r in both if r.session == s) for s in (1, 2)], [self.LIMIT, self.LIMIT])
+
+    def test_the_grace_period_and_every_alarm_count_against_the_same_allowance(self):
+        # engine stops (30 s of grace, engine off), a quiet stretch, then an alarm that stays:
+        # together never more than the allowance, and the status line counts the seconds
+        rows = self.rows_after("mix.bin", "clock:10:00:00", "drive:20", "idle:120", "parked:%d" % (self.LIMIT * 2))
+        last_turn = max(i for i, r in enumerate(rows) if r.cells["rpm"] != "0")
+        off = rows[last_turn + 1:]
+        span = blackbox._run_span(rows[last_turn:])
+        quiet = 120 - self.GRACE                                        # nothing recorded, nothing counted
+        self.assertLessEqual(span - quiet, self.LIMIT + 2)
+        self.assertGreaterEqual(span - quiet, self.LIMIT - 2)
+        self.assertLessEqual(len(off), self.LIMIT)
+        st = self.status("clock:10:00:00", "drive:20", "idle:120", "parked:%d" % (self.LIMIT * 2))
+        self.assertEqual((st["logging"], st["held"], st["offrec"], st["offmax"]),
+                         ("0", "1", str(self.LIMIT), str(self.LIMIT)))
+        # an alarm that comes and goes cannot get more out of it than one that stays
+        flap = ["parked:40", "idle:50"] * 12
+        rows = self.rows_after("flap.bin", "clock:10:00:00", *flap)
+        self.assertLessEqual(blackbox._run_span(rows), 12 * 90)
+        self.assertLessEqual(len(rows), self.LIMIT)
+
+    def test_the_status_line_says_what_the_recorder_is_doing(self):
+        st = self.status("clock:10:00:00", "idle:5")
+        self.assertEqual((st["logging"], st["held"], st["offrec"]), ("0", "0", "0"))
+        st = self.status("clock:10:00:00", "parked:100")
+        self.assertEqual((st["logging"], st["held"], st["offrec"]), ("1", "0", "100"))
+        st = self.status("clock:10:00:00", "parked:100", "drive:10")
+        self.assertEqual((st["logging"], st["held"], st["offrec"]), ("1", "0", "0"))
+        st = self.status("clock:10:00:00", "parked:%d" % (self.LIMIT + 5))
+        self.assertEqual((st["logging"], st["held"], st["offrec"]), ("0", "1", str(self.LIMIT)))
+        # the alarm goes away: nothing asks for records any more, so nothing is held back
+        st = self.status("clock:10:00:00", "parked:%d" % (self.LIMIT + 5), "idle:%d" % (self.GRACE + 5))
+        self.assertEqual((st["logging"], st["held"]), ("0", "0"))
+        # the 1 Hz debug line says the same in a word
+        debug = bench.sim("clock:10:00:00", "parked:%d" % (self.LIMIT + 3), debug=True)[0].decode()
+        fram = [ln for ln in debug.split("\n") if ln.startswith("[FRAM]")]
+        self.assertTrue(fram[self.LIMIT - 1].startswith("[FRAM] REC "), fram[self.LIMIT - 1])
+        self.assertTrue(fram[-1].startswith("[FRAM] held"), fram[-1])
+
+    def test_a_dump_does_not_use_up_the_allowance(self):
+        out = bench.sim("clock:10:00:00", "parked:100", "key:l", "pump:20000", "parked:%d" % self.LIMIT,
+                        "key:i", "pump:300", save=self.path("d.bin"))[0]
+        self.assertEqual(firmware_csv(out).count("\n") - 1, 100)        # the dump saw the first 100
+        rows = blackbox.load_rows(blackbox.Image(read(self.path("d.bin"))).csv())
+        self.assertEqual(len(rows), self.LIMIT)                         # and the 20 s it took cost nothing
+        self.assertEqual(info(out)["held"], "1")
+
+    def test_a_pdm_event_that_could_not_be_recorded_does_not_ride_in_a_later_record(self):
+        # A PDM event waits for the next record written. With the recorder stopped by the limit that
+        # record is the first of the next drive: it must not show a trip that happened minutes before.
+        late = self.rows_after("late.bin", "clock:10:00:00", "parked:%d" % (self.LIMIT + 10),
+                               "event:0:4:1:23", "idle:5", "drive:10")
+        self.assertEqual([r.seq for r in late if r.cells["pdm_event"]], [])
+        self.assertEqual(sum(1 for r in late if r.cells["rpm"] != "0"), 5)
+        # with room left the same event is in the log at once, at the second it happened
+        soon = self.rows_after("soon.bin", "clock:10:00:00", "parked:100", "event:0:4:1:23", "idle:5", "drive:10")
+        hit = [r for r in soon if r.cells["pdm_event"]]
+        self.assertEqual([(r.cells["pdm_event"], r.time[:7]) for r in hit], [("PDME:PUMP:TRP", "10:01:4")])
+
+
 class Grab(SimCase):
     ALLOWED_KEYS = {b"i", b"l", b"r", b"f", b"q"}
 
