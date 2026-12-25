@@ -75,14 +75,23 @@ matter.
 If the chip stops answering (failed, wiring shook loose), the driver counts
 consecutive errors, announces once, and stands down: the gauge runs exactly
 as it did before FRAM existed - fuel seeds from the sender, no black box.
+What it cannot do is say so on the chip: see "the fuel record it leaves
+behind" below.
 
 **At power-up, a read that fails is not taken for an empty chip.** What the
 gauge does next with the chip depends on what it reads there - the header,
 the two log pointers, the fuel slots, the level calibration, the capture
 headers - so each of those reads is tried up to three times
 (`FRAM_READ_TRIES`), and a record whose checksum fails is read again and
-believed only if the chip gives the same bytes twice (I2C has no check on
-its data bytes: one bit flipped on the wire looks like a damaged record).
+believed only if the chip gives the same bytes in two of the looks (I2C has
+no check on its data bytes: one bit flipped on the wire looks like a damaged
+record). A try fails if the transfer ends in an error, if it never ends
+(a read is given up after 2 to 3 ms, a queued write after
+`FRAM_XFER_TIMEOUT_MS`, 5 ms; the bus is then reset), or if the bus driver
+hands back fewer bytes than were asked for without calling it an error -
+which, going by its source, it can (one byte short when its interrupt is
+served late); how often a real bus does any of these has not been
+measured.
 That second look costs a power-up one more read for each slot that is
 empty - about 20 ms on a newly formatted chip, by the bus speed and not
 measured on the gauge - and no waiting: the 5 ms pause between tries
@@ -97,10 +106,50 @@ without the black box and without the fuel memory, like a gauge with no
 chip. (Before this, one failed read of the header at power-up formatted the
 chip, and one failed read of the newer log pointer put the log back by a
 record, which the next record then overwrote - on the very power-up meant
-to read the log out.) A format is checked the same way: every write of it
-is read back and sent again if it did not take (`FRAM_WRITE_TRIES`), and a
-format that still did not complete says `FRAM: FORMAT FAILED` in place of
-`FRAM: format complete` and leaves the chip alone until the next power-up.
+to read the log out.)
+
+**The fuel record it leaves behind.** A power-up that runs without the
+chip - left alone as above, not answering at all, or lost on the way -
+cannot keep the fuel record up, and cannot write down that it did not. The
+next power-up finds the record from before and restores it as it stands:
+the calculated fuel then reads **high by what was burned in between** (and
+lacks a fill made meanwhile) until the tank is next set full (FUEL FILL,
+held 60 s). The gauge does not notice. The sender is not affected, and the
+fuel alarms judge both - either one raises FUEL LOW, and NO GAS - so they
+still come from the sender; what comes late is the calculated figure's
+half, which is the only half left if the sender has failed. So after a
+`FRAM: WARNING` or `FRAM: no response` at power-up, or `FRAM: ... giving
+up on the chip` later, treat the calculated fuel as wrong until the tank
+is next set full. (This is how the gauge has always behaved without its
+chip; it is written down here because the power-up above now chooses that
+over formatting.)
+
+**A format is checked the same way**: every write of it is read back and
+sent again if it did not take (`FRAM_WRITE_TRIES`); the first write that
+still does not take ends it, the gauge says `FRAM: FORMAT FAILED` in place
+of `FRAM: format complete` and leaves the chip alone until the next
+power-up. The header is the first thing a format takes away - from then on
+it reads "being formatted" - and the last thing it writes. So a format that
+stops half-way (the bus fails, the power goes) is done again by the next
+power-up, by itself (`FRAM: the last format was not finished - doing it
+again`), rather than leaving a chip that looks formatted and still holds
+part of the old bookkeeping. If the very first write did not take, nothing
+was changed and the old log is still there: format again.
+
+**Impact captures and the level calibration** have their own slots, read
+after the log is mounted, and a slot that cannot be read is asked a second
+time once the others have been. If a capture slot still cannot be read,
+that power-up stores no captures (`FRAM: WARNING impact capture slot N
+could not be read at power-up`; `e`, `E` and `C` then `Y` answer `impacts:
+not available - ...`): taken for empty, the slot would be the first one
+written to, on top of whatever it holds, under a number that may be its
+own. The black box records as usual meanwhile, with an empty `impact` column, and
+the captures are all there again after the next power-up. If the level
+calibration cannot be read, a LEVEL SET made in that power-up holds until
+power-off and is **not saved** (`IMU: level calibration NOT saved`): the
+record number it would have to outrank is not known. Do it again after the
+next power-up. Both take a bus that fails the same slot twice with good
+reads in between - not seen, but cheap to get right.
 
 ## Memory map
 
@@ -168,7 +217,7 @@ log pointer.
 | gLon50 | 1 | **average** longitudinal g since the previous record × 50 (0.02 g steps, ±2.5 g), + = speeding up. −128 = no IMU data |
 | gLat50 | 1 | average lateral g × 50, + = turning left. −128 = no IMU data |
 | gPeak | 1 | hardest hit since the previous record (total acceleration), square-root companded: g = 320 × (byte / 255)². Steps of 0.14 g at 1 g, 0.4 g at 10 g, 1.4 g at 100 g |
-| impactId | 1 | low byte of the latest impact capture's number, 0 = none yet |
+| impactId | 1 | low byte of the latest impact capture's number, 0 = none since power-up |
 | crc | 2 | CRC-16/CCITT |
 
 Why averages for lon and lat: next to the oil pressure byte they are the
@@ -677,11 +726,22 @@ Two things never to do:
   and Android apps do not go through a tty at all.) This firmware ignores
   bytes that arrive in a burst, which is what echo is - see "The serial
   console". If it has happened: stop, and do not let the gauge record. The
-  old firmware cannot send the chip image, so flash this firmware first -
-  it uses the same record layout (4), mounts the chip as it finds it and
-  erases nothing. Then `blackbox.py grab`, and `blackbox.py decode
-  --leftovers old.csv` on the `.bin` gets back what has not been
-  overwritten.
+  old firmware cannot send the chip image, and what to do next depends on
+  which record layout it wrote:
+  * **Layout 5** (firmware with the IMU: its `l` rows have the `g_lon` to
+    `impact` columns, 32 in all). Flash this firmware: it uses the same
+    layout, mounts the chip as it finds it and erases nothing. Then
+    `blackbox.py grab`, and `blackbox.py decode --leftovers old.csv` on the
+    `.bin` gets back what has not been overwritten.
+  * **Layout 4** (firmware from before the IMU: 28 columns). **Do not flash
+    this firmware.** It formats a layout-4 chip at its first power-up, and
+    the old 40-byte records are then out of reach of both tools (see
+    "Memory map"). Get the chip image some other way first: straight off
+    the chip ("If the gauge will not run"), or with a layout-4 build of
+    this console if you have one (the black-box work was first written
+    against layout 4: the commits before "Merge main (IMU, record layout
+    5)" on its branch have the `r` dump). `blackbox.py decode --leftovers`
+    reads a layout-4 image.
 
 ### After a crash or a failure
 
@@ -749,7 +809,7 @@ One-character commands.
 | `E` | their waveforms as CSV: plain text for a terminal's log file, with no frame and no checksum |
 | any key during a dump | abort it (`q` by convention; `q` with nothing running does nothing) |
 | `C`, then `Y` within 5 s | clear the impact captures, and nothing else. `impacts: CLEAR FAILED` if a slot did not read back blank: send them again |
-| `X`, then `Y` within 5 s | **format**: erases the fuel record, the IMU level calibration and the impact captures, and restarts the log numbering (the old records stay on the ring until new ones overwrite them). Every write of it is read back: `FRAM: format complete` means the chip holds it, `FRAM: FORMAT FAILED` that it does not - the gauge then leaves the chip alone until the next power-up, after which the format can be sent again. Any other byte in between - a key, or noise - calls it off; CR and LF do not (`X`, Enter, `Y` formats). For bench use; a layout-version bump formats automatically |
+| `X`, then `Y` within 5 s | **format**: erases the fuel record, the IMU level calibration and the impact captures, and restarts the log numbering (the old records stay on the ring until new ones overwrite them). Every write of it is read back: `FRAM: format complete` means the chip holds it, `FRAM: FORMAT FAILED` that it does not - the gauge then leaves the chip alone until the next power-up, which does the format again by itself (if the old log is still there instead, the first write never took: send the format again). Any other byte in between - a key, or noise - calls it off; CR and LF do not (`X`, Enter, `Y` formats). For bench use; a layout-version bump formats automatically |
 | anything else | help |
 
 `e`, `E` and `C` are these letters exactly; the others answer to either
@@ -793,7 +853,7 @@ as it stands.
 | `roof_sw` | roof switches as a number: 1 = SW1, 2 = SW2, 4 = SW3 ... 32 = SW6, added up |
 | `g_lon`, `g_lat` | **average** g since the previous record, fore-aft (+ = speeding up) and sideways (+ = turning left), in steps of 0.02 g; empty = the IMU sent nothing |
 | `g_peak` | the hardest hit since the previous record, total g, one decimal (coarse by design: steps of 0.4 g at 10 g, 1.4 g at 100 g); empty = the IMU sent nothing |
-| `impact` | number of the latest impact capture when the record was written (its low byte: 1-255, then round again); empty = none yet |
+| `impact` | number of the latest impact capture when the record was written (its low byte: 1-255, then round again); empty = none since power-up (or, rarely, none being stored: see "The non-blocking write path") |
 | `alarm_hex` | the 40-bit alarm mask, `0x` and ten hex digits; bit n = `AlarmId` n in `vehicle_data.h`, counted from 0 - the catalogue's row n+1 (bit 0 = row 1, OIL LOW red) |
 | `alarms` | the same as names joined by `+`. Several names occur twice in the catalogue, once red and once yellow (OIL LOW, CLT HOT ...) - the mask tells them apart. The PDM rows have no fixed text, so they print as their class - `(ENGINE)`, `(FAN)`, `(VISION)`, `(BODY)`, `(PDM)HOT`, `(PDM)CAN`; `pdm_event` says which load it was |
 
@@ -837,9 +897,12 @@ r   ->  raw: the whole chip as hex, 4096 lines (send 'q' to abort)
   `present=1 mounted=0`: the chip answers, and the gauge leaves it alone
   until the next power-up; there is nothing to dump. `standdown` says why:
   `read` - it could not be read at power-up, and nothing on it was changed;
-  `format` - a format did not complete, and the chip is part old, part new
-  (format again after the next power-up); `no` otherwise. Both tools say
-  which. Firmware from before this sends no `standdown`. Firmware older than this format answers `i` with its help text
+  `format` - a format did not complete (the next power-up does it again;
+  `present` is often 0 as well by then, since a format mostly fails
+  because the chip stops answering - it is a failed format all the same);
+  `no` otherwise. Both tools say which. Firmware from before this sends no
+  `standdown`, and for `present=1 mounted=0` without it the tools claim
+  neither cause. Firmware older than this format answers `i` with its help text
   (`FRAM console: ...`).
 * `status` is `ok`, `aborted` (a key was pressed), `read-error` (the chip
   did not answer, or a record no longer read as it had a moment before
@@ -980,7 +1043,11 @@ with an alarm up (`parked:N`), an engine computer that goes quiet
 (`lost:N`) or stops sending just one of its messages (`nodash:N`), a PDM
 event, an IMU that reads a steady g (`imu:LON,LAT`) and a hit hard enough
 for an impact capture (`hit:G`), a write that fails or is cut off by a
-power loss, keys from the host.
+power loss, bus transfers that fail, never end or come back a byte short
+at a chosen point of a power-up or of a format (`--boot-fail`,
+`--boot-short`, `failafter:`, `shortread:` - the fake bus driver models
+the real library's behaviour after a timeout, as read from its source),
+keys from the host.
 
 The suite checks the tables `blackbox.py` copies against the firmware
 source (the g columns against the firmware's own arithmetic, every value
