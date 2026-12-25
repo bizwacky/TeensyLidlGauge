@@ -11,9 +11,11 @@
 #   python3 -m unittest -v tools/tests/test_blackbox.py -k grab
 # ---------------------------------------------------------------------------
 
+import gzip
 import os
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -33,6 +35,11 @@ REPO = bench.REPO
 TOOL = os.path.join(REPO, "tools", "blackbox.py")
 LEGACY_CAPTURE = os.path.join(bench.FIXTURES, "legacy_capture.txt")
 LEGACY_IMAGE = os.path.join(bench.FIXTURES, "legacy_image.bin")
+# the sim step that lets the next record land whole and loses its pointer update (see sim_main.cpp)
+WHOLE = "tear:%d" % blackbox.REC_SIZE
+# What a gauge with the firmware before the IMU (record layout 4) printed for i, l and r: the virtual gauge
+# built from that firmware, two power-ups, a few seconds of recording between the log dump and the image.
+V4_CAPTURE = os.path.join(bench.FIXTURES, "v4_capture.txt.gz")
 
 DUMP_BOTH = ["key:i", "pump:300", "key:l", "pump:8000", "key:r", "pump:20000"]
 WHY_NO_SIM = None
@@ -143,7 +150,60 @@ class Tables(unittest.TestCase):
         self.assertEqual(const(config, "ENGINE_RUNNING_RPM"), blackbox.ENGINE_RUNNING_RPM)
         self.assertEqual(const(log, "FRAM_LAYOUT_VERSION"), blackbox.LAYOUT)
         self.assertEqual(const(log, "RAW_LINE_BYTES"), blackbox.RAW_LINE_BYTES)
-        self.assertEqual(blackbox.CAPACITY, 3251)
+        # the ring ends where the impact captures begin: 8 slots of 4096 B at the top of the chip
+        slots, each = const(config, "FRAM_EVENT_SLOTS"), const(config, "FRAM_EVENT_SLOT_BYTES")
+        self.assertEqual(blackbox.CHIP_SIZE - slots * each, blackbox.ADDR_EVENTS)
+        self.assertIn("LOG_CAPACITY = (FRAM_ADDR_EVENTS - FRAM_ADDR_LOG) / sizeof(LogRecord);", log)
+        self.assertIn("static_assert(sizeof(LogRecord) == %d," % blackbox.REC_SIZE, log)
+        self.assertEqual((blackbox.LAYOUT, blackbox.REC_SIZE, blackbox.CAPACITY), (5, 44, 2210))
+        self.assertEqual(blackbox.LAYOUT_5.csv_header + "\n",
+                         "".join(re.findall(r'^    "([^"]*)"', log.split("static const char CSV_HEADER[] =")[1]
+                                            .split(";")[0], re.M)).replace("\\n", "\n"))
+        # the layout before, which the tool still reads
+        self.assertEqual(blackbox.LAYOUT_4.geometry, (4, 40, 3251))
+
+    def test_g_cells_print_as_the_firmware_prints_them(self):
+        # Every value the three g bytes of a record can hold, through the firmware's own arithmetic
+        # (src/imu_codec.h, and the two snprintf lines of formatCsvRow) - against the tool's decoding.
+        log = source("fram_log.cpp")
+        self.assertIn("LOG_PEAK_FULL_SCALE_G = 320.0f;", log)
+        self.assertIn('snprintf(gLon,  sizeof(gLon),  "%.2f", r.gLon50 / 50.0f);', log)
+        self.assertIn('snprintf(gPeak, sizeof(gPeak), "%.1f", imuExpandU(r.gPeak, LOG_PEAK_FULL_SCALE_G));', log)
+        cxx = shutil.which(os.environ.get("CXX", "c++"))
+        if cxx is None:
+            self.skipTest("no C++ compiler here")
+        tmp = tempfile.mkdtemp(prefix="bbx-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with open(os.path.join(tmp, "g.cpp"), "w") as f:
+            f.write('#include <stdio.h>\n#include "imu_codec.h"\nint main()\n    {\n'
+                    '    for (int code = 0; code < 256; code++) printf("%.1f\\n", imuExpandU((uint8_t)code, 320.0f));\n'
+                    '    for (int v = -128; v < 128; v++) printf("%.2f\\n", (int8_t)v / 50.0f);\n'
+                    '    return 0;\n    }\n')
+        subprocess.run([cxx, "-O1", "-I", os.path.join(REPO, "src"), os.path.join(tmp, "g.cpp"),
+                        "-o", os.path.join(tmp, "g")], check=True)
+        lines = subprocess.run([os.path.join(tmp, "g")], stdout=subprocess.PIPE, check=True).stdout.decode().split()
+        peaks, means = lines[:256], lines[256:]
+        self.assertEqual((len(peaks), len(means), peaks[0], peaks[255], means[0], means[128]),
+                         (256, 256, "0.0", "320.0", "-2.56", "0.00"))
+        self.assertEqual(blackbox.G_PEAK, peaks)
+
+        def cells(g_lon, g_lat, g_peak, impact):
+            raw = bytearray(blackbox.REC_SIZE)
+            struct.pack_into("<I", raw, 0, 7)
+            struct.pack_into("<bbBB", raw, 38, g_lon, g_lat, g_peak, impact)
+            struct.pack_into("<H", raw, 42, blackbox.crc16(bytes(raw[:42])))
+            row = blackbox.Record(0, bytes(raw)).csv().split(",")
+            at = blackbox.CSV_FIELDS.index("g_lon")
+            self.assertEqual((len(row), row[0]), (len(blackbox.CSV_FIELDS), "7"))
+            return row[at:at + 4]
+
+        for v in range(-127, 128):
+            self.assertEqual(cells(v, -v, 0, 0), [means[v + 128], means[-v + 128], "0.0", ""], v)
+        for code in range(256):
+            self.assertEqual(cells(0, 0, code, code), ["0.00", "0.00", peaks[code], str(code) if code else ""], code)
+        # -128 in the first of them: the IMU sent nothing, and all three cells stay empty
+        self.assertEqual(cells(-128, 25, 200, 3), ["", "", "", "3"])
+        self.assertEqual(cells(25, -128, 0, 0), ["0.50", "-2.56", "0.0", ""])
 
     def test_usb_ids_from_the_macos_registry(self):
         tree = [{"IORegistryEntryName": "USB Serial", "idVendor": 0x16C0, "idProduct": 0x0483,
@@ -276,7 +336,38 @@ class Decoder(SimCase):
 
     def test_decodes_exactly_what_the_firmware_prints(self):
         self.assert_strict_matches_firmware(self.car())
-        self.assert_strict_matches_firmware(LEGACY_IMAGE)
+
+    def test_the_g_columns_and_an_impact(self):
+        # The IMU's part of a record: the average g fore-aft and sideways, the hardest hit, and the
+        # number of the latest impact capture - none of it while the IMU is silent.
+        image = self.make("imu.bin", "clock:10:00:00", "drive:4", "imu:0.5,-0.25", "drive:8", "hit:12.3",
+                          "drive:8", "imu:-1.4,2.2,0.3", "alarm:6", "imu:off", "drive:6")
+        img, csv, _inf = self.assert_strict_matches_firmware(image)
+        rows = [dict(zip(blackbox.CSV_FIELDS, r.split(","))) for r in csv.splitlines()[1:]]
+        g = [(r["g_lon"], r["g_lat"], r["g_peak"], r["impact"]) for r in rows]
+        self.assertEqual(g[0], ("", "", "", ""))                       # before the IMU came alive
+        self.assertIn(("0.50", "-0.24", "1.1", ""), g)                 # cruising: 1.1 g is gravity and the rest
+        hit = max(range(len(g)), key=lambda i: float(g[i][2] or 0))
+        self.assertGreater(float(g[hit][2]), 12.0)
+        self.assertEqual({x[3] for x in g[:hit]}, {""})                # no capture before the hit...
+        self.assertEqual({x[3] for x in g[hit:]}, {"1"})               # ...and its number from then on
+        self.assertIn(("-1.40", "2.20"), [x[:2] for x in g])
+        self.assertEqual(g[-1], ("", "", "", "1"))                     # the IMU gone quiet again
+        # the tool's own summary reads the same file
+        out, _ = self.tool("decode", image)
+        self.assertIn("%d records" % len(rows), out)
+
+    def test_a_chip_of_the_layout_before(self):
+        # 40-byte records, written by firmware from before the IMU. This firmware does not read them:
+        # it formats such a chip at power-up, and its own dump is empty from then on.
+        out = self.dump(LEGACY_IMAGE)
+        self.assertIn(b"FRAM: formatting", out)
+        self.assertEqual(firmware_csv(out), blackbox.CSV_HEADER + "\n")
+        # The tool reads the image as what its header says it is.
+        old = blackbox.Image(read(LEGACY_IMAGE))
+        self.assertEqual((old.lay.version, old.lay.rec_size, old.lay.capacity), (4, 40, 3251))
+        self.assertEqual(old.csv(strict=True).split("\n")[0], blackbox.LAYOUT_4.csv_header)
+        self.assertGreater(len(old.history), 50)
 
     def test_clock_never_set(self):
         image = self.make("noclock.bin", "clock:unset", "drive:30", "alarm:5")
@@ -308,7 +399,7 @@ class Decoder(SimCase):
         self.assertEqual(len(img.history), blackbox.CAPACITY - 1)
 
     def test_record_written_but_power_gone_before_its_pointer(self):
-        for cut in ("tear:40", "tearptr:5"):
+        for cut in (WHOLE, "tearptr:5"):
             image = self.make("orphan.bin", "clock:10:00:00", "alarm:6", cut, "alarm:3")
             img, csv, inf = self.assert_strict_matches_firmware(image)
             self.assertIsNotNone(img.tail, cut)
@@ -342,7 +433,7 @@ class Decoder(SimCase):
         data = bytearray(read(car))
         total = len(blackbox.Image(bytes(data)).history)
         victim = 40                                             # record #41, slot 40
-        data[blackbox.ADDR_LOG + victim * 40 + 9] ^= 0x10
+        data[blackbox.ADDR_LOG + victim * blackbox.REC_SIZE + 9] ^= 0x10
         hurt = self.path("hurt.bin")
         with open(hurt, "wb") as f:
             f.write(data)
@@ -406,7 +497,7 @@ class Decoder(SimCase):
         old = self.make("o.bin", "clock:10:00:00", "alarm:30")
 
         # the power goes as a record is written: it is the new log's, and it is found
-        torn = self.make("t.bin", *(fmt + ["clock:12:00:00", "alarm:6", "tear:40", "alarm:3"]), image=old)
+        torn = self.make("t.bin", *(fmt + ["clock:12:00:00", "alarm:6", WHOLE, "alarm:3"]), image=old)
         img = blackbox.Image(read(torn))
         self.assertIsNotNone(img.tail)
         self.assertEqual((img.tail.seq, img.tail.idx), (img.next_seq, img.next_idx))
@@ -473,7 +564,7 @@ class Decoder(SimCase):
         self.assertNotIn("never indexed", out)
 
         # ...and the same two logs when the power did go as a record was written: said, with why
-        torn = self.make("t.bin", "clock:10:00:00", "alarm:7", "tear:40", "alarm:2", image=self.path("7x.bin"))
+        torn = self.make("t.bin", "clock:10:00:00", "alarm:7", WHOLE, "alarm:2", image=self.path("7x.bin"))
         img = blackbox.Image(read(torn))
         self.assertEqual((img.tail.seq, img.doubt), (img.next_seq, None))
         self.assertIn("1 s after #%d, in the same power-up" % img.history[-1].seq, img.tail_why)
@@ -518,7 +609,7 @@ class Decoder(SimCase):
         for name, steps, victim in (("short", ["clock:10:00:00", "alarm:40"], 20),
                                     ("round", ["clock:10:00:00", "alarm:3400"], 100)):
             data = bytearray(read(self.make(name + ".bin", *steps)))
-            data[blackbox.ADDR_LOG + victim * 40 + 9] ^= 0x10
+            data[blackbox.ADDR_LOG + victim * blackbox.REC_SIZE + 9] ^= 0x10
             hurt = blackbox.Image(bytes(data))
             data[blackbox.ADDR_LOGPTR:blackbox.ADDR_LOGPTR + 32] = b"\xA5" * 32
             img = blackbox.Image(bytes(data))
@@ -543,7 +634,7 @@ class Decoder(SimCase):
 
     def test_a_full_ring_with_the_last_record_unindexed(self):
         # The orphan sits where the oldest record was. That one is gone, not damaged.
-        full = self.make("full.bin", "clock:09:00:00", "alarm:3300", "tear:40", "alarm:3")
+        full = self.make("full.bin", "clock:09:00:00", "alarm:3300", WHOLE, "alarm:3")
         img = blackbox.Image(read(full))
         self.assertIsNotNone(img.tail)
         self.assertEqual((img.unreadable, img.older, img.leftovers), ([], [], []))
@@ -602,7 +693,7 @@ class Captures(SimCase):
 
     def test_a_clean_capture(self):
         parser = self.assert_good(self.capture)
-        self.assertEqual(parser.info["layout"], "4")
+        self.assertEqual(parser.info["layout"], "5")
 
     def test_line_ends_prefixes_and_junk_around_it(self):
         self.assert_good(self.capture.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
@@ -730,7 +821,7 @@ class Captures(SimCase):
         # A damaged record stops the gauge's own dump; the image in the same
         # capture has what lies behind it, and parse/show use it.
         data = bytearray(read(self.image))
-        data[blackbox.ADDR_LOG + 40 * 40 + 9] ^= 0x10            # record #41
+        data[blackbox.ADDR_LOG + 40 * blackbox.REC_SIZE + 9] ^= 0x10     # record #41
         hurt = self.path("hurt.bin")
         with open(hurt, "wb") as f:
             f.write(data)
@@ -875,7 +966,7 @@ class Captures(SimCase):
         # 'r' first: the image holds a record written as the power went. The gauge is
         # powered again and writes its next record over it; then 'l'. That record is
         # nowhere but in the image, and it is shown - not merged, not dropped.
-        torn = self.make("torn.bin", "clock:10:00:00", "alarm:19", "tear:40", "alarm:2")
+        torn = self.make("torn.bin", "clock:10:00:00", "alarm:19", WHOLE, "alarm:2")
         tail = blackbox.Image(read(torn)).tail
         self.assertIsNotNone(tail)
         first = bench.sim("key:r", "pump:20000", image=torn)[0]
@@ -1019,12 +1110,52 @@ class Captures(SimCase):
                 max(int(r[4]) for r in mine), min(running), max(int(r[7]) for r in mine),
                 max(int(r[6]) for r in mine))
             self.assertIn(want, text)
-            oil_low = [r for r in mine if int(r[26], 16) & 1]
+            oil_low = [r for r in mine if int(r[blackbox.CSV_FIELDS.index("alarm_hex")], 16) & 1]
             self.assertIn("OIL LOW (red)      %4d record(s), first #%s %s, last #%s %s" % (
                 len(oil_low), oil_low[0][0], oil_low[0][2], oil_low[-1][0], oil_low[-1][2]), text)
 
 
 # --- what 'show' says of a log: the second review's findings -----------------------------------
+
+class LayoutBefore(unittest.TestCase):
+    """A grab someone still has on file from before the IMU: 40-byte records, 28 columns."""
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="bbx-test-")
+        self.addCleanup(shutil.rmtree, self.dir, True)
+        self.capture = gzip.decompress(read(V4_CAPTURE))
+        self.file = os.path.join(self.dir, "v4.txt")
+        with open(self.file, "wb") as f:
+            f.write(self.capture)
+
+    def tool(self, *args):
+        done = subprocess.run([sys.executable, TOOL] + list(args), stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, timeout=180)
+        self.assertEqual(done.returncode, 0, done.stderr.decode())
+        return done.stdout.decode()
+
+    def test_the_capture_is_read_as_it_always_was(self):
+        self.assertIn(b"#BBX INFO proto=1 layout=4 recsize=40 capacity=3251 ", self.capture)
+        mine = firmware_csv(self.capture)                               # the gauge's own rows, checked by hand
+        self.assertEqual(mine.split("\n")[0], blackbox.LAYOUT_4.csv_header)
+        self.assertEqual(len(blackbox.LAYOUT_4.csv_header.split(",")), 28)
+        out = self.tool("parse", self.file, "-o", os.path.join(self.dir, "out"))
+        self.assertIn("log dump 1: 69 rows - checksum ok", out)
+        self.assertIn("chip image dump 1: 4096 good lines, 0 damaged - checksum ok", out)
+        self.assertIn("From the chip image: 9 record(s), #70 to #78, logged after the CSV dump was taken.", out)
+        self.assertNotIn("does not know record layout", out)
+        saved = read(os.path.join(self.dir, "out", "v4.csv")).decode()
+        self.assertTrue(saved.startswith(mine))                         # those rows, byte for byte...
+        img = blackbox.Image(read(os.path.join(self.dir, "out", "v4.bin")))
+        self.assertEqual((img.lay.version, img.lay.rec_size, img.lay.capacity, len(img.history)), (4, 40, 3251, 78))
+        self.assertEqual(saved, img.csv(strict=True))                   # ...and the nine only the image has
+        out = self.tool("show", self.file)
+        self.assertIn("78 records, #1 to #78, in 2 session(s)", out)
+        self.assertNotIn("NOTE", out)
+        out = self.tool("decode", os.path.join(self.dir, "out", "v4.bin"), "-o", os.path.join(self.dir, "dec.csv"))
+        self.assertIn("chip image: layout 4, formatted 1 time(s)", out)
+        self.assertEqual(read(os.path.join(self.dir, "dec.csv")).decode(), saved)
+
 
 class Reading(SimCase):
     FMT = ["key:X", "pump:300", "key:Y", "pump:500"]
@@ -2084,14 +2215,14 @@ class Grab(SimCase):
     def test_grab_of_a_full_ring_with_a_record_written_as_the_power_went(self):
         # On a full ring the next record goes into the slot of the oldest one. Written but never counted,
         # it leaves the gauge's own dump one record short of its count - with nothing damaged.
-        full = self.make("full.bin", "clock:10:00:00", "alarm:3400", "tear:40", "alarm:3")
+        full = self.make("full.bin", "clock:10:00:00", "alarm:3400", WHOLE, "alarm:3")
         out, err = self.grab(self.serve(full))
-        self.assertIn("The gauge counts 3251 records and its own dump shows 3250: nothing is damaged. Its memory "
+        self.assertIn("The gauge counts 2210 records and its own dump shows 2209: nothing is damaged. Its memory "
                       "was full, so the record written as the power went (#3400) took the slot of the oldest "
                       "one, which is gone.", out)
         self.assertNotIn("history is broken", out + err)
         self.assertIn("From the chip image: record #3400, written as the power went", out)
-        self.assertEqual(self.saved("csv").count(b"\n") - 1, 3251)
+        self.assertEqual(self.saved("csv").count(b"\n") - 1, 2210)
 
     def test_grab(self):
         car = self.car()
@@ -2302,7 +2433,7 @@ class Grab(SimCase):
         self.assertEqual(self.saved("csv").decode()[:len(sent)], sent)
 
     def test_the_record_written_as_the_power_went_is_in_the_saved_log(self):
-        car = self.make("cut.bin", "clock:14:20:00", "drive:60", "alarm:5", "tear:40", "alarm:3")
+        car = self.make("cut.bin", "clock:14:20:00", "drive:60", "alarm:5", WHOLE, "alarm:3")
         whole = blackbox.Image(read(car))
         self.assertIsNotNone(whole.tail)
         out, _ = self.grab(self.serve(car))                     # powered up with nothing to record

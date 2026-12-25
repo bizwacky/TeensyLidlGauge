@@ -505,7 +505,7 @@ table.kv tr:nth-child(even) td { background: none; }
    ===================================================================================== */
 
 const APP_NAME = 'blackbox-web';
-const APP_VERSION = '1.4.0';
+const APP_VERSION = '1.5.0';
 
 // ---- 1. the rules of the wire ----------------------------------------------------------
 
@@ -621,8 +621,13 @@ const isDigit = (code) => code >= 48 && code <= 57;
 // what arrived, and the CRC-32 equal. Nothing here guesses; a block that fails stays in the list, marked failed.
 
 const HEADER_RE = /^seq,session,time(?:,[A-Za-z0-9_]+)*$/;
-const KNOWN_HEADER = 'seq,session,time,ecu_err,rpm,oil_psi,oil_C,clt_C,map_kPa,tps,lambda,lambda_tgt,batt_V,inj_duty,'
-  + 'fuel_sender,fuel_calc,pack_A,cell_min_V,batt_C,pdme_C,pdml_C,pdme_A,pdml_A,pdm_event,event_A,roof_sw,alarm_hex,alarms';
+// The columns of the firmware's CSV. Record layout 5 (the IMU) put four more before the alarms: the average g fore-aft
+// and sideways over the record's interval, the hardest hit in it, and the number of the latest impact capture.
+const HEADER_COMMON = 'seq,session,time,ecu_err,rpm,oil_psi,oil_C,clt_C,map_kPa,tps,lambda,lambda_tgt,batt_V,inj_duty,'
+  + 'fuel_sender,fuel_calc,pack_A,cell_min_V,batt_C,pdme_C,pdml_C,pdme_A,pdml_A,pdm_event,event_A,roof_sw,';
+const HEADER_4 = HEADER_COMMON + 'alarm_hex,alarms';
+const KNOWN_HEADER = HEADER_COMMON + 'g_lon,g_lat,g_peak,impact,alarm_hex,alarms';
+const KNOWN_HEADERS = [KNOWN_HEADER, HEADER_4];             // today's first
 const LF = new Uint8Array([10]);
 
 // "#BBX CSV END rows=61 crc32=9559202D status=ok" -> { kind: 'CSV END', f: { rows: '61', ... } }, or null if it is not
@@ -907,11 +912,16 @@ class CaptureParser {
       else if (ROWISH_RE.test(t)) c.malformed++;
       return;
     }
-    // Rows with no header before them: a terminal log that was switched on late. Read them as the known columns.
-    const s = rowStart(t, 28, -1);
-    if (s >= 0 && /^\d+,\d+,(?:\d\d:\d\d:\d\d|--:--:--)?,\d+,\d+,/.test(t.slice(s))) {
+    // Rows with no header before them: a terminal log that was switched on late. Read them as the known columns -
+    // today's 32, or the 28 of the firmware before the IMU: the number of cells says which.
+    let s = -1, known = null;
+    for (const h of KNOWN_HEADERS) {
+      s = rowStart(t, h.split(',').length, -1);
+      if (s >= 0 && /^\d+,\d+,(?:\d\d:\d\d:\d\d|--:--:--)?,\d+,\d+,/.test(t.slice(s))) { known = h; break; }
+    }
+    if (known) {
       this._open({
-        kind: 'csv', framed: false, announced: this.announced, header: KNOWN_HEADER.split(','), prefix: s, fixedPrefix: -1, rows: [],
+        kind: 'csv', framed: false, announced: this.announced, header: known.split(','), prefix: s, fixedPrefix: -1, rows: [],
         firstSeq: null, lastSeq: null, seqBreaks: 0, stray: 0, malformed: 0, crc: 0, payloadLen: 0,
         end: null, closed: null, verified: false, headerMissing: true
       });
@@ -977,11 +987,11 @@ class CaptureParser {
 
 // ---- 3. the log model ---------------------------------------------------------------------
 
-// The alarm catalogue of record layout 4 (src/vehicle_data.h and src/alarms.cpp): bit n of alarm_hex is row n.
+// The alarm catalogue of record layouts 4 and 5 (src/vehicle_data.h and src/alarms.cpp): bit n of alarm_hex is row n.
 // The log brings the names itself; this table only adds what a CSV cannot carry - the colour each row has on the
 // gauge, and what it means in plain words. It is only believed when the log agrees with it (see nameAlarms).
 // Rows whose name starts with "(" have no fixed text on the gauge: the banner there names the load in trouble.
-const CATALOGUE_LAYOUT = 4;
+const CATALOGUE_LAYOUTS = [4, 5];
 const CATALOGUE = [
   ['OIL LOW', 'red', 'oil pressure dangerously low'],
   ['CLT HOT', 'red', 'coolant dangerously hot'],
@@ -1027,7 +1037,8 @@ const SEV_WORD = { red: 'RED', yellow: 'YELLOW', info: 'INFO', unknown: 'ALARM' 
 const COLUMNS = {
   seq: 'int', session: 'int', ecu_err: 'int', rpm: 'int', oil_psi: 'int', oil_C: 'int', clt_C: 'int', map_kPa: 'int', tps: 'int',
   lambda: 'lambda', lambda_tgt: 'lambda', batt_V: 'dec', inj_duty: 'int', fuel_sender: 'int', fuel_calc: 'int',
-  pack_A: 'int', cell_min_V: 'dec', batt_C: 'int', pdme_C: 'int', pdml_C: 'int', pdme_A: 'int', pdml_A: 'int', event_A: 'int'
+  pack_A: 'int', cell_min_V: 'dec', batt_C: 'int', pdme_C: 'int', pdml_C: 'int', pdme_A: 'int', pdml_A: 'int', event_A: 'int',
+  g_lon: 'dec', g_lat: 'dec', g_peak: 'dec', impact: 'int'
 };
 const INT_RE = /^-?\d+$/;
 const DEC_RE = /^-?\d+(?:\.\d+)?$/;
@@ -1164,7 +1175,7 @@ function nameAlarms(log, layout) {
       bits.forEach((b, k) => { if (!seen.has(b)) seen.set(b, names[k]); });
     }
   }
-  let trusted = layout === null || layout === CATALOGUE_LAYOUT;
+  let trusted = layout === null || CATALOGUE_LAYOUTS.includes(layout);
   for (const [b, name] of seen) {
     const row = CATALOGUE[b];
     if (!row || !(row.dynamic || row.name === name)) trusted = false;
@@ -1340,9 +1351,30 @@ function eventWords(ev) {
 // can also hold a record with exactly the right number that is merely left over from before a format. The number
 // cannot tell the two apart; session and clock sometimes can, and where they cannot this says so.       ("doubt")
 // This is Image in tools/blackbox.py, rule for rule and word for word (a test keeps the two in step), for a chip
-// the gauge itself can read. Returns null for anything else: a chip of another layout, or one whose header or log
-// pointers are unreadable - that one is tools/blackbox.py's business.
-const CHIP = { size: 131072, magic: 0x47303345, layout: 4, recSize: 40, capacity: 3251, ptr: 0x0220, log: 0x0400 };
+// the gauge itself can read. Returns null for anything else: a chip of a layout this page does not know, or one
+// whose header or log pointers are unreadable - that one is tools/blackbox.py's business.
+// Layout 5 (the IMU): records of 44 bytes, and the ring stops at 0x18000 where the impact captures begin. Layout 4,
+// the firmware before it: 40 bytes, and the ring runs to the end of the chip. The chip's header says which.
+const CHIP = { size: 131072, magic: 0x47303345, ptr: 0x0220, log: 0x0400 };
+const CHIP_LAYOUTS = [
+  { layout: 5, recSize: 44, capacity: 2210, header: KNOWN_HEADER },
+  { layout: 4, recSize: 40, capacity: 3251, header: HEADER_4 }
+];
+// The hardest hit is one byte, square-root companded over 320 g (imuExpandU() in src/imu_codec.h): the gauge works
+// g = 320 x (byte / 255) squared out in single precision and prints one decimal. All 256 of them, once.
+const G_PEAK = (() => {
+  const f = Math.fround, out = [];
+  for (let code = 0; code < 256; code++) { const u = f(code / 255); out.push(printf1(f(f(u * u) * 320))); }
+  return out;
+})();
+// "%.1f" of a single-precision number, digit for digit as C prints it: the float's own value is exact in a double,
+// and so is ten times it (far below 2^53 for anything up to 320), so rounding half to even on that product is the
+// correctly rounded decimal.
+function printf1(x) {
+  const t = x * 10, lo = Math.floor(t), d = t - lo;
+  const n = d > 0.5 || (d === 0.5 && lo % 2 === 1) ? lo + 1 : lo;
+  return Math.floor(n / 10) + '.' + (n % 10);
+}
 const PDM_BOX = ['PDME', 'PDML'];
 const PDM_VERDICT = ['', 'TRP', 'OPN', 'FLT'];
 const PDM_TAGS = [    // the fourteen outputs of each power box, as the firmware's CSV names them
@@ -1593,8 +1625,8 @@ function straysAmong(header, rows, breaks) {
 }
 
 // One record as a row of the CSV, character for character as the firmware prints it (formatCsvRow() in
-// src/fram_log.cpp, Record.csv() in tools/blackbox.py). 'at' is where its 40 bytes begin.
-function recordRow(bytes, v, at) {
+// src/fram_log.cpp, Record.csv() in tools/blackbox.py). 'at' is where its bytes begin, 'L' its layout.
+function recordRow(bytes, v, at, L) {
   const u = (o) => bytes[at + o];
   const pad2 = (x) => (x < 10 ? '0' : '') + x;
   const hundredths = (x) => Math.floor(x / 100) + '.' + pad2(x % 100);
@@ -1614,18 +1646,28 @@ function recordRow(bytes, v, at) {
   for (let k = 4; k >= 0; k--) hex += (u(33 + k) < 16 ? '0' : '') + u(33 + k).toString(16).toUpperCase();
   const names = [];
   for (let i = 0; i < CATALOGUE.length; i++) if ((u(33 + (i >> 3)) >> (i & 7)) & 1) names.push(CATALOGUE[i].name);
+  // Layout 5: average g over the record's interval in fiftieths (-128 = the IMU sent nothing: all three cells stay
+  // empty), the hardest hit, and the latest impact capture's number (0 = none yet).
+  const imu = [];
+  if (L.layout >= 5) {
+    const fiftieths = (x) => (x < 0 ? '-' : '') + hundredths(Math.abs(x) * 2);
+    const lon = v.getInt8(at + 38), lat = v.getInt8(at + 39), none = lon === -128;
+    imu.push(none ? '' : fiftieths(lon), none ? '' : fiftieths(lat), none ? '' : G_PEAK[u(40)], u(41) ? String(u(41)) : '');
+  }
   return [v.getUint32(at, true), u(4), clock, v.getUint16(at + 8, true), v.getUint16(at + 10, true), u(12), u(13) - 40, u(14) - 40, u(15), u(16),
     hundredths(u(17)), hundredths(u(18)), Math.floor(u(19) / 10) + '.' + (u(19) % 10), u(20), u(21), u(22), v.getInt8(at + 23),
-    hundredths(100 + u(24)), u(25) - 40, pdmT[0], pdmT[1], pdmA[0], pdmA[1], ev, evA, u(32), '0x' + hex, names.join('+')].join(',');
+    hundredths(100 + u(24)), u(25) - 40, pdmT[0], pdmT[1], pdmA[0], pdmA[1], ev, evA, u(32)].concat(imu, ['0x' + hex, names.join('+')]).join(',');
 }
 
 function readImage(bytes) {
-  const C = CHIP, cap = C.capacity;
+  const C = CHIP;
   if (!bytes || bytes.length !== C.size) return null;
   const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const sound = (at, len) => crc16(bytes.subarray(at, at + len - 2), len - 2) === v.getUint16(at + len - 2, true);
-  if (!sound(0, 32) || v.getUint32(0, true) !== C.magic || v.getUint16(4, true) !== C.layout
-    || v.getUint16(6, true) !== C.recSize || v.getUint32(8, true) !== cap) return null;
+  if (!sound(0, 32) || v.getUint32(0, true) !== C.magic) return null;
+  const L = CHIP_LAYOUTS.find((l) => v.getUint16(4, true) === l.layout && v.getUint16(6, true) === l.recSize && v.getUint32(8, true) === l.capacity);
+  if (!L) return null;
+  const cap = L.capacity;
   const formats = v.getUint32(12, true);
   let ptr = null;                                // two copies of the pointer: the newest readable one counts
   for (let k = 0; k < 2; k++) {
@@ -1635,12 +1677,12 @@ function readImage(bytes) {
   if (!ptr) return null;
   const slots = new Array(cap);                  // every slot of the ring whose own checksum passes
   for (let idx = 0; idx < cap; idx++) {
-    const at = C.log + idx * C.recSize;
-    if (!sound(at, C.recSize)) { slots[idx] = null; continue; }
+    const at = C.log + idx * L.recSize;
+    if (!sound(at, L.recSize)) { slots[idx] = null; continue; }
     const hh = bytes[at + 5], mm = bytes[at + 6], ss = bytes[at + 7];
     slots[idx] = { idx, at, seq: v.getUint32(at, true), session: bytes[at + 4], secs: hh < 24 && mm < 60 && ss < 60 ? hh * 3600 + mm * 60 + ss : null, row: null };
   }
-  const withRow = (r) => { if (r.row === null) r.row = recordRow(bytes, v, r.at); return r; };
+  const withRow = (r) => { if (r.row === null) r.row = recordRow(bytes, v, r.at, L); return r; };
 
   // History: back from the pointer while the records are intact and numbered in step - the gauge's own walk, so
   // exactly what its 'l' prints. The gauge stops at the first break; the numbering does not, so any slot further
@@ -1694,7 +1736,7 @@ function readImage(bytes) {
   }
   if (kind) withRow(cand);
   return {
-    ptr, formats, history, older,
+    ptr, formats, history, older, layout: L.layout, header: L.header,
     unreadable: lost.filter((idx) => !(kind && idx === ptr.idx)).length,    // on a full ring that slot held the oldest record
     leftovers: strays.length - (kind ? 1 : 0),
     tail: kind === 'tail' ? cand : null, doubt: kind === 'doubt' ? cand : null, tailWhy, doubtHow
@@ -1845,7 +1887,7 @@ function buildModel(bytes, meta) {
 function beyondTheLog(m) {
   const c = m.csv, chip = m.chip;
   const out = { same: null, apart: null, imageFirst: false, older: [], newer: [], tail: null, doubt: null, lost: null };
-  if (!chip || !c || !c.framed || !c.verified || !c.header || c.header.join(',') !== KNOWN_HEADER) return out;
+  if (!chip || !c || !c.framed || !c.verified || !c.header || c.header.join(',') !== chip.header) return out;
   out.imageFirst = m.image.order < c.order;
   const rows = new Map();
   let last = -1;
@@ -1881,7 +1923,9 @@ const recWords = (r) => '#' + r.seq + (r.secs === null ? '' : ' at ' + hms(r.sec
 
 // The readings of one record, in words - for a record that is spoken of but is in no table on the page.
 function readingWords(row, layout) {
-  const one = readLog({ header: KNOWN_HEADER.split(','), rows: [row] }, layout);
+  const cells = row.split(',').length;          // a row of today's columns, or of the firmware before the IMU
+  const header = KNOWN_HEADERS.find((h) => h.split(',').length === cells) || KNOWN_HEADER;
+  const one = readLog({ header: header.split(','), rows: [row] }, layout);
   const parts = LAST_COLUMNS.map(([label, unit, name]) => (name === 'rpm' ? '' : label + ' ') + cellText(one, 0, name) + (name === 'rpm' ? ' rpm' : unit ? ' ' + unit : ''));
   const alarms = one.bits[0].map((bit) => one.alarm(bit).name);
   return parts.join(', ') + (alarms.length ? '; alarms: ' + alarms.join(', ') : '; no alarms');
@@ -1927,7 +1971,7 @@ function judge(m) {
     const say = (row) => 'session ' + cell(row, 'session') + (cell(row, 'time') ? ', ' + cell(row, 'time') : '');
     const seq = cell(st.row, 'seq'), old = 'an older log\'s record of the same number, still in its slot because';
     const kept = ' It is left out of what is shown below; the saved files keep it.'
-      + (c.header.join(',') === KNOWN_HEADER ? ' Its readings: ' + readingWords(st.row, m.layout) + '.' : '');
+      + (KNOWN_HEADERS.includes(c.header.join(',')) ? ' Its readings: ' + readingWords(st.row, m.layout) + '.' : '');
     const name = (row) => '#' + cell(row, 'seq') + ' (' + say(row) + ')';
     const where = st.before && st.after ? ', between ' + name(st.before) + ' and ' + name(st.after) + ','
       : st.before ? ', after ' + name(st.before) + ', where the log ends,' : st.after ? ', before ' + name(st.after) + ', where the log begins,'
@@ -3739,7 +3783,7 @@ function chartKey(ev) {
 }
 
 // ---- the full table: every record, drawn a screenful at a time ---------------------------------------
-// 3251 rows of 28 cells built in one go would freeze a phone for seconds. Rows are added 150 at a time as the
+// 2210 rows of 32 cells built in one go would freeze a phone for seconds. Rows are added 150 at a time as the
 // bottom of the list comes into view.
 
 const table = { m: null, a: 0, b: 0, next: 0, newest: false, body: null, watcher: null, more: null };

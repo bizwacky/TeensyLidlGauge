@@ -1,18 +1,23 @@
-# FRAM: fuel persistence + black-box flight recorder
+# FRAM: fuel persistence, black-box flight recorder, impact captures
 
 The gauge carries an Infineon **FM24V10** F-RAM: 128 KB, I2C, nonvolatile.
-It does two jobs:
+It does three jobs:
 
 1. **Fuel record** - the calculated-fuel accumulators survive the kill
    switch. Saved every second they change, restored at boot bit-exactly.
 2. **Black box** - a circular log of one snapshot per second-ish (all gauge
-   fields + active warnings). The ECU's own log is the primary record; this
-   is the backup that survives when that log is lost with the car in a
+   fields + active warnings + g). The ECU's own log is the primary record;
+   this is the backup that survives when that log is lost with the car in a
    hedge.
+3. **Impact captures** - five seconds of high-g waveform around each hard
+   hit, in eight slots of their own. See the section near the end.
+
+It also keeps the IMU's level calibration (`IMU_SETUP.md`).
 
 Code: `src/fram.h/.cpp` (chip driver, non-blocking write queue),
-`src/fram_log.h/.cpp` (record formats, gating, console). Constants:
-the FRAM section of `src/config.h`.
+`src/fram_log.h/.cpp` (record formats, gating, console),
+`src/fram_events.h/.cpp` (the impact captures). Constants: the FRAM section
+of `src/config.h`.
 
 ## Why F-RAM (and why the design looks like this)
 
@@ -41,7 +46,7 @@ its life. Two consequences shape everything here:
 
 Bus speed is 1 MHz ("Fast-mode Plus") - the chip's fastest mode short of
 Hs-mode, which the Teensy's I2C peripheral doesn't speak. At 1 MHz a byte
-costs ~9 µs; a full 40-byte record plus addressing ~0.4 ms of *bus* time,
+costs ~9 µs; a full 44-byte record plus addressing ~0.4 ms of *bus* time,
 and ~0 CPU time (see next section).
 
 ## The non-blocking write path
@@ -60,8 +65,12 @@ framWriteAsync(addr, data, len)      framPump()  (every superloop pass)
 
 The superloop never waits on the bus. Worst case per 1 s tick is three
 queued writes (log record + head pointer + fuel record) ≈ 0.8 ms of bus
-time ≈ 0.08% duty. Reads *are* blocking (boot recovery, console dump only)
-- simplicity wins where latency doesn't matter.
+time ≈ 0.08% duty. While an impact capture is being recorded it adds one
+39-byte write every 50 ms (three per 20 ms tick for the first 0.15 s), and
+it only queues while at least five of the eight queue entries are free, so
+the once-a-second records never find the queue full. Reads *are* blocking
+(boot recovery, console dump only) - simplicity wins where latency doesn't
+matter.
 
 If the chip stops answering (failed, wiring shook loose), the driver counts
 consecutive errors, announces once, and stands down: the gauge runs exactly
@@ -70,11 +79,21 @@ as it did before FRAM existed - fuel seeds from the sender, no black box.
 ## Memory map
 
 ```
-0x00000   header        32 B          magic "E30G", layout version, geometry
-0x00020   fuel ring     16 x 32 B     slot = seq % 16
-0x00220   log head ptr   2 x 16 B     slot = seq % 2 (ping-pong)
-0x00400   black box   3251 x 40 B     circular ring to the end of the chip
+0x00000   header          32 B          magic "E30G", layout version, geometry
+0x00020   fuel ring       16 x 32 B     slot = seq % 16
+0x00220   log head ptr     2 x 16 B     slot = seq % 2 (ping-pong)
+0x00240   IMU level cal    2 x 32 B     slot = seq % 2 (ping-pong)
+0x00400   black box     2210 x 44 B     circular ring (95 KB)
+0x18000   impact captures  8 x 4096 B   to the end of the chip (32 KB)
 ```
+
+**The trade between the last two.** The capture slots are carved out of what
+used to be ring. Each slot costs the black box 93 records: 3 minutes at the
+nominal cadence, 1.5 minutes at the alarm cadence. With eight slots the ring
+holds 74 minutes of nominal running, 37 minutes if a warning is up the whole
+time. The slot count is `FRAM_EVENT_SLOTS` in `config.h`; four slots would
+give 86 / 43 minutes, twelve 61 / 31. The captures can never grow beyond
+their slots, so a rough stage cannot shorten the engine log.
 
 Any change to a record layout must bump `FRAM_LAYOUT_VERSION` in
 `fram_log.cpp`; the header check then treats the chip as foreign and
@@ -96,7 +115,11 @@ by the next one logged: one second of log, the accepted loss. Until then it
 is still on the chip, and `blackbox.py` reads it out of a chip image (see
 "Getting the log out").
 
-**Black-box record** (40 B, encodings chosen to out-resolve the sensors):
+**IMU level calibration** (32 B): seq, the direction of "up" measured by
+the LEVEL SET gesture as three floats, CRC. Two alternating slots, like the
+log pointer.
+
+**Black-box record** (44 B, encodings chosen to out-resolve the sensors):
 
 | field | size | encoding |
 |---|---|---|
@@ -116,7 +139,15 @@ is still on the chip, and `blackbox.py` reads it out of a chip image (see
 | pdmEventAmps | 1 | 1 A. For a trip: the highest current seen while the output was on. Otherwise the current when the verdict changed |
 | roofBits | 1 | roof switches, bit 0 = SW1 on … bit 5 = SW6 on |
 | alarmBits | 5 | bit n = `AlarmId` n active (byte n/8, bit n%8) |
+| gLon50 | 1 | **average** longitudinal g since the previous record × 50 (0.02 g steps, ±2.5 g), + = speeding up. −128 = no IMU data |
+| gLat50 | 1 | average lateral g × 50, + = turning left. −128 = no IMU data |
+| gPeak | 1 | hardest hit since the previous record (total acceleration), square-root companded: g = 320 × (byte / 255)². Steps of 0.14 g at 1 g, 0.4 g at 10 g, 1.4 g at 100 g |
+| impactId | 1 | low byte of the latest impact capture's number, 0 = none yet |
 | crc | 2 | CRC-16/CCITT |
+
+Why averages for lon and lat: next to the oil pressure byte they are the
+oil-surge detector. Pressure that sags only while `g_lat` sits at 1 g for
+seconds is the pickup uncovering, not the pump or the bearings.
 
 Layout version 2 (Sept 2026): `DIALFAIL` joined the alarm catalog between
 `NO CAN` and `BATTCOLD`, renumbering every `alarmBits` bit below it.
@@ -131,10 +162,20 @@ and was re-ordered (the PDM rows), which a 32-bit mask cannot hold. The
 record grew from 32 to 40 bytes: a 40-bit alarm mask plus the PDM and roof
 switch fields above. The ring holds 3251 records instead of 4064.
 
+Layout version 5 (Nov 2026): the IMU. The record grew from 40 to 44 bytes
+(the four g fields above), the top 32 KB of the chip became the impact
+capture slots, and the level calibration got two slots in the bookkeeping
+area. The ring holds 2210 records instead of 3251.
+
 A chip formatted by older firmware reformats on first boot (fuel record +
-log lost - nothing else changed). **Before flashing v4 onto a gauge that has
+log lost - nothing else changed). **Before flashing v5 onto a gauge that has
 been in the car, note the fuel on board:** the calculated-fuel record is
-erased with the format and re-seeds from the sender.
+erased with the format and re-seeds from the sender. **And take the log off
+it first** if it holds anything worth keeping (see "Getting the log out";
+with firmware too old for the framed dumps, both tools still read what its
+`l` prints): the format restarts the log, and what stays on the ring is in
+the old 40-byte layout, which neither the new firmware's `l` nor
+`blackbox.py decode` picks out of a chip formatted for the new one.
 
 ## When the black box records
 
@@ -148,15 +189,20 @@ for - then halts. When recording starts again, the very second that called
 for it is the first record.
 
 Cadence: every 2 s nominal, every 1 s while an alarm is up
-(`LOG_NOMINAL_EVERY_S` / `LOG_ALARM_EVERY_S`). The 3251-record ring
-therefore holds **~1.8 h of nominal running**, ~54 min of continuous-alarm
-running, oldest overwritten first.
+(`LOG_NOMINAL_EVERY_S` / `LOG_ALARM_EVERY_S`). The 2210-record ring
+therefore holds **~74 min of nominal running**, ~37 min of continuous-alarm
+running, oldest overwritten first. A realistic engine failure - an hour of
+nominal running, then a minute or two of alarms - fits with room to spare.
+
+The g fields cover the time since the previous record: two seconds
+normally, one while an alarm is up. Impacts do not change the cadence or
+start the recorder on their own; they have their own store.
 
 **With the engine not turning, the recorder runs for five minutes at
 most** (`LOG_ENGINE_OFF_MAX_S`, 300 s). An alarm that stays up - FUEL LOW,
 a tripped output, the open dial input of a gauge powered by itself - would
 otherwise keep it writing a record a second for as long as the power
-lasts, and 54 minutes of that is the whole ring, the last drive included.
+lasts, and 37 minutes of that is the whole ring, the last drive included.
 So every second recorded with the engine stopped counts against one
 allowance - the 30 s of grace included, however many alarms come and go.
 When it is used up the recorder stops, and the `[FRAM]` debug line says
@@ -166,12 +212,12 @@ is never limited. What follows:
 
 * A stall or a crash keeps its aftermath: up to five minutes of it, a
   record a second while an alarm is up. That is at most 300 of the ring's
-  3251 records (9 %) for each time the engine stops.
+  2210 records (14 %) for each time the engine stops.
 * **A gauge powered on its own still records, for those five minutes.**
   Out of the car, or with only +12 V and ground connected, its mode dial
   input is open: DIALFAIL comes up after 2 s (`ROTARY_OPEN_MS`) and the
   recorder starts. Every power-up has a whole allowance, so every one can
-  add up to 300 records: eleven power-ups of five minutes each, with an
+  add up to 300 records: eight power-ups of five minutes each, with an
   alarm showing and the engine stopped, go once round the ring. The limit
   bounds what one sitting costs, not what repeated ones do.
 * Once the allowance is used up, **nothing is recorded until the engine
@@ -280,7 +326,7 @@ the bench, not at a crash.
   bench - if the port shows up, it works. (The cable the gauge is flashed
   through evidently works with that computer.)
 * **A powered gauge can still cost history - five minutes' worth at a
-  time.** The ring holds the last 3251 records. With the engine stopped
+  time.** The ring holds the last 2210 records. With the engine stopped
   and a yellow or red alarm up - FUEL LOW, DIALFAIL, a tripped PDM output -
   the recorder writes a record a second, over the oldest ones once the
   ring is full, and stops by itself after five minutes: 300 records at
@@ -289,7 +335,7 @@ the bench, not at a crash.
   dump. A dump itself is safe: the recorder waits while one runs, and the
   wait does not count against the five minutes.
   (A gauge whose status line has no `offmax=` runs firmware from before
-  this limit. That one records for as long as the alarm stays up, and 54
+  this limit. That one records for as long as the alarm stays up, and 37
   minutes of it takes the ring right round. Both tools say so when they
   find such a gauge recording; when it is at rest they say nothing, and
   the `#BBX INFO` line in the capture shows whether `offmax=` is there.)
@@ -322,7 +368,7 @@ on a phone, **Share...** hands the capture and the CSV to another app.
 |---|---|
 | `blackbox-YYYYMMDD-HHMMSS.txt` | the capture: everything the gauge said, as it said it. Keep this one - the other two can be remade from it |
 | `...csv` | the log, ready for a spreadsheet |
-| `...bin` | the chip image, 131072 bytes, for `blackbox.py decode` |
+| `...bin` | the chip image, 131072 bytes, for `blackbox.py decode`. The impact captures are in it too: they are its top 32 KB |
 
 A dump that did not pass its check is never saved under the plain name.
 What arrived of a damaged log is `...-INCOMPLETE.csv`; a chip image that
@@ -580,7 +626,7 @@ address 0x50 holds the first 64 KB and 0x51 the second, each with a
 two-byte address and plain sequential reads. Save the 131072 bytes, lower
 half first, and give the file to `blackbox.py decode`. Moving the chip to a
 working gauge and pressing `r` works as well, with two cautions. That gauge
-must run firmware with the same record layout (`layout=4` in its `i`
+must run firmware with the same record layout (`layout=5` in its `i`
 line): any other formats the chip the moment it boots - the records stay
 on the ring, and `decode` still reads them, but the fuel record and the
 numbering are gone. And it will mount the chip and record onto it like any
@@ -597,9 +643,15 @@ One-character commands.
 | `l` | the log as **CSV**, oldest record first |
 | `r` | the **whole chip, raw**, as hex lines |
 | `f` | the 16 fuel slots (the persistence machinery, visible) |
+| `e` | the impact captures, one summary each (see "Impact captures") |
+| `E` | their waveforms as CSV: plain text for a terminal's log file, with no frame and no checksum |
 | any key during a dump | abort it (`q` by convention; `q` with nothing running does nothing) |
-| `X`, then `Y` within 5 s | **format**: erases the fuel record and restarts the log numbering (the old records stay on the ring until new ones overwrite them). Any other byte in between - a key, or noise - calls it off; CR and LF do not (`X`, Enter, `Y` formats). For bench use; a layout-version bump formats automatically |
+| `C`, then `Y` within 5 s | clear the impact captures, and nothing else |
+| `X`, then `Y` within 5 s | **format**: erases the fuel record, the IMU level calibration and the impact captures, and restarts the log numbering (the old records stay on the ring until new ones overwrite them). Any other byte in between - a key, or noise - calls it off; CR and LF do not (`X`, Enter, `Y` formats). For bench use; a layout-version bump formats automatically |
 | anything else | help |
+
+`e`, `E` and `C` are these letters exactly; the others answer to either
+case. `Y` only ever confirms the key sent straight before it.
 
 **A key only counts if it comes alone**: no other byte within 50 ms before
 or after it. CR and LF do not count as bytes for this, so a terminal that
@@ -637,6 +689,9 @@ as it stands.
 | `pdme_C`, `pdml_C`, `pdme_A`, `pdml_A` | each PDM's board temperature and total current; empty = that box was not reporting |
 | `pdm_event`, `event_A` | a PDM output event since the previous record, as `PDME:PUMP:TRP` (box : load : TRP tripped / OPN open load / FLT fault), and its current; empty = none |
 | `roof_sw` | roof switches as a number: 1 = SW1, 2 = SW2, 4 = SW3 ... 32 = SW6, added up |
+| `g_lon`, `g_lat` | **average** g since the previous record, fore-aft (+ = speeding up) and sideways (+ = turning left), in steps of 0.02 g; empty = the IMU sent nothing |
+| `g_peak` | the hardest hit since the previous record, total g, one decimal (coarse by design: steps of 0.4 g at 10 g, 1.4 g at 100 g); empty = the IMU sent nothing |
+| `impact` | number of the latest impact capture when the record was written (its low byte: 1-255, then round again); empty = none yet |
 | `alarm_hex` | the 40-bit alarm mask, `0x` and ten hex digits; bit n = `AlarmId` n in `vehicle_data.h`, counted from 0 - the catalogue's row n+1 (bit 0 = row 1, OIL LOW red) |
 | `alarms` | the same as names joined by `+`. Several names occur twice in the catalogue, once red and once yellow (OIL LOW, CLT HOT ...) - the mask tells them apart. The PDM rows have no fixed text, so they print as their class - `(ENGINE)`, `(FAN)`, `(VISION)`, `(BODY)`, `(PDM)HOT`, `(PDM)CAN`; `pdm_event` says which load it was |
 
@@ -647,7 +702,7 @@ Lines a program needs start with `#BBX`. Everything else (`log: ...`,
 appear between blocks at any time. Payload lines end in a bare LF.
 
 ```
-i   ->  #BBX INFO proto=1 layout=4 recsize=40 capacity=3251 chip=131072 present=1 mounted=1
+i   ->  #BBX INFO proto=1 layout=5 recsize=44 capacity=2210 chip=131072 present=1 mounted=1
         records=61 nextseq=62 nextidx=61 session=3 logging=0 rtc=09:05:32 uptime=3
         held=0 offrec=0 offmax=300                                                  (one line)
 
@@ -707,7 +762,14 @@ r   ->  raw: the whole chip as hex, 4096 lines (send 'q' to abort)
 * **Keys: one at a time, 100 ms or more apart** (the rule above), and none
   while a dump runs unless to abort it. Never `X` or `Y`.
 * An empty log is a CSV block like any other: `rows=0`, the header line,
-  `crc32=6E2E7251`.
+  `crc32=AF2EE92F`.
+
+**Record layout 4** (firmware from before the IMU, `layout=4 recsize=40
+capacity=3251` in the INFO line): the same format with 28 columns - no
+`g_lon`, `g_lat`, `g_peak`, `impact` - and a chip image whose ring runs to
+the end of the chip in 40-byte records. Both tools still read its
+captures, CSVs and images; the INFO line, the CSV's header and the chip's
+own header say which layout a file is.
 
 Firmware before this format (no `i`, no `r`): `l` prints
 `log: N readable records, oldest first:`, the header, the rows and
@@ -717,14 +779,82 @@ Its `time` is `--:--:--` when unset, `roof_sw` is two hex digits and
 `alarm_hex` ten hex digits without the prefix. Both tools read it.
 
 The 1 Hz `[FRAM]` debug line shows health at a glance:
-`REC`/`idle` (gating verdict), `log 123/3251` (records in ring), `s2`
+`REC`/`idle` (gating verdict), `log 123/2210` (records in ring), `s2`
 (session), `w=`/`err=`/`drop=` (write/error/queue-drop counters - the
 latter two should sit at 0 forever).
 
+## Impact captures
+
+When the IMU's high-g channel stays at or above the trigger level
+(`IMU_EVENT_TRIGGER_G`, 6 g to start with) for two samples in a row,
+`motion.cpp` declares an impact and `fram_events.cpp` stores five seconds
+around it: one second from before the trigger, four after. What triggers,
+how to tune it and how to read captures out are in `IMU_SETUP.md`; this
+section is the storage.
+
+**One slot is one capture**, 4096 bytes:
+
+```
++0      header, copy A    64 B
++64     header, copy B    64 B
++128    100 blocks x 39 B   the waveform, oldest first
++4028   unused              68 B
+```
+
+**A block** is 50 ms: 12 frames of (lon, lat, vert), one byte each, then
+three attitude bytes for the end of the block (roll / 2 °, pitch °, yaw
+rate / 4 °/s). A frame is four high-g samples (4.2 ms); per axis it keeps
+the sample of largest size, so the decimation loses no peak. The bytes are
+square-root companded: g = fullScale × (byte / 127)², signed, with the full
+scale in the header. A decoded sample is within 0.35 g at 6 g and 1.4 g at
+100 g. That is a waveform to look at; the exact peaks are in the header as
+16-bit values.
+
+**The header** (64 B, CRC'd): capture number, state (recording / complete),
+blocks on the chip, black-box sequence number, session and RTC time at the
+trigger, the geometry needed to decode the blocks (sample rate, decimation,
+frames per block, full scale, where in the capture the trigger fell), the
+trigger level, rpm and throttle, and the results: peak total acceleration
+and where it occurred, per-axis peaks, time above the trigger level,
+delta-v per axis, and the air time if the hit was a landing.
+
+**Written as it happens.** The capture that matters most is the one that
+ends with the power gone, so nothing waits for the end of the window:
+
+- At the trigger both header copies are written, then the lead-in blocks
+  already in RAM, three per tick.
+- Each further block is written as it completes, 50 ms after the previous.
+- Every 0.5 s one header copy is rewritten with the block count and the
+  peaks so far. The two copies alternate, so the one being written when the
+  power dies is never the only one.
+- A last header marks the capture complete.
+
+Reading back uses the same rule as the rest of the chip: of the two header
+copies, the newest whose CRC passes wins. A capture cut short by the kill
+switch lists as `INCOMPLETE` with the blocks it has, and has lost at most
+the last half second.
+
+**Which slot a new capture takes.** An empty one if there is one. Otherwise
+the oldest capture, except that the `IMU_EVENT_KEEP_BIGGEST` (two) hardest
+hits on the chip are never the victim. So the chip always holds the two
+biggest hits it has ever seen and the six most recent others. The crash is
+not pushed out by the bumps of the drive home. The keepers stay until the
+captures are cleared (`C`, `Y`): do that after reading out anything worth
+keeping.
+
+Captures are numbered from 1 and the numbering continues across power
+cycles. The same number goes out on CAN (`Lua: Gauge 8` in the ECU's log)
+and, as its low byte, into every black-box record, so a capture can be
+found in either log and the other way round.
+
+If the FRAM is missing, impacts are still detected and reported on CAN; they
+are just not kept.
+
 ## Testing without a gauge
 
-`tools/sim` builds this firmware's own `fram_log.cpp` and `fram.cpp` for
-the laptop, against a modelled FM24V10 and USB port ("virtual gauge"). It
+`tools/sim` builds this firmware's own `fram_log.cpp` and `fram.cpp` (and
+the impact-capture store and motion code they call) for the laptop,
+against a modelled FM24V10 and USB port ("virtual gauge"). It
 writes real chip images - drive ten minutes, raise an alarm, cut the power
 in the middle of a record - and it can stand in for the gauge on a serial
 port, which is how the tools are tested:
@@ -740,14 +870,21 @@ The steps a run can be made of are listed at the top of
 `tools/sim/sim_main.cpp`: a drive, an alarm, a bare bench, a parked car
 with an alarm up (`parked:N`), an engine computer that goes quiet
 (`lost:N`) or stops sending just one of its messages (`nodash:N`), a PDM
-event, a write that fails or is cut off by a power loss, keys from the
-host.
+event, an IMU that reads a steady g (`imu:LON,LAT`) and a hit hard enough
+for an impact capture (`hit:G`), a write that fails or is cut off by a
+power loss, keys from the host.
 
 The suite checks the tables `blackbox.py` copies against the firmware
-source, the decoder against the firmware's own CSV, torn and damaged
-chips, damaged captures, whole grabs over a pseudo-terminal with faults
-put on the wire, the echo case on a real tty, and the web page in a
-headless browser with a virtual gauge behind a fake USB port.
+source (the g columns against the firmware's own arithmetic, every value
+their bytes can take), the decoder against the firmware's own CSV, torn
+and damaged chips, damaged captures, a capture from the firmware before
+the IMU, whole grabs over a pseudo-terminal with faults put on the wire,
+the echo case on a real tty, and the web page in a headless browser with a
+virtual gauge behind a fake USB port.
+
+`test/host/run.sh` is the firmware's other PC-side test: the motion and
+impact-capture code and the CAN frames, built a second way against its own
+stand-ins (see `IMU_SETUP.md`).
 
 ## Bench checklist
 

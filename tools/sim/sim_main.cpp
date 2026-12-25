@@ -2,8 +2,9 @@
 // Rally CAN Gauge - "virtual gauge": the real black-box code on a laptop
 // ---------------------------------------------------------------------------
 // This program links the gauge's own src/fram_log.cpp and src/fram.cpp (plus
-// the alarm/PDM tables they print from) against the stand-ins in fake/, and
-// plays the part of main.cpp's superloop around them. Two uses:
+// the alarm/PDM tables they print from, and the impact-capture store and
+// motion code the recorder calls) against the stand-ins in fake/, and plays
+// the part of main.cpp's superloop around them. Two uses:
 //
 //   1. Making chip images. Each run is ONE power cycle: load an image (or
 //      start from a blank chip), boot, play a list of steps - drive for ten
@@ -35,6 +36,12 @@
 //             target-AFR broadcast): the rpm is live, and NO CAN is up all
 //             the same after 3 s - the firmware raises it for any of them
 //   event:BOX:OUT:VERDICT:AMPS   a PDM output event for the next record
+//   imu:LON,LAT[,UP]  the IMU is alive from here on and reads this steady
+//             acceleration in g (forward, to the left, up; UP is 1 if left
+//             out), so the records get their g columns      imu:off  it stops
+//   hit:G[:MS]  a vertical hit of G g on top of that for MS ms (10 if left
+//             out), starting with the next sample: 6 g or more starts an
+//             impact capture, which takes 4 more seconds to complete
 //   key:TEXT  the host sends these bytes     pump:MS  run the loop MS ms
 //   stall:MS  MS ms go by with the loop not running (one slow pass)
 //             (the console only takes a key that comes alone: one character
@@ -44,8 +51,8 @@
 //   txexact   report transmit room to the byte (stricter than the Teensy)
 //   fail:N    the next N I2C transfers fail
 //   tear:N    the next log record write stops after N bytes and the power is
-//             gone: nothing later reaches the chip (40 = the record lands whole
-//             and its pointer update is what is lost)
+//             gone: nothing later reaches the chip (44, the size of a record =
+//             it lands whole and its pointer update is what is lost)
 //   tearptr:N, tearfuel:N   the same for the next log pointer / fuel slot write
 //   serve[:SPEED]  be a serial port on stdin/stdout until it closes; gauge
 //             time then runs with the wall clock, SPEED times as fast
@@ -71,6 +78,11 @@
 #include "fram.h"
 #include "fram_log.h"
 #include "fuel_calc.h"
+#ifndef SIM_LEGACY
+#include "fram_events.h"
+#include "imu.h"
+#include "motion.h"
+#endif
 
 // --- the globals the stand-in headers declare -------------------------------------
 
@@ -319,14 +331,78 @@ static void hostTake()
     Serial.tx.erase(0, n);
     }
 
+// --- imu.cpp's part ---------------------------------------------------------------
+// The real one drains the IMU chip's FIFO into motion.cpp. Here the samples
+// are made up: a steady acceleration in the car's axes, and a short hit on
+// top of it when a step asks for one.
+
+#ifndef SIM_LEGACY
+static bool     s_imuOn;
+static float    s_imuVeh[3] = { 0.0f, 0.0f, 1.0f }; // forward, left, up - g
+static float    s_hitG;                             // a hit of this size...
+static uint32_t s_hitSamples;                       // ...for this many more high-g samples
+static uint32_t s_imuPhase;                         // IMU_HG_RATE_HZ samples in 1000 passes
+static uint32_t s_imuSample;
+
+static int16_t imuCounts(float g, float perCount)
+    {
+    const float c = roundf(g / perCount);
+    return (int16_t)(c > 32767.0f ? 32767.0f : c < -32768.0f ? -32768.0f : c);
+    }
+
+static void imuPumpLikeness()
+    {
+    if (!s_imuOn)
+        return;
+    s_imuPhase += IMU_HG_RATE_HZ;
+    while (s_imuPhase >= 1000)
+        {
+        s_imuPhase -= 1000;
+        float up = s_imuVeh[2];
+        if (s_hitSamples) { up += s_hitG; s_hitSamples--; }
+        // The mounting config.h describes: the chip's X points backward, its Y
+        // to the right, its Z up.
+        const float sensor[3] = { -s_imuVeh[0], -s_imuVeh[1], up };
+        int16_t hg[3];
+        for (int i = 0; i < 3; i++) hg[i] = imuCounts(sensor[i], IMU_HG_G_PER_COUNT);
+        motionFeedHighG(hg);
+        if (++s_imuSample % (IMU_HG_RATE_HZ / IMU_LG_RATE_HZ) == 0)
+            {
+            int16_t lg[3];
+            const int16_t gyro[3] = { 0, 0, 0 };
+            for (int i = 0; i < 3; i++) // the low-g channel stops at 16 g
+                lg[i] = imuCounts(sensor[i] > 16.0f ? 16.0f : sensor[i] < -16.0f ? -16.0f : sensor[i], IMU_LG_G_PER_COUNT);
+            motionFeedLowG(lg);
+            motionFeedGyro(gyro);
+            }
+        }
+    g_data.imu.present    = true;
+    g_data.imu.lastDataMs = millis();
+    }
+#endif
+
 // --- main.cpp's superloop, the parts that matter here -----------------------------
 
 static elapsedMillis s_sinceSlow;
+#ifndef SIM_LEGACY
+static elapsedMillis s_sinceFast;
+#endif
 
 static void loopPass()
     {
     framPump();
     framLogPoll();
+#ifndef SIM_LEGACY
+    imuPumpLikeness();
+
+    if (s_sinceFast >= TICK_FAST_MS)
+        {
+        s_sinceFast -= TICK_FAST_MS;
+        if (s_sinceFast >= TICK_FAST_MS) s_sinceFast = 0;
+        motionUpdate();   // IMU samples so far -> g_data.imu
+        framEventsTick(); // an impact capture in progress -> the FRAM, block by block
+        }
+#endif
 
     if (s_sinceSlow >= TICK_SLOW_MS)
         {
@@ -434,6 +510,9 @@ int main(int argc, char** argv)
     advanceClock();
     framInit();
     framLogInit();
+#ifndef SIM_LEGACY
+    motionInit(); // restores the level calibration - must follow framLogInit
+#endif
     alarmsInit(); // gives the run-time alarm names their placeholder text
     double rem, burned;
     if (framFuelLoad(rem, burned)) // what fuelCalcInit() does with the record
@@ -476,7 +555,7 @@ int main(int argc, char** argv)
             // Which write dies is chosen by where it lands (the memory map in config.h).
             Master.tearNextWriteAt = num;
             Master.tearLo = (verb == "tear") ? FRAM_ADDR_LOG : (verb == "tearptr") ? FRAM_ADDR_LOGPTR : FRAM_ADDR_FUEL;
-            Master.tearHi = (verb == "tear") ? FRAM_SIZE_BYTES : (verb == "tearptr") ? FRAM_ADDR_LOG : FRAM_ADDR_LOGPTR;
+            Master.tearHi = (verb == "tear") ? FRAM_ADDR_EVENTS : (verb == "tearptr") ? FRAM_ADDR_IMUCAL : FRAM_ADDR_LOGPTR;
             }
         else if (verb == "serve") { serve(num ? num : 1); }
         else if (verb == "clock")
@@ -500,6 +579,32 @@ int main(int argc, char** argv)
             g_data.pdmEvent.amps    = (float)amps;
             s_eventAlarmSecs        = 5;
             }
+#ifndef SIM_LEGACY
+        else if (verb == "imu")
+            {
+            float lon, lat, up = 1.0f;
+            if (arg == "off")
+                {
+                s_imuOn = false;
+                g_data.imu.present = false; // as imu.cpp does when the chip stops answering
+                motionOnDataGap();
+                }
+            else if (sscanf(arg.c_str(), "%f,%f,%f", &lon, &lat, &up) >= 2)
+                {
+                s_imuOn = true;
+                s_imuVeh[0] = lon; s_imuVeh[1] = lat; s_imuVeh[2] = up;
+                }
+            else { fprintf(stderr, "sim: bad imu '%s'\n", arg.c_str()); return 2; }
+            }
+        else if (verb == "hit")
+            {
+            float g; unsigned ms = 10;
+            if (sscanf(arg.c_str(), "%f:%u", &g, &ms) < 1)
+                { fprintf(stderr, "sim: bad hit '%s'\n", arg.c_str()); return 2; }
+            s_hitG       = g;
+            s_hitSamples = (uint32_t)ms * IMU_HG_RATE_HZ / 1000;
+            }
+#endif
         else
             {
             fprintf(stderr, "sim: unknown step '%s'\n", step.c_str());

@@ -8,8 +8,12 @@ here=$(cd "$(dirname "$0")" && pwd)
 src=${SRC_DIR:-"$here/../../src"}
 out=${1:-"$here/build/sim"}
 mkdir -p "$(dirname "$out")"
+set -- "$here/sim_main.cpp" "$src/fram_log.cpp" "$src/fram.cpp" \
+    "$src/alarms.cpp" "$src/pdm.cpp" "$src/vehicle_data.cpp"
+# The impact-capture store and the motion code came with the IMU: an older
+# copy of the sources (built with -DSIM_LEGACY) has neither.
+for f in fram_events.cpp motion.cpp; do
+    if [ -f "$src/$f" ]; then set -- "$@" "$src/$f"; fi
+done
 ${CXX:-c++} -std=gnu++17 -O1 -Wall -Wextra -Wno-unused-parameter ${CXXFLAGS:-} \
-    -I"$here/fake" -I"$src" \
-    "$here/sim_main.cpp" \
-    "$src/fram_log.cpp" "$src/fram.cpp" "$src/alarms.cpp" "$src/pdm.cpp" "$src/vehicle_data.cpp" \
-    -o "$out"
+    -I"$here/fake" -I"$src" "$@" -o "$out"

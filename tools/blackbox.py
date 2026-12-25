@@ -2,7 +2,7 @@
 # ---------------------------------------------------------------------------
 # Rally CAN Gauge - blackbox.py: pull, check and read the FRAM black box
 # ---------------------------------------------------------------------------
-# The gauge keeps a ring of 3251 one-second snapshots in an FM24V10 F-RAM
+# The gauge keeps a ring of 2210 one-second snapshots in an FM24V10 F-RAM
 # (docs/FRAM_BLACKBOX.md). Its USB serial console prints them on request.
 # This is the laptop end of that conversation:
 #
@@ -23,6 +23,8 @@
 # any of those bumps FRAM_LAYOUT_VERSION there and must be made here as well;
 # tools/tests checks the tables against the firmware source and the decoder
 # against the firmware's own CSV, so a copy that has drifted fails the tests.
+# The layout before the current one is kept: files taken from a gauge that
+# ran it are still read.
 # ---------------------------------------------------------------------------
 
 import argparse
@@ -39,34 +41,70 @@ import zlib
 
 TOOL = "blackbox.py/1"
 
-# --- the chip, layout version 4 (src/fram_log.cpp, src/config.h) ------------------
+# --- the chip (src/fram_log.cpp, src/config.h) --------------------------------------
 
-LAYOUT      = 4
 CHIP_SIZE   = 131072
 ADDR_HEADER = 0x0000            # 32 B
 ADDR_FUEL   = 0x0020            # 16 x 32 B, slot = seq % 16
 ADDR_LOGPTR = 0x0220            # 2 x 16 B, slot = seq % 2
-ADDR_LOG    = 0x0400            # the ring, to the end of the chip
+ADDR_LOG    = 0x0400            # the ring
+ADDR_EVENTS = 0x18000           # layout 5: the impact captures, 8 x 4096 B, to the end of the chip
 FUEL_SLOTS  = 16
-REC_SIZE    = 40
-CAPACITY    = (CHIP_SIZE - ADDR_LOG) // REC_SIZE        # 3251
 MAGIC       = 0x47303345        # on the chip: the bytes "E30G"
 
 HEADER_FMT = "<IHHII14sH"       # magic, version, logRecSize, logCapacity, formatCount, pad, crc
 FUEL_FMT   = "<IddB9sH"         # seq, remainingGal, burnedTotalGal, flags, pad, crc
 PTR_FMT    = "<IIB5sH"          # nextSeq, nextIdx, session, pad, crc
-REC_FMT    = "<IBBBBHH11Bb2B2B2B3B5sH"
 assert struct.calcsize(HEADER_FMT) == 32 and struct.calcsize(FUEL_FMT) == 32
-assert struct.calcsize(PTR_FMT) == 16 and struct.calcsize(REC_FMT) == REC_SIZE
+assert struct.calcsize(PTR_FMT) == 16
 
 RAW_LINE_BYTES = 32
 RAW_LINES      = CHIP_SIZE // RAW_LINE_BYTES            # 4096
 
-CSV_HEADER = ("seq,session,time,ecu_err,rpm,oil_psi,oil_C,clt_C,map_kPa,tps,"
+CSV_COMMON = ("seq,session,time,ecu_err,rpm,oil_psi,oil_C,clt_C,map_kPa,tps,"
               "lambda,lambda_tgt,batt_V,inj_duty,fuel_sender,fuel_calc,"
               "pack_A,cell_min_V,batt_C,pdme_C,pdml_C,pdme_A,pdml_A,"
-              "pdm_event,event_A,roof_sw,alarm_hex,alarms")
+              "pdm_event,event_A,roof_sw,")
+
+
+class Layout:
+    """One version of what the gauge writes into the ring, and how its dump prints it."""
+
+    def __init__(self, version, rec_fmt, ring_end, csv_header):
+        self.version, self.rec_fmt, self.csv_header = version, rec_fmt, csv_header
+        self.rec_size = struct.calcsize(rec_fmt)
+        self.capacity = (ring_end - ADDR_LOG) // self.rec_size
+
+    @property
+    def geometry(self):                         # as the chip's header states it
+        return (self.version, self.rec_size, self.capacity)
+
+
+# Layout 4: 40-byte records in a ring that runs to the end of the chip. Layout 5 (Nov
+# 2026, the IMU): four more bytes in each record - average g fore-aft and sideways, the
+# hardest hit, the latest impact capture's number - and the top 32 KB of the chip given
+# to the impact captures.
+LAYOUT_4 = Layout(4, "<IBBBBHH11Bb2B2B2B3B5sH", CHIP_SIZE, CSV_COMMON + "alarm_hex,alarms")
+LAYOUT_5 = Layout(5, "<IBBBBHH11Bb2B2B2B3B5sbbBBH", ADDR_EVENTS,
+                  CSV_COMMON + "g_lon,g_lat,g_peak,impact,alarm_hex,alarms")
+LAYOUTS = (LAYOUT_5, LAYOUT_4)                  # the current one first
+assert LAYOUT_4.geometry == (4, 40, 3251) and LAYOUT_5.geometry == (5, 44, 2210)
+
+# Where no chip and no file says which layout: the current firmware's.
+LAYOUT, REC_SIZE, CAPACITY = LAYOUT_5.geometry
+CSV_HEADER = LAYOUT_5.csv_header
 CSV_FIELDS = CSV_HEADER.split(",")
+G_NONE = -128                                   # g_lon, g_lat: the IMU sent nothing in the interval
+
+
+def _f32(x):
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+# The hardest hit is one byte, square-root companded over 320 g (src/imu_codec.h,
+# imuExpandU): g = 320 x (byte / 255) squared, worked out in single precision as the
+# gauge does it and printed with one decimal.
+G_PEAK = ["%.1f" % _f32(_f32(_f32(code / 255.0) * _f32(code / 255.0)) * 320.0) for code in range(256)]
 
 # The alarm catalogue, in AlarmId order: (name as the dump prints it, colour).
 # The PDM rows have no fixed text; the dump prints their class in brackets.
@@ -620,11 +658,11 @@ def _follows(a, b):
 # --- decoding a chip image ---------------------------------------------------------
 
 class Record:
-    __slots__ = ("idx", "seq", "session", "raw", "f")
+    __slots__ = ("idx", "seq", "session", "raw", "f", "lay")
 
-    def __init__(self, idx, raw):
-        self.idx, self.raw = idx, raw
-        self.f = struct.unpack(REC_FMT, raw)
+    def __init__(self, idx, raw, lay=LAYOUT_5):
+        self.idx, self.raw, self.lay = idx, raw, lay
+        self.f = struct.unpack(lay.rec_fmt, raw)
         self.seq, self.session = self.f[0], self.f[1]
 
     @property
@@ -637,7 +675,16 @@ class Record:
         """This record as the firmware's formatCsvRow() prints it, character for character."""
         (seq, session, hh, mm, ss, ecu_err, rpm, oil_psi, oil_c40, clt_c40, map_kpa, tps,
          lam, lam_tgt, batt10, inj, fuel_send, fuel_calc, pack_a, cell100, batt_c40,
-         pdm_te, pdm_tl, pdm_ae, pdm_al, event, event_a, roof, alarm_bytes, _crc) = self.f
+         pdm_te, pdm_tl, pdm_ae, pdm_al, event, event_a, roof, alarm_bytes) = self.f[:29]
+        imu = ()
+        if self.lay.version >= 5:
+            # Average g over the record's interval and the hardest hit in it: all three
+            # empty when the IMU sent nothing. The latest impact capture's number (its
+            # low byte): empty while there is none.
+            g_lon, g_lat, g_peak, impact = self.f[29:33]
+            fiftieths = lambda v: "%s%d.%02d" % ("-" if v < 0 else "", abs(v) * 2 // 100, abs(v) * 2 % 100)
+            imu = ((fiftieths(g_lon), fiftieths(g_lat), G_PEAK[g_peak]) if g_lon != G_NONE else ("", "", "")
+                   ) + (str(impact) if impact else "",)
         clock = "" if hh == 0xFF else "%02u:%02u:%02u" % (hh, mm, ss)
         pdm_t, pdm_a = ["", ""], ["", ""]
         for box, (t, a) in enumerate(((pdm_te, pdm_ae), (pdm_tl, pdm_al))):
@@ -655,7 +702,7 @@ class Record:
             seq, session, clock, ecu_err, rpm, oil_psi, oil_c40 - 40, clt_c40 - 40, map_kpa, tps,
             hundredths(lam), hundredths(lam_tgt), "%d.%d" % (batt10 // 10, batt10 % 10),
             inj, fuel_send, fuel_calc, pack_a, hundredths(100 + cell100), batt_c40 - 40,
-            pdm_t[0], pdm_t[1], pdm_a[0], pdm_a[1], ev, ev_a, roof,
+            pdm_t[0], pdm_t[1], pdm_a[0], pdm_a[1], ev, ev_a, roof) + imu + (
             "0x%010X" % bits, names))
 
 
@@ -672,26 +719,30 @@ class Image:
         magic, version, rec_size, capacity, self.format_count, _pad, crc = struct.unpack(HEADER_FMT, raw)
         self.header_ok = crc16(raw[:-2]) == crc and magic == MAGIC
         self.version = version if self.header_ok else None
-        # Formatted by firmware with another record layout: its header, pointers
-        # and new records mean nothing here. But a format does not wipe the ring,
-        # so the records of this layout that it has not yet written over are
-        # still there to be read.
-        self.other_layout = self.header_ok and (version, rec_size, capacity) != (LAYOUT, REC_SIZE, CAPACITY)
+        # Which layout the records are in: the header says. A header this tool does
+        # not know (firmware with another record layout formatted the chip), or none
+        # that can be read, leaves the records themselves to go by - the layout in
+        # which more slots of the ring pass their own check. With a header that
+        # belongs to another layout, the pointers and the new records mean nothing
+        # here; but a format does not wipe the ring, so records of a layout this tool
+        # reads that have not been written over yet are still there.
+        self.lay = next((lay for lay in LAYOUTS if self.header_ok
+                         and lay.geometry == (version, rec_size, capacity)), None)
+        self.other_layout = self.header_ok and self.lay is None
+        if self.lay is None:
+            self.lay = max(LAYOUTS, key=lambda lay: sum(1 for r in self._ring(lay) if r is not None))
+        lay = self.lay
         if self.other_layout:
             self.notes.append("the chip was last formatted for record layout %d (%d-byte records, %d "
                               "slots), which this tool does not read. A format does not wipe the "
                               "ring: below is what is left on it of layout %d"
-                              % (version, rec_size, capacity, LAYOUT))
+                              % (version, rec_size, capacity, lay.version))
         elif not self.header_ok:
             self.notes.append("the chip's header is unreadable - reading the records as layout %d anyway"
-                              % LAYOUT)
+                              % lay.version)
 
         # Every slot of the ring whose own CRC passes.
-        self.slots = []
-        for idx in range(CAPACITY):
-            raw = data[ADDR_LOG + idx * REC_SIZE:ADDR_LOG + (idx + 1) * REC_SIZE]
-            good = crc16(raw[:-2]) == struct.unpack_from("<H", raw, REC_SIZE - 2)[0]
-            self.slots.append(Record(idx, raw) if good else None)
+        self.slots = self._ring(lay)
 
         # The head pointer: two slots, the newest valid one wins (as framLogInit()).
         self.pointers = []
@@ -699,7 +750,7 @@ class Image:
         for slot in range(2):
             raw = data[ADDR_LOGPTR + slot * 16:ADDR_LOGPTR + (slot + 1) * 16]
             next_seq, next_idx, session, _pad, crc = struct.unpack(PTR_FMT, raw)
-            good = (crc16(raw[:-2]) == crc and next_idx < CAPACITY and next_seq != 0
+            good = (crc16(raw[:-2]) == crc and next_idx < lay.capacity and next_seq != 0
                     and not self.other_layout)
             self.pointers.append((next_seq, next_idx, session) if good else None)
             if good and (best is None or next_seq > best[0]):
@@ -725,6 +776,15 @@ class Image:
                     and (self.fuel is None or seq > self.fuel[0])):
                 self.fuel = (seq, remaining, burned)
 
+    def _ring(self, lay):
+        """The ring read as one layout: a Record for every slot whose own CRC passes."""
+        slots = []
+        for idx in range(lay.capacity):
+            raw = self.data[ADDR_LOG + idx * lay.rec_size:ADDR_LOG + (idx + 1) * lay.rec_size]
+            good = crc16(raw[:-2]) == struct.unpack_from("<H", raw, lay.rec_size - 2)[0]
+            slots.append(Record(idx, raw, lay) if good else None)
+        return slots
+
     def _guess_head(self):
         """Both pointers are unreadable: where does the log end? Not at the highest
         number on the chip. A format starts the log again at slot 0, and what the
@@ -742,7 +802,7 @@ class Image:
         if first is None:
             return (1, 0, 0)
         base, last, soft = first.seq - first.idx, first, []
-        for idx in range(first.idx + 1, CAPACITY):
+        for idx in range(first.idx + 1, self.lay.capacity):
             rec = self.slots[idx]
             if rec is None:
                 continue
@@ -769,10 +829,10 @@ class Image:
                    else "the chip's header is unreadable", last.seq, places,
                    " and %d more" % (len(soft) - 4) if len(soft) > 4 else ""))
             self.notes.append(self.end_unsure)
-        return (last.seq + 1, (last.idx + 1) % CAPACITY, last.session)
+        return (last.seq + 1, (last.idx + 1) % self.lay.capacity, last.session)
 
     def _sort(self):
-        cap, nseq, nidx = CAPACITY, self.next_seq, self.next_idx
+        cap, nseq, nidx = self.lay.capacity, self.next_seq, self.next_idx
         reach = min(cap, nseq - 1)              # how far back the numbering goes
 
         def at(step):                           # the slot 'step' records behind the head
@@ -854,7 +914,7 @@ class Image:
         shown, and kept out of the log. (A header that says "formatted once" does
         not rule an older log out: a chip whose header was lost is formatted anew
         with the count back at one.)"""
-        cap, nseq, nidx, session = CAPACITY, self.next_seq, self.next_idx, self.ptr_session
+        cap, nseq, nidx, session = self.lay.capacity, self.next_seq, self.next_idx, self.ptr_session
         cand = self.slots[nidx]
         self.tail_why = self.doubt_how = None
         if (cand is None or cand.seq != nseq or not self.gauge_sees
@@ -903,7 +963,7 @@ class Image:
 
     def csv(self, strict=False, records=None):
         records = self.records(strict) if records is None else records
-        return "".join(line + "\n" for line in [CSV_HEADER] + [r.csv() for r in records])
+        return "".join(line + "\n" for line in [self.lay.csv_header] + [r.csv() for r in records])
 
     def report(self):
         out = ["chip image: layout %s, formatted %s time(s)" % (
@@ -2042,7 +2102,7 @@ def fullest(csv_blk, image, image_path="IMAGE.bin", image_first=False):
             return text, img, remarks
         for r in older + fresh + tail:
             rows[r.seq] = r.csv()
-        text = "".join(line + "\n" for line in [CSV_HEADER] + [rows[seq] for seq in sorted(rows)])
+        text = "".join(line + "\n" for line in [img.lay.csv_header] + [rows[seq] for seq in sorted(rows)])
         if lost is not None:
             remarks.append("The chip image in this file was dumped before the log. It holds a record "
                            "the log does not: #%d, written as the power went (taken for the log's "
@@ -2235,7 +2295,7 @@ def cmd_grab(args):
     if off:
         head.append("#HOST gauge_clock=%s host_clock=%s gauge_minus_host_s=%+d" % off)
     saved = [write_file(stem + ".txt", ("\n".join(head) + "\n").encode("ascii") + bytes(gauge.transcript))]
-    known = info.get("layout", str(LAYOUT)) == str(LAYOUT)
+    known = info.get("layout", str(LAYOUT)) in [str(lay.version) for lay in LAYOUTS]
     rows_text, img, remarks = fullest(csv_blk, image if known else None, stem + ".bin",
                                       image_came_first(parser, csv_blk))
     if rows_text is not None:
@@ -2400,7 +2460,7 @@ def cmd_decode(args):
     out = args.out or os.path.splitext(args.image)[0] + ".csv"
     text = img.csv(strict=args.strict).encode("ascii")
     # (each run after an empty line: the numbers of one old log can run on into the next)
-    old = (CSV_HEADER + "\n" + "\n".join("".join(r.csv() + "\n" for r in run)
+    old = (img.lay.csv_header + "\n" + "\n".join("".join(r.csv() + "\n" for r in run)
                                          for run in img.leftover_runs)).encode("ascii")
 
     def taken(path, data):                      # there already, with something else in it
