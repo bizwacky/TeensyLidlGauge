@@ -83,6 +83,11 @@ headers - so each of those reads is tried up to three times
 (`FRAM_READ_TRIES`), and a record whose checksum fails is read again and
 believed only if the chip gives the same bytes twice (I2C has no check on
 its data bytes: one bit flipped on the wire looks like a damaged record).
+That second look costs a power-up one more read for each slot that is
+empty - about 20 ms on a newly formatted chip, by the bus speed and not
+measured on the gauge - and no waiting: the 5 ms pause between tries
+(`FRAM_RETRY_PAUSE_MS`) is taken only when a transfer fails or two reads
+differ.
 If the header or a log pointer still cannot be read, the gauge **leaves
 the chip alone until it is switched off and on again**: nothing is
 formatted, nothing is written, the console answers `l` and `r` with

@@ -236,13 +236,17 @@ FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len)
     {
     uint8_t before[FRAM_MAX_WRITE];
     bool    haveBefore = false;
+    bool    upset      = false; // the last try showed the bus upset: wait before the next
     if (len < 3 || len > sizeof(before))
         return FRAM_READ_FAILED;
     for (uint8_t attempt = 0; attempt < FRAM_READ_TRIES; attempt++)
         {
-        if (attempt) delay(FRAM_RETRY_PAUSE_MS);
+        if (upset) delay(FRAM_RETRY_PAUSE_MS);
         if (!framRead(addr, dst, len))
-            continue; // the transfer failed: nothing was learned
+            {
+            upset = true; // the transfer failed: nothing was learned
+            continue;
+            }
         uint16_t stored;
         memcpy(&stored, (const uint8_t*)dst + len - sizeof(stored), sizeof(stored));
         if (framCrc16(dst, len - sizeof(stored)) == stored)
@@ -252,6 +256,12 @@ FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len)
         // it is believed only when the chip says the same thing twice.
         if (haveBefore && memcmp(before, dst, len) == 0)
             return FRAM_READ_DAMAGED;
+        // The second look follows at once. An empty slot (zeros, as a format
+        // leaves the fuel ring, the level calibration and the capture
+        // headers) fails its CRC at every power-up, and waiting there would
+        // cost each one tens of milliseconds for nothing. Only two reads
+        // that differ - a bus that is upset - are worth a pause.
+        upset = haveBefore;
         memcpy(before, dst, len);
         haveBefore = true;
         }

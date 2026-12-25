@@ -2529,6 +2529,30 @@ class PowerUp(SimCase):
         for fail in ("2:1", "3:1", "4:1", "5:1", "6:1", "7:1"):
             self.assertEqual(bench.sim(*DUMP_BOTH, image=chip, boot_fail=fail)[0], dump, fail)
 
+    def test_a_healthy_power_up_waits_for_nothing(self):
+        # The second look at a record that fails its CRC costs one more read for each empty slot, and no
+        # waiting: the pause between tries is for a bus that is upset.
+        def cost(image, **how):
+            notes = bench.sim(image=image, **how)[1]
+            found = re.search(r"i2c transfers (\d+), waited (\d+) ms", notes)
+            self.assertIsNotNone(found, notes)
+            return int(found.group(1)), int(found.group(2))
+        fresh = self.make("fresh.bin", "key:X", "key:Y", "pump:50")
+        # probe, header, two log pointers, 16 capture headers, two level calibrations, 16 fuel slots: 38 reads
+        # of two transfers each - and the 34 of them a format leaves empty are read twice
+        self.assertEqual(cost(fresh), (2 * (38 + 34), 0))
+        used = self.chip()
+        transfers, waited = cost(used)
+        self.assertEqual(waited, 0)
+        self.assertLess(transfers, 2 * (38 + 34))
+        # a bit flipped in a read: the second look follows at once
+        self.assertEqual(cost(used, boot_flip=2), (transfers + 2, 0))
+        # a transfer that fails: one pause, then the read again
+        self.assertEqual(cost(used, boot_fail="2:1")[1], 5)
+        # a header that does not read at all: three tries, a pause before the second and the third - and then
+        # the chip is left alone, with nothing more read from it
+        self.assertEqual(cost(used, boot_fail="2:3"), (5, 10))
+
     def test_a_chip_that_cannot_be_read_at_power_up_is_left_alone(self):
         chip = self.chip()
         before, after = read(chip), self.path("after.bin")

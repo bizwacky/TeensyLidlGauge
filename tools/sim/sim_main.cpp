@@ -99,6 +99,7 @@
 // --- the globals the stand-in headers declare -------------------------------------
 
 uint32_t   g_simMillis = 1000; // not 0: a timestamp of 0 means "never heard"
+uint32_t   g_simWaitedMs = 0;  // see delay() in fake/Arduino.h
 SimSerial  Serial;
 SimSerial  Serial7;
 SimFramBus Master;
@@ -655,10 +656,10 @@ int main(int argc, char** argv)
         fprintf(stderr, "sim: cannot write %s\n", imageOut);
         return 2;
         }
-    fprintf(stderr, "sim: %lu s run, log %lu/%lu, session %u, next seq %lu, tx overruns %lu, i2c transfers %lu\n",
+    fprintf(stderr, "sim: %lu s run, log %lu/%lu, session %u, next seq %lu, tx overruns %lu, i2c transfers %lu, waited %lu ms\n",
             (unsigned long)s_runSecs, (unsigned long)g_data.fram.logRecords,
             (unsigned long)g_data.fram.logCapacity, g_data.fram.session,
             (unsigned long)g_data.fram.logSeq, (unsigned long)Serial.txOverruns,
-            (unsigned long)Master.transfers);
+            (unsigned long)Master.transfers, (unsigned long)g_simWaitedMs);
     return 0;
     }

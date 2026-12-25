@@ -32,7 +32,8 @@
 extern uint32_t g_simMillis; // advanced by the test driver only
 
 inline uint32_t millis() { return g_simMillis; }
-inline void     delay(uint32_t) {} // a pause between two tries on the bus: no time passes here
+extern uint32_t g_simWaitedMs; // what the firmware asked to wait in all (pauses between tries on the bus)
+inline void     delay(uint32_t ms) { g_simWaitedMs += ms; } // no time passes here: it is only counted
 inline uint32_t micros() { return g_simMillis * 1000u; }
 
 // The Teensy core's self-incrementing counters, reduced to what is used.
