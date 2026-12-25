@@ -537,7 +537,7 @@ const ECU_COLUMNS = ['rpm', 'oil_psi', 'oil_C', 'clt_C', 'map_kPa', 'tps', 'lamb
 // the log has no clock, four records are taken for that. (BLIND_S, BLIND_RECORDS in tools/blackbox.py.)
 const BLIND_S = 3, BLIND_RECORDS = 4;
 const STRAY_REACH = 2, STRAY_KNOT = 10;       // suspect records standing together beyond which no attempt is made to tell them apart
-const STRAY_NEAR_S = 900;    // a clock this close to its neighbours' proves nothing: two logs written at the same time of day
+const STRAY_NEAR_S = 900;    // a clock alone proves a record out of place only this far from both the records it stands between
 const LAST_ROWS = 25;
 const AFTER_STOP = 3;        // records shown after the engine's last turn, to show how it stopped
 const TIGHT_S = 5;           // records of one run are 1 or 2 s apart: this close is "the very next one"
@@ -1379,23 +1379,28 @@ function follows(a, b) {     // how well b fits as the record written straight a
 // Neither test says which record it is. An old record makes a pair with a good one two or three numbers on, and
 // the pair accuses the good record between them; where one power-up ends and the next begins, the good record
 // and the old one accuse each other. So each knot of suspects is settled together with the two records on either
-// side of it, by what the log can bear out: every way of leaving records out so that each record left can follow
-// the one before it is a reading of the log, and a reading that leaves out more than another one needs is no
-// reading of its own. A reading leaves out one stretch of records - one write that failed, or several in a row;
-// that two stretches a few records apart failed is beyond this rule. Records that keep step (inStep) are left out
-// together or not at all, and none of them if they keep step with a record held for good: an old record keeps
-// step with one of this log by chance only. If there is one reading, that is it. Otherwise the log does not say,
-// and every record that some reading leaves out is named as a doubt. Nothing is decided by counting. 'kind':
+// side of it, by what the log can bear out: every way of leaving records out so that no fault is left among the
+// rest is a reading of the log, and a reading that leaves out more than another one needs is no reading of its
+// own. A fault is what cannot be, whatever the gauge was doing: a record that cannot have been written after the
+// one before it, or one standing between two that keep step (inStep) without coming between them. A clock that
+// only runs backwards is no fault: the records carry no date, and a gauge left powered writes the next record of
+// the same power-up most of a day later. A reading leaves out one stretch of records - one write that failed, or
+// several in a row; that two stretches a few records apart failed is beyond this rule. Records that keep step are
+// left out together or not at all, and none of them if they keep step with a record held for good: an old record
+// keeps step with one of this log by chance only. If there is one reading, that is it. Otherwise the log does not
+// say, and every record that some reading leaves out is named as a doubt. Nothing is decided by counting. 'kind':
 //   between   the records before and after are one power-up's, and it does not come between them
 //   fit       it cannot have been written after the record before it, or the record after it cannot have been
 //             written after it (cannotFollow) - and those two fit together without it
 //   after     it stands where the log ends, and cannot have been written after the record before it
 //             ('before': where the log begins, the other way round)
 //   doubt     one of several records of which at least one is out of place, and the log does not show which
-//   maybe     it may not be this log's, and the log does not show it for certain either way: it keeps step with
-//             a record that cannot have been written where it stands, only its clock is against it - backwards,
-//             or minutes from its neighbours' - or nothing is left to hold it against
-// For certain - every kind but the last two - takes a proof: cannotFollow, or the test of the first paragraph.
+//   maybe     it may not be this log's, and the log does not show it for certain either way: only its clock is
+//             against it, and not plainly (the two it stands between do not keep step, or its time is minutes
+//             from theirs), it goes with a record that cannot have been written where it stands, or nothing is
+//             left to hold it against
+// For certain - every kind but the last two - takes a fault, or a clock plainly out of place: never a clock that
+// only runs backwards.
 // 'breaks': the rows before which an empty line stood - another log starts there, and is not held against this one.
 // (stray_report() in tools/blackbox.py, step for step.)
 function straysAmong(header, rows, breaks) {
@@ -1422,7 +1427,8 @@ function straysAmong(header, rows, breaks) {
   };
   // Nothing in their session numbers and clocks is against b having been written after a: none of those proofs,
   // and within one power-up the clock does not run backwards (follows: less than half a day on counts as
-  // forwards). The second is how the records most likely lie, not a proof.
+  // forwards). The second is how the records most likely lie, not a proof: it makes a record a suspect, and
+  // never more than that.
   const canFollow = (a, b) => !cannotFollow(a, b) && (a.session !== b.session || follows(a, b) > 0);
   const onePowerUp = (a, c) => a.session === c.session && canFollow(a, c);    // (NaN is no session number: never one power-up)
   const between = (a, r, c) => r.session === a.session && (r.secs === null) === (a.secs === null)
@@ -1469,7 +1475,7 @@ function straysAmong(header, rows, breaks) {
   }
 
   let out = new Set();
-  const doubt = new Set();
+  const doubt = new Set(), soft = new Set();
   for (const p of inOrder(found)) {
     if (found.has(p - 1) && !rec[p].brk) continue;    // p: the first of a knot of suspects, p..q
     let q = p;
@@ -1488,9 +1494,22 @@ function straysAmong(header, rows, breaks) {
     }
     const chain = left.slice().reverse().concat(knot, right);
     const place = new Map(chain.map((k, n) => [k, n]));           // (what is left out is kept as bits, one per place in the chain)
-    // The ways of leaving whole units out that break the fewest links from one record left to the next - each no
-    // more than it needs - and how many links those break. What is left out is one stretch of the records: one
-    // write that failed, or several in a row. (Two stretches a few records apart are beyond this rule.)
+    // In how many places these records cannot all be this log's: one that cannot have been written after the one
+    // before it (cannotFollow), and one that stands between two that keep step without coming between them. That
+    // is all that counts here - a clock that only runs backwards does not.
+    const faults = (kept) => {
+      let n = 0;
+      for (let j = 1; j < kept.length; j++) if (cannotFollow(kept[j - 1], kept[j])) n++;
+      for (let j = 1; j + 1 < kept.length; j++) {
+        let odd = false;
+        for (let i = 0; i < j && !odd; i++) for (let k = j + 1; k < kept.length && !odd; k++) odd = inStep(kept[i], kept[k]) && !between(kept[i], kept[j], kept[k]);
+        if (odd) n++;
+      }
+      return n;
+    };
+    // The ways of leaving whole units out that leave the fewest faults among the records left - each no more than
+    // it needs - and how many faults those leave. What is left out is one stretch of the records: one write that
+    // failed, or several in a row. (Two stretches a few records apart are beyond this rule.)
     const readings = (units) => {
       const ways = [];
       let least = Infinity;
@@ -1499,9 +1518,7 @@ function straysAmong(header, rows, breaks) {
         units.forEach((unit, n) => { if ((mask >> n) & 1) drop |= unit; });
         for (let n = 0; n < chain.length; n++) if ((drop >> n) & 1) { if (lo < 0) lo = n; hi = n; count++; }
         if (drop && hi - lo >= count) continue;
-        const kept = chain.filter((_, n) => !((drop >> n) & 1)).map((k) => rec[k]);
-        let broken = 0;
-        for (let k = 1; k < kept.length; k++) if (!canFollow(kept[k - 1], kept[k])) broken++;
+        const broken = faults(chain.filter((_, n) => !((drop >> n) & 1)).map((k) => rec[k]));
         ways.push({ broken, drop });
         if (broken < least) least = broken;
       }
@@ -1529,22 +1546,22 @@ function straysAmong(header, rows, breaks) {
       if (whole) units.push(bits);
     }
     let got = readings(units);
-    // (Leaving out whole sets does not make the rest follow: the clocks themselves mislead - two logs that agree
-    // to the second - or the gauge sat powered for half a day. Then record by record.)
+    // (Leaving out whole sets does not clear the faults: the clocks themselves mislead - two logs that agree to
+    // the second. Then record by record.)
     if (got.broken) got = readings(suspects.map((k) => 1 << place.get(k)));
     let gone = 0;
     for (const d of got.ways) gone |= d;
     chain.forEach((k, n) => { if ((gone >> n) & 1) { out.add(k); if (got.ways.length !== 1) doubt.add(k); } });
   }
-  // What the first test found and the settling let stand is held once more against the two it now stands between.
-  // If it still does not come between them, the settling could not make sense of the place: it is named, and not
-  // for certain.
+  // What the first test found and the settling let stand - no fault to it, only a clock that does not run on - is
+  // held once more against the two it now stands between. If it still does not come between them it is named, and
+  // not for certain: a gauge left powered for a day writes records like that.
   for (const k of inOrder(found)) {
     if (out.has(k)) continue;
     const skip = new Set([...out, ...found]);
     skip.delete(k);
     const a = nearest(k - 1, -1, out, 1), c = nearest(k + 1, 1, skip, 1);
-    if (a.length && c.length && onePowerUp(rec[a[0]], rec[c[0]]) && !between(rec[a[0]], rec[k], rec[c[0]])) { out.add(k); doubt.add(k); }
+    if (a.length && c.length && onePowerUp(rec[a[0]], rec[c[0]]) && !between(rec[a[0]], rec[k], rec[c[0]])) { out.add(k); soft.add(k); }
   }
 
   let maybe = new Set();
@@ -1559,17 +1576,18 @@ function straysAmong(header, rows, breaks) {
     const na = nearest(k - 1, -1, out, 1), nc = nearest(k + 1, 1, out, 1);
     const a = na.length ? na[0] : null, c = nc.length ? nc[0] : null;
     const r = rec[k], ra = a === null ? null : rec[a], rc = c === null ? null : rec[c];
-    let kind = 'maybe';       // (left out on the clock's word alone, or with others)
-    if (maybe.has(k) || (ra === null && rc === null)) kind = 'maybe';
+    let kind = 'maybe';       // (left out with others, and nothing against it alone)
+    if (maybe.has(k) || soft.has(k) || (ra === null && rc === null)) kind = 'maybe';
     else if (doubt.has(k)) kind = 'doubt';
     else if (rc === null) kind = cannotFollow(ra, r) ? 'after' : 'maybe';       // (where the log ends: only the record before it to go by)
     else if (ra === null) kind = cannotFollow(r, rc) ? 'before' : 'maybe';
     else if (onePowerUp(ra, rc) && !between(ra, r, rc)) {
-      // (Its clock alone against it, and by minutes: then the older log's clock ran close to this one's, and a
-      // record of it can as well be one of the two that this one is held against - keeping step with the other
-      // by chance.)
-      kind = r.session === ra.session && r.secs !== null && ra.secs !== null && Math.min(apart(r, ra), apart(r, rc)) < STRAY_NEAR_S ? 'maybe' : 'between';
-    } else if (canFollow(ra, rc) && (cannotFollow(ra, r) || cannotFollow(r, rc))) kind = 'fit';
+      // A proof where one of the two cannot have been written next to it - or its clock alone is against it,
+      // plainly: the two keep step, and its time is far from both. (By minutes proves nothing: then the older
+      // log's clock ran close to this one's, and a record of it can as well be one of the two - keeping step with
+      // the other by chance.)
+      kind = cannotFollow(ra, r) || cannotFollow(r, rc) || (inStep(ra, rc) && Math.min(apart(r, ra), apart(r, rc)) >= STRAY_NEAR_S) ? 'between' : 'maybe';
+    } else if (!cannotFollow(ra, rc) && (cannotFollow(ra, r) || cannotFollow(r, rc))) kind = 'fit';
     return { i: k, before: a, after: c, kind };
   });
 }

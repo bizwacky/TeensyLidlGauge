@@ -408,7 +408,7 @@ What `show` and the page say about a log, beyond the numbers:
   own dump prints it. Two things give one away:
   * one or two records in a row between two records of one power-up, with
     another session number, a time that does not lie between theirs, or a
-    time where they have none;
+    time where they have none (or none where they have one);
   * two records next to each other in the numbering of which the second
     cannot have been written after the first: the session number goes back
     or jumps by more than one, or it stays and only one of the two has a
@@ -418,17 +418,20 @@ What `show` and the page say about a log, beyond the numbers:
 
   Such a record is named and left out of the summary; the files keep it,
   and its row is printed with the note. What the tools can and cannot tell:
-  * "Cannot have been written" is said only on proof: from one record to
-    the next a session number stays or goes up by one, within one power-up
-    the clock is set or it is not, and the gauge writes one record a second
-    at most. A clock that runs backwards is no proof by itself - the
-    records carry no date, and a gauge left powered writes the next record
-    of the same power-up most of a day later. Neither is a time within a
-    quarter of an hour of its neighbours': then the older log was recorded
-    at the same time of day, and either record could be the old one. There
-    the note says "may not be this log's". (Taken for granted: a gauge left
-    powered does not go a whole day between records two or three numbers
-    apart.)
+  * "Cannot have been written" is said only on proof. One proof is a
+    record that cannot follow the one before it, or that the one after it
+    cannot follow: from one record to the next a session number stays or
+    goes up by one, within one power-up the clock is set or it is not, and
+    the gauge writes one record a second at most. The other is a record
+    between two that keep step - a second or two on the clock for every
+    number between them - whose time does not lie between theirs and is at
+    least a quarter of an hour from both.
+  * A clock that merely runs backwards is no proof: the records carry no
+    date, and a gauge left powered writes the next record of the same
+    power-up most of a day later. A record that only for that reason does
+    not come between its neighbours is still named, because an older log's
+    record looks the same - with the words "may not be this log's". On a
+    gauge left powered for more than a day that note can be a false alarm.
   * Neither test says which record is the old one: an old record and the
     good records beside it point at each other. The tools do not settle
     that by how many records stand on either side. They go by what keeps

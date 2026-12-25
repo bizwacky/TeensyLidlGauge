@@ -1605,11 +1605,13 @@ class Reading(SimCase):
         # ... nor does it without a clock
         rows = self.log_of(*[(n, ses, "") for n, ses in enumerate((7, 7, 7, 8, 7, 7, 8, 8, 8, 8), 1)])
         self.assertEqual(self.named(rows), [(4, "doubt"), (5, "doubt"), (6, "doubt")])
-        # keeping step means seconds: an old record half a minute from a good one six numbers on does not
+        # keeping step means seconds: the old #17 and #18 stand between two records 25 s apart, which
+        # do not. Their clock does not run on from #16 - no fault, on a clock without a date. They are
+        # named, and not for certain.
         rows = self.log_of((12, 204, "17:37:01"), (13, 204, "17:37:03"), (14, 204, "17:37:05"), (15, 205, "17:34:02"),
                            (16, 205, "17:34:04"), (17, 205, "17:27:47"), (18, 205, "17:27:49"), (19, 205, "17:34:29"),
                            (20, 205, "17:34:30"), (21, 205, "17:34:32"), (22, 205, "17:35:07"))
-        self.assertEqual(self.named(rows), [(15, "doubt"), (16, "doubt"), (17, "doubt"), (18, "doubt")])
+        self.assertEqual(self.named(rows), [(17, "maybe"), (18, "maybe")])
 
     def test_where_the_log_ends_there_is_nothing_to_hold_a_record_against(self):
         # The last write of all fails: the old #7 left there has the session number of the power-up
@@ -1726,18 +1728,47 @@ class Reading(SimCase):
                     (5, 5, "21:30:06"), (6, 5, "21:30:08"), (7, 5, "21:30:09")]
         self.assertEqual(self.named(self.log_of(*long_day)), [])
         self.assertNotIn("NOTE", self.show_of("day.csv", long_day))
-        # With an old record right behind such a gap, the records before the gap go as well - the clock
-        # is against them. But only the old record is called one for certain.
+        # With an old record right behind such a gap, only the old record goes: the gap is no fault,
+        # and the records before it stay.
         night = [(1, 5, "18:00:01"), (2, 5, "08:00:02"), (3, 9, "11:11:11"), (4, 5, "08:00:05"),
                  (5, 5, "08:00:06"), (6, 5, "08:00:08"), (7, 5, "08:00:09")]
-        self.assertEqual(self.named(self.log_of(*night)), [(1, "maybe"), (2, "maybe"), (3, "before")])
+        self.assertEqual(self.named(self.log_of(*night)), [(3, "between")])
         out = self.show_of("night.csv", night)
-        self.assertIn("4 records, #4 to #7, in 1 session(s) - and 3 more that may not belong to it (see the NOTE)", out)
-        self.assertIn("NOTE: record #1 (session 5, 18:00:01), before #4 (session 5, 08:00:05), where the log "
-                      "begins, may not be this log's - the log does not show it for certain either way. It may be "
-                      "an older log's record of the same number, still in its slot because a write failed. It is "
-                      "left out of what follows. Its row:", out)
-        self.assertIn("NOTE: record #3 (session 9, 11:11:11) cannot have been written before #4", out)
+        self.assertIn("6 records, #1 to #7, in 1 session(s) - and 1 more that cannot belong to it (see the NOTE)", out)
+        self.assertIn("NOTE: record #3 (session 9, 11:11:11) cannot have been written where it stands: #2 before it "
+                      "and #4 after it are from one power-up (session 5, 08:00:02 and 08:00:05), and it does not "
+                      "come between them.", out)
+        # A gauge left powered for more than a day, and two records written by themselves in that time
+        # (#12 and #13): on a clock without a date they do not come between #11 and #14, which are a
+        # quarter of an hour apart - and a day. Nothing here is a fault. They are named, since an older
+        # log's records would look the same, and nothing is said for certain.
+        days = [(8, 217, "18:18:49"), (9, 217, "18:18:50"), (10, 217, "18:18:51"), (11, 217, "18:18:53"),
+                (12, 217, "20:18:53"), (13, 217, "10:12:13"), (14, 217, "18:32:13"), (15, 217, "18:32:14"),
+                (16, 217, "18:32:15")]
+        self.assertEqual(self.named(self.log_of(*days)), [(12, "maybe"), (13, "maybe")])
+        out = self.show_of("days.csv", days)
+        self.assertNotIn("cannot", out)
+        self.assertIn("NOTE: record #12 (session 217, 20:18:53), between #11 (session 217, 18:18:53) and #14 "
+                      "(session 217, 18:32:13), may not be this log's - the log does not show it for certain "
+                      "either way. It may be an older log's record of the same number, still in its slot because "
+                      "a write failed. It is left out of what follows. Its row:", out)
+        # An old record where the recording paused for seven minutes: its clock is against it, but the
+        # two records it stands between do not keep step - no proof, so "may not".
+        pause = [(1, 1, "10:00:00"), (2, 1, "10:00:01"), (3, 1, "10:00:03"), (4, 1, "03:00:00"),
+                 (5, 1, "10:07:00"), (6, 1, "10:07:01"), (7, 1, "10:07:03")]
+        self.assertEqual(self.named(self.log_of(*pause)), [(4, "maybe")])
+        # The same old record between two that keep step is one for certain.
+        run = [(n, 1, when) if n != 4 else (4, 1, "03:00:00") for n, _ses, when in
+               [(n, 1, "10:00:%02d" % n) for n in range(1, 8)]]
+        self.assertEqual(self.named(self.log_of(*run)), [(4, "between")])
+        # An old record (#9) that happens to carry the next power-up's number, right before a pause of
+        # fourteen hours in this log: read one way #9 is the old one, read the other #10 and #11 are.
+        # A clock that runs backwards settles nothing, so all three are named as a doubt.
+        both = [(6, 185, "10:59:32"), (7, 185, "11:00:07"), (8, 185, "13:00:07"), (9, 186, "20:21:22"),
+                (10, 185, "03:23:27"), (11, 185, "03:30:07"), (12, 186, "21:18:38"), (13, 186, "21:18:39"),
+                (14, 186, "21:18:41")]
+        self.assertEqual(self.named(self.log_of(*both)), [(9, "doubt"), (10, "doubt"), (11, "doubt")])
+        self.assertNotIn("cannot", self.show_of("both.csv", both))
         # Two logs written at the same time of day, with the same session numbers: #7 and #8 are the old
         # ones, and #7 keeps step with #4 by chance - six seconds and three numbers on. That pair points
         # at the good #5 and #6. Their clock is half a minute from their neighbours': no proof, no "cannot".
