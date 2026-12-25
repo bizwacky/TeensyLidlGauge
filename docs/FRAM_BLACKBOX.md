@@ -140,9 +140,12 @@ erased with the format and re-seeds from the sender.
 
 A second is logged when it is *worth remembering*: **engine turning**, or a
 **yellow/red alarm active** (the CAN-link alarms - NO CAN, BATT CAN,
-PDME/PDML CAN - don't count: a gauge left powered with the car off would
-log them until the ring's real content was gone). After the trigger clears, logging continues 30 s (`LOG_GRACE_MS`)
-- the aftermath of a stall is exactly what a black box is for - then halts.
+PDME/PDML CAN - don't count: they are up whenever the gauge is powered with
+the car off, and would use up the five engine-off minutes described below
+at every power-up). After the trigger clears, logging continues 30 s
+(`LOG_GRACE_MS`) - the aftermath of a stall is exactly what a black box is
+for - then halts. When recording starts again, the very second that called
+for it is the first record.
 
 Cadence: every 2 s nominal, every 1 s while an alarm is up
 (`LOG_NOMINAL_EVERY_S` / `LOG_ALARM_EVERY_S`). The 3251-record ring
@@ -157,8 +160,9 @@ lasts, and 54 minutes of that is the whole ring, the last drive included.
 So every second recorded with the engine stopped counts against one
 allowance - the 30 s of grace included, however many alarms come and go.
 When it is used up the recorder stops, and the `[FRAM]` debug line says
-`held`. The allowance is whole again the moment the engine turns, and at
-every power-up. A turning engine is never limited. What follows:
+`held` until the engine turns - alarm or no alarm. The allowance is whole
+again the moment the engine turns, and at every power-up. A turning engine
+is never limited. What follows:
 
 * A stall or a crash keeps its aftermath: up to five minutes of it, a
   record a second while an alarm is up. That is at most 300 of the ring's
@@ -167,10 +171,13 @@ every power-up. A turning engine is never limited. What follows:
   Out of the car, or with only +12 V and ground connected, its mode dial
   input is open: DIALFAIL comes up after 2 s (`ROTARY_OPEN_MS`) and the
   recorder starts. Every power-up has a whole allowance, so every one can
-  add up to 300 records.
+  add up to 300 records: eleven power-ups of five minutes each, with an
+  alarm showing and the engine stopped, go once round the ring. The limit
+  bounds what one sitting costs, not what repeated ones do.
 * Once the allowance is used up, **nothing is recorded until the engine
-  turns again**: not a new alarm, not a PDM output event. The price of a
-  limit that a failing car cannot talk its way round.
+  turns again, or the gauge is powered up again**: not a new alarm, not a
+  PDM output event. The price of a limit that a failing car cannot talk
+  its way round.
 * "Engine turning" is the recorder's own test: the engine computer's rpm
   message arriving, with an rpm above zero. An engine that runs while that
   message does not reach the gauge counts as stopped. With an alarm up
@@ -191,8 +198,9 @@ duty come from the engine computer over CAN, and a record carries them as
 they stand. If the computer goes quiet while the gauge stays powered - a
 cut harness, a dead feed - the recorder runs on for its 30 s (up to five
 minutes while a yellow or red alarm is up), and every one of those records
-repeats the last values received. An rpm that stands still to the digit is
-a computer that has stopped talking, not an engine holding its speed.
+repeats the last values received. Engine readings that all stand still to
+the digit, record after record, are a computer that has stopped talking,
+not an engine holding its speed.
 
 **NO CAN alone does not say which.** That alarm comes up when *any* of the
 nine messages the gauge reads from the engine computer has been missing
@@ -202,19 +210,24 @@ ECU it is one: NO CAN is then up on a healthy, running engine, and the rpm
 in every record is live. So both tools go by the readings, not by the
 alarm:
 
-* Under NO CAN, a record whose rpm has moved since the record before it is
-  live - a stale value cannot change.
-* A record under NO CAN that repeats the one before it - in every engine
-  reading, or in rpm and injector duty (the two columns the rpm message
-  fills) for two records running - is not counted as a turning engine. Nor
-  are the one to four records just before NO CAN comes up that already
-  repeat the same way: the alarm takes 3 s, so they carry no mark of their
-  own.
+* Under NO CAN, a record in which any engine reading has moved since the
+  record written straight before it is taken for live: a stale value
+  cannot change. (What the tools cannot see is a computer that still sends
+  some of its messages and not the one with the rpm. Where rpm and injector
+  duty stand still for many records while other readings move, suspect
+  that; the session summary counts such records and says so.)
+* A record under NO CAN that repeats the record written straight before it
+  in every engine reading is not counted as a turning engine. Nor is one
+  with no record straight before it to compare with - the first of a
+  power-up, or the first after a gap in the numbering: there the log cannot
+  say. Nor are the records of the last 3 s before NO CAN comes up that
+  already repeat the same way: the alarm takes 3 s (3.5 s from the last
+  message), so they carry no mark of their own.
 * The tools point at the last live record, count the repeats after it, and
   say that the log cannot tell when the engine stopped - or, if the
   computer came back, in which record the rpm is live again.
-* A power-up that ends with the engine turning, in two to five records
-  that agree in every engine reading and no NO CAN, gets a remark: the
+* A power-up that ends with the engine turning, in records that agree in
+  every engine reading over its last 3 s and no NO CAN, gets a remark: the
   computer may have gone quiet in those last seconds, before the alarm
   could come up.
 
@@ -277,8 +290,9 @@ the bench, not at a crash.
   wait does not count against the five minutes.
   (A gauge whose status line has no `offmax=` runs firmware from before
   this limit. That one records for as long as the alarm stays up, and 54
-  minutes of it takes the ring right round. Both tools say which kind they
-  are talking to.)
+  minutes of it takes the ring right round. Both tools say so when they
+  find such a gauge recording; when it is at rest they say nothing, and
+  the `#BBX INFO` line in the capture shows whether `offmax=` is there.)
 * **Powering up to take the dump adds records too**, for the same reason -
   certainly on a gauge fed on its own (DIALFAIL), possibly in the car.
   What that costs: on a ring that is not full, nothing but the one record
@@ -394,8 +408,12 @@ What `show` and the page say about a log, beyond the numbers:
   failed write leaves behind - the slot still holds an older log's record
   of the same number, and the gauge's own dump prints it. Such a record is
   named and left out of the summary; the files keep it. (One or two in a
-  row are found. An old record whose session number and time of day happen
-  to fit between its neighbours cannot be told from a new one.)
+  row are found. Where one power-up ends and the next begins, an old record
+  and the good record beside it point at each other: the tools keep the
+  one that lies seconds from its neighbours, and where no clock settles it
+  they name both and say that one of them is out of place. An old record
+  whose session number and time of day happen to fit between its
+  neighbours cannot be told from a new one.)
 
 `decode` is the forensic one. The gauge's own CSV stops at the first record
 it cannot read; the image keeps everything, and `decode` recovers what is
@@ -615,10 +633,10 @@ r   ->  raw: the whole chip as hex, 4096 lines (send 'q' to abort)
   gauge's clock now, or `unset`. `uptime` is in seconds. `logging=1`: a
   record is being written every second or two. `offmax` is the
   five-minute limit in seconds, `offrec` how many of them are used up
-  since the engine last turned, and `held=1` says the recorder would be
-  running - an alarm is up - but that allowance is spent. Firmware from
-  before the limit sends none of the three; a program must not expect
-  them. Firmware older than this format answers `i` with its help text
+  since the engine last turned, and `held=1` says that all of them are:
+  nothing is recorded, whatever alarm is up, until the engine turns or the
+  gauge is powered up again. Firmware from before the limit sends none of
+  the three; a program must not expect them. Firmware older than this format answers `i` with its help text
   (`FRAM console: ...`).
 * `status` is `ok`, `aborted` (a key was pressed), `read-error` (the chip
   did not answer, or a record no longer read as it had a moment before
@@ -707,7 +725,8 @@ headless browser with a virtual gauge behind a fake USB port.
    is trusted, or by the calculated level.) With the engine stopped the
    line must change from `REC` to `held` after five minutes, the record
    count must stop climbing, and `i` must then print `held=1 offrec=300`.
-   Power off and on: it records again.
+   (`held` stays, alarm or no alarm, until the engine turns.) Power off
+   and on: it records again.
 5. `python3 tools/blackbox.py grab` - it should report both dumps verified
    and show the session you just made. Then the same from the phone, over
    the cable you mean to carry.

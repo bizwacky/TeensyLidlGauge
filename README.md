@@ -199,7 +199,9 @@ given in each footprint's 3D model settings (most are under `Parts/`).
   recorder (~1.8 h circular log of every gauge field, PDM temperatures and
   output events, roof switches + active alarms; it runs while the engine
   turns or a yellow/red alarm is up - with the engine stopped for five
-  minutes at most, so a parked car cannot write over the last drive), plus
+  minutes at most each time it stops or the gauge is powered up, so one
+  sitting of a parked car costs 300 of the ring's 3251 records at most),
+  plus
   the serial console (`h` in the monitor: status line, CSV dump, raw chip
   dump, fuel slots, format). The dumps are framed and checksummed so a
   program can take them over USB and know it got all of it.
