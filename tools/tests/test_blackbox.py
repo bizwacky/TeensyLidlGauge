@@ -2063,6 +2063,41 @@ class Reading(SimCase):
         # a healthy log has no such pair
         self.assertEqual(blackbox.standing_faults(self.log_of((1, 5, ""), (2, 5, ""), (3, 6, ""))), [])
 
+    def test_a_dump_that_shows_less_than_the_gauge_holds_is_said_so(self):
+        # The ring has gone round and a write fails: the slot keeps a record a whole lap old, and the gauge's
+        # own dump, which walks back from the newest record, ends there. Its status line still counts 2210.
+        chip = self.make("lap.bin", "clock:10:00:00", "drive:4500", "alarm:20", "fail:2", "alarm:6")
+        said = bench.sim("clock:11:00:00", "key:i", "pump:300", "key:l", "pump:9000", image=chip)[0]
+        self.assertEqual(info(said)["records"], "2210")
+        rows = firmware_csv(said).count("\n") - 1
+        self.assertLess(rows, 10)
+        cap = self.path("csv-only.txt")
+        with open(cap, "wb") as f:
+            f.write(said)
+        want = ("The gauge holds 2210 records but its own dump reached only %d: the history is broken by a "
+                "damaged record. A chip image would have the rest." % rows)
+        self.assertIn(want, self.tool("show", cap)[0])
+        self.assertIn(want, self.tool("parse", cap, "-o", self.path("out"))[0])
+        # with the image in the capture the rest is read from it, and the line says so without sending for one
+        both = self.path("both.txt")
+        with open(both, "wb") as f:
+            f.write(self.dump(chip, "clock:11:00:00"))
+        out = self.tool("show", both)[0]
+        self.assertIn("The gauge holds 2210 records but its own dump reached only %d: the history is broken by a "
+                      "damaged record.\n" % rows, out)
+        self.assertIn("From the chip image: ", out)
+        self.assertNotIn("A chip image would have the rest", out)
+        # a status line from after the dump proves nothing: the gauge may have recorded since
+        after = said.replace(b"#BBX INFO", b"#BBX XNFO", 1) + [ln for ln in said.split(b"\n") if ln.startswith(b"#BBX INFO")][0] + b"\n"
+        with open(cap, "wb") as f:
+            f.write(after)
+        self.assertNotIn("The gauge holds", self.tool("show", cap)[0])
+        # and a healthy log gets no such line
+        car = self.path("car.txt")
+        with open(car, "wb") as f:
+            f.write(self.dump(self.car()))
+        self.assertNotIn("The gauge holds", self.tool("show", car)[0])
+
     def test_four_writes_that_fail_in_a_row_leave_the_good_records_alone(self):
         # One outage of the bus can cost four records in a row and no more (the eighth failed transfer
         # in a row gives the chip up, and a record is two transfers). The old log's #14 to #17, two good

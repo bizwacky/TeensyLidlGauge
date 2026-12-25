@@ -467,6 +467,15 @@ class CaptureParser:
         infos = [kv for begun, kv in self.infos if begun <= at]
         self.info = infos[-1] if infos else (self.infos[0][1] if self.infos else None)
 
+    def info_before(self, blk):
+        """The status line that stands above this dump, or None. Only that one can say that
+        the gauge holds more than the dump shows: one from after it counts what was written
+        since."""
+        if blk is None:
+            return None
+        infos = [kv for begun, kv in self.infos if begun <= blk.order]
+        return infos[-1] if infos else None
+
     def best_csv(self):
         """The newest good new-style block, else the newest plausible legacy one, else None."""
         for want_legacy in (False, True):
@@ -1430,10 +1439,10 @@ def stray_report(rows):
         left = nearest(p - 1, -1, out, STRAY_REACH + 1)     # the records the knot stands after, nearest first
         right = nearest(q + 1, 1, found, STRAY_REACH + 1)   # ... and those on its other side
         knot = list(range(p, q + 1))
-        # (the two on either side are suspects too - an old record may have accused the
-        # rest, and two writes can fail in a row. The third is what they are held against.
-        # Where the log begins or ends before a third there is nothing to hold them
-        # against, and nothing on that side is taken for good.)
+        # (the three on either side are suspects too - an old record may have accused the
+        # rest, and up to four writes can fail in a row. The fourth is what they are held
+        # against. Where the log begins or ends before a fourth there is nothing to hold
+        # them against, and nothing on that side is taken for good.)
         suspects = left[:STRAY_REACH] + knot + right[:STRAY_REACH]
         if len(suspects) > STRAY_KNOT:
             doubt.update(knot)
@@ -2585,19 +2594,8 @@ def cmd_grab(args):
         print(remark)
     if image is not None and not known:
         print("This tool does not know record layout %s; the image is saved undecoded." % info.get("layout"))
-    shown = _int(info.get("records"))
-    if csv_blk is not None and shown is not None and shown > len(csv_blk.rows):
-        if (img is not None and img.tail is not None and shown == _int(info.get("capacity"))
-                and shown - len(csv_blk.rows) == 1):
-            # A full ring: the next record goes into the slot of the oldest one. Written but
-            # never counted, it sits there with a number the gauge's walk back does not expect.
-            print("The gauge counts %d records and its own dump shows %d: nothing is damaged. Its "
-                  "memory was full, so the record written as the power went (#%d) took the slot of "
-                  "the oldest one, which is gone." % (shown, len(csv_blk.rows), img.tail.seq))
-        else:
-            print("The gauge holds %d records but its own dump reached only %d: the history is broken "
-                  "by a damaged record.%s" % (shown, len(csv_blk.rows), "" if img is not None
-                                              else " A chip image would have the rest."))
+    for remark in short_dump(info, csv_blk, img):
+        print(remark)
     if rows_text is not None:
         print()
         print("\n".join(summarise(load_rows(rows_text), args.last)))
@@ -2651,6 +2649,24 @@ def clock_note(parser):
     return []
 
 
+def short_dump(info, blk, img):
+    """The gauge counts more records than its own dump shows: a line that says so and why,
+    or nothing. info is the status line from before that dump."""
+    shown = _int(info.get("records")) if info else None
+    if blk is None or shown is None or shown <= len(blk.rows):
+        return []
+    if (img is not None and img.tail is not None and shown == _int(info.get("capacity"))
+            and shown - len(blk.rows) == 1):
+        # A full ring: the next record goes into the slot of the oldest one. Written but
+        # never counted, it sits there with a number the gauge's walk back does not expect.
+        return ["The gauge counts %d records and its own dump shows %d: nothing is damaged. Its "
+                "memory was full, so the record written as the power went (#%d) took the slot of "
+                "the oldest one, which is gone." % (shown, len(blk.rows), img.tail.seq)]
+    return ["The gauge holds %d records but its own dump reached only %d: the history is broken "
+            "by a damaged record.%s" % (shown, len(blk.rows), "" if img is not None
+                                        else " A chip image would have the rest.")]
+
+
 def capture_notes(parser, blk, how):
     """What a capture says about itself, before the log: when, whose clock, which dumps."""
     notes = []
@@ -2692,6 +2708,8 @@ def rows_from_file(path):
     text, img, remarks = fullest(blk, image, "IMAGE.bin", image_came_first(parser, blk))
     if text is None:
         raise Problem("no intact log in %s%s" % (path, _why_not(parser)))
+    if blk is not None and not blk.legacy:
+        remarks = remarks + short_dump(parser.info_before(blk), blk, img)
     return text, notes + remarks + (img.impact_lines() if img is not None and img.captures else [])
 
 
@@ -2805,7 +2823,9 @@ def cmd_parse(args):
     for remark in (clock_note(parser) + not_the_last(parser.csv_blocks, blk, "log dump")
                    + (not_the_last(parser.raw_blocks, parser.image_block, "chip image dump")
                       if image is not None else [])
-                   + remarks + (img.impact_lines() if hits is not None else [])):
+                   + remarks
+                   + (short_dump(parser.info_before(blk), blk, img) if blk is not None and not blk.legacy else [])
+                   + (img.impact_lines() if hits is not None else [])):
         print(remark)
     if image is None and parser.image_in_pieces():
         print("No chip image: the dumps in this file deliver every line between them, but of "
