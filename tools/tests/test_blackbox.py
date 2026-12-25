@@ -1534,42 +1534,109 @@ class Reading(SimCase):
 
     def test_two_records_left_in_place_do_not_take_a_good_one_with_them(self):
         # Two writes fail in a row, and the old records left in their slots carry this log's session
-        # number and times of day right beside the new ones. Old #13 has the very second of #11: held
-        # against #11 it would make the good #12 the odd one out. But the gauge writes one record a
-        # second at most, so #11 and that #13 are not one power-up's: #12 stays, the two old ones go.
+        # number and times of day right beside the new ones: old #13 has the very second of #11. Read
+        # one way, #13 and #14 are the old ones; read the other, #11 and #12 are - #10, #13, #14, #15
+        # follow one another just as well. The clocks of the two logs agree to the second, so nothing
+        # in the log tells the readings apart: the four are named as a doubt, and none "for certain".
         old = self.make("old8.bin", "clock:10:00:08", "alarm:30")
         new = self.make("new8.bin", *(self.FMT + ["clock:10:00:00", "drive:24", "fail:5", "alarm:5"]), image=old)
         rows = self.rows_of(new)
-        self.assertEqual([(r.seq, r.time) for r in rows[10:15]], [
-            (11, "10:00:21"), (12, "10:00:23"), (13, "10:00:21"), (14, "10:00:22"), (15, "10:00:27")])
-        self.assertEqual([r.seq for r in blackbox.strays_among(rows)], [13, 14])
+        self.assertEqual([(r.seq, r.time) for r in rows[9:15]], [
+            (10, "10:00:19"), (11, "10:00:21"), (12, "10:00:23"), (13, "10:00:21"), (14, "10:00:22"), (15, "10:00:27")])
+        self.assertEqual([(rows[k].seq, kind) for k, _a, _c, kind in blackbox.stray_report(rows)],
+                         [(11, "doubt"), (12, "doubt"), (13, "doubt"), (14, "doubt")])
         out, _ = self.tool("show", new)
-        self.assertIn("15 records, #1 to #17, in 1 session(s) - and 2 more that cannot belong to it", out)
-        for seq, time in ((13, "10:00:21"), (14, "10:00:22")):
-            self.assertIn("NOTE: record #%d (session 1, %s) cannot have been written where it stands: #12 before "
-                          "it and #15 after it are from one power-up (session 1, 10:00:23 and 10:00:27), and it "
-                          "does not come between them." % (seq, time), out)
-        self.assertNotIn("NOTE: record #12", out)
+        self.assertIn("13 records, #1 to #17, in 1 session(s) - and 4 more that may not belong to it", out)
+        self.assertIn("NOTE: records #11 (session 1, 10:00:21), #12 (session 1, 10:00:23), #13 (session 1, 10:00:21) "
+                      "and #14 (session 1, 10:00:22) do not all fit where they stand, between #10 (session 1, "
+                      "10:00:19) and #15 (session 1, 10:00:27), and the log does not show which of them is out "
+                      "of place.", out)
+        self.assertNotIn("cannot have been written", out)
 
-        # the same in small: what a record is named with are the nearest records that are not strays
+        # the same in small. What a record is named with are the nearest records that are not strays.
         def strays(*times):
             lines = [blackbox.CSV_HEADER]
             for n, secs in enumerate(times, 1):
                 cells = dict.fromkeys(blackbox.CSV_HEADER.split(","), "0")
-                cells.update(seq=str(n), session="1", time="10:00:%02d" % secs, pdm_event="", event_A="",
-                             alarm_hex="0x0000000000", alarms="")
+                cells.update(seq=str(n), session="1", time="10:%02d:%02d" % (secs // 60, secs % 60), pdm_event="",
+                             event_A="", alarm_hex="0x0000000000", alarms="")
                 lines.append(",".join(cells[c] for c in blackbox.CSV_HEADER.split(",")))
-            return [r.seq for r in blackbox.strays_among(blackbox.load_rows("\n".join(lines) + "\n"))]
+            rows = blackbox.load_rows("\n".join(lines) + "\n")
+            return [(rows[k].seq, kind) for k, _a, _c, kind in blackbox.stray_report(rows)]
 
         self.assertEqual(strays(10, 12, 14, 16, 18, 20), [])
-        self.assertEqual(strays(10, 12, 40, 16, 18, 20), [3])                 # one left behind
-        self.assertEqual(strays(10, 12, 40, 41, 18, 20), [3, 4])              # two, with later times
-        self.assertEqual(strays(10, 12, 5, 6, 18, 20), [3, 4])                # two, with earlier times
-        self.assertEqual(strays(16, 18, 16, 17, 21, 22), [3, 4])              # ... right beside the good ones
-        self.assertEqual(strays(16, 18, 14, 15, 21, 22), [3, 4])
+        self.assertEqual(strays(10, 12, 40, 16, 18, 20), [(3, "between")])                    # one left behind
+        self.assertEqual(strays(10, 12, 40, 41, 18, 20), [(3, "between"), (4, "between")])    # two, with later times
+        self.assertEqual(strays(10, 12, 5, 6, 18, 20), [(3, "between"), (4, "between")])      # two, with earlier times
         self.assertEqual(strays(10, 10, 11, 12, 13, 14), [])                  # a tick that ran late is no stray
         # where an old record fits between its neighbours to the second, nothing can tell it from a new one
         self.assertEqual(strays(16, 18, 19, 20, 21, 22), [])
+        # ... and two right beside the good ones, in a longer log: the same doubt as above
+        self.assertEqual(strays(8, 10, 12, 14, 16, 18, 16, 17, 21, 22, 24, 26),
+                         [(5, "doubt"), (6, "doubt"), (7, "doubt"), (8, "doubt")])
+
+    def log_of(self, *recs):
+        """A log written by hand: (seq, session, time) per record."""
+        return blackbox.load_rows(self.csv_log([(seq, session, when, 0, "") for seq, session, when in recs]))
+
+    def named(self, rows):
+        return [(rows[k].seq, kind) for k, _a, _c, kind in blackbox.stray_report(rows)]
+
+    def test_old_records_are_told_from_good_ones_by_what_keeps_step_not_by_how_many_there_are(self):
+        # A power-up writes its first record (#6); the next two writes fail, and the old log's #7 and #8
+        # left there carry the session number of the power-up before. With #5 they make a pair that
+        # points at the good #6. One record against two: counting would throw out the good one. But #6
+        # keeps step with #9 - three numbers and 6 s on - which an old record does only by chance.
+        rows = self.log_of((3, 108, "12:07:41"), (4, 108, "12:07:42"), (5, 108, "12:08:17"), (6, 109, "10:29:25"),
+                           (7, 108, "22:09:09"), (8, 108, "22:09:10"), (9, 109, "10:29:31"), (10, 109, "10:29:32"),
+                           (11, 109, "10:29:34"), (12, 109, "10:29:35"))
+        self.assertEqual(self.named(rows), [(7, "between"), (8, "between")])
+        # the next good record comes 39 s on, not seconds: nothing keeps step, and the log does not say
+        rows = self.log_of((1, 44, "16:57:07"), (2, 44, "16:57:09"), (3, 45, "16:34:31"), (4, 44, "21:09:51"),
+                           (5, 44, "21:09:53"), (6, 45, "16:35:10"), (7, 45, "16:35:11"), (8, 45, "16:35:13"),
+                           (9, 45, "16:35:14"))
+        self.assertEqual(self.named(rows), [(3, "doubt"), (4, "doubt"), (5, "doubt")])
+        # ... nor does it without a clock
+        rows = self.log_of(*[(n, ses, "") for n, ses in enumerate((7, 7, 7, 8, 7, 7, 8, 8, 8, 8), 1)])
+        self.assertEqual(self.named(rows), [(4, "doubt"), (5, "doubt"), (6, "doubt")])
+        # keeping step means seconds: an old record half a minute from a good one six numbers on does not
+        rows = self.log_of((12, 204, "17:37:01"), (13, 204, "17:37:03"), (14, 204, "17:37:05"), (15, 205, "17:34:02"),
+                           (16, 205, "17:34:04"), (17, 205, "17:27:47"), (18, 205, "17:27:49"), (19, 205, "17:34:29"),
+                           (20, 205, "17:34:30"), (21, 205, "17:34:32"), (22, 205, "17:35:07"))
+        self.assertEqual(self.named(rows), [(15, "doubt"), (16, "doubt"), (17, "doubt"), (18, "doubt")])
+
+    def test_where_the_log_ends_there_is_nothing_to_hold_a_record_against(self):
+        # The last write of all fails: the old #7 left there has the session number of the power-up
+        # before, and with #5 it points at the good #6 - the first record of the last power-up. No
+        # record follows to show which of the two is the old one. Both are named, as a doubt.
+        recs = [(3, 78, "16:54:35"), (4, 78, "16:54:37"), (5, 78, "16:54:39"), (6, 79, "02:59:19"), (7, 78, "02:17:04")]
+        rows = self.log_of(*recs)
+        self.assertEqual([(rows[k].seq, a, c, kind) for k, a, c, kind in blackbox.stray_report(rows)],
+                         [(6, 2, None, "doubt"), (7, 2, None, "doubt")])
+        text = self.csv_log([(seq, session, when, 2400, "") for seq, session, when in recs])
+        out, _ = self.tool("show", self.write("end.csv", text.encode()))
+        self.assertIn("3 records, #3 to #5, in 1 session(s) - and 2 more that may not belong to it", out)
+        self.assertIn("NOTE: records #6 (session 79, 02:59:19) and #7 (session 78, 02:17:04) do not all fit where "
+                      "they stand, after #5 (session 78, 16:54:39), where the log ends, and the log does not show "
+                      "which of them is out of place.", out)
+        # ... and the closing words, which would say that the log stops at #5, say that it may not
+        mind = ("Mind the NOTE: 2 records after #5, at the end of this log, are left out here - the log does not "
+                "show which of them belong to it. So the log may not end where this says.")
+        lines = out.split("\n")
+        self.assertIn(mind, lines)
+        self.assertTrue(lines[lines.index(mind) + 1].startswith("The log stops with the engine turning (#5 at 16:54:39"),
+                        lines[lines.index(mind) + 1])
+        picked, _ = self.tool("show", self.path("end.csv"), "--session", "78")
+        self.assertIn(mind, picked)
+        self.assertIn("NOTE: records #6 (session 79, 02:59:19) and #7 (session 78, 02:17:04)", picked)
+        self.assertIn("3 records, #3 to #5, in 1 session(s) - and 2 more that may not belong to it", picked)
+        # with one more record after it, the log does say
+        rows = self.log_of(*(recs + [(8, 80, "09:00:01"), (9, 80, "09:00:02")]))
+        self.assertEqual(self.named(rows), [(7, "fit")])
+        # ... and the same where the log begins
+        rows = self.log_of((1, 4, ""), (2, 3, ""), (3, 4, ""), (4, 4, ""), (5, 4, ""), (6, 4, ""))
+        self.assertEqual([(rows[k].seq, a, c, kind) for k, a, c, kind in blackbox.stray_report(rows)],
+                         [(1, None, 2, "doubt"), (2, None, 2, "doubt")])
 
     def test_old_logs_are_written_with_an_empty_line_between_them(self):
         a = self.make("a.bin", "clock:08:00:00", "alarm:30")

@@ -1044,19 +1044,28 @@ def _can_follow(a, b):
                                      or (b.secs - a.secs) % 86400 >= b.seq - a.seq - 1)
 
 
-def _close(a, b):
-    """... and they are as close together as the records of one stretch of recording."""
-    return (a.session == b.session and a.secs is not None and b.secs is not None
-            and (b.secs - a.secs) % 86400 <= TIGHT_S * (b.seq - a.seq))
+def _in_step(a, b):
+    """a and b, whichever comes first, keep step: the same session number, and as far apart
+    on the clock as their numbers say for one stretch of recording - a record every second
+    or every two, so n numbers on is n - 1 to 2 n + 2 s later (whole seconds, and a tick
+    can run late). Two records of one stretch do. An older log's record does with a record
+    of this one by chance only: its clock would have to be within seconds of this log's."""
+    if b.seq < a.seq:
+        a, b = b, a
+    if a.session is None or a.session != b.session or a.secs is None or b.secs is None:
+        return False
+    n = b.seq - a.seq
+    return n - 1 <= (b.secs - a.secs) % 86400 <= 2 * n + 2
 
 
-STRAY_KNOT = 6      # suspects standing together beyond which no attempt is made to tell them apart
+STRAY_REACH = 2     # records on either side of a knot of suspects that are settled with it: two writes can fail in a row
+STRAY_KNOT = 8      # suspects standing together beyond which no attempt is made to tell them apart
 
 
 def stray_report(rows):
     """The rows that cannot have been written where they stand, as (index, index of the
     record before, index of the record after, kind) - before and after being the nearest
-    rows that stay. A healthy log has none: the gauge numbers its records and its
+    rows that stay (None where the log begins or ends first). A healthy log has none: the gauge numbers its records and its
     power-ups in step and cannot set its clock. A chip that has been formatted can have
     them: every log starts again at slot 0 with #1, so when the write of a record fails
     on the bus, its slot still holds an older log's record of the same number - and the
@@ -1070,11 +1079,15 @@ def stray_report(rows):
     one two or three numbers on - they share a session number - and the pair then accuses
     the good record between them; where one power-up ends and the next begins, the good
     record and the old one accuse each other. So each knot of suspects is settled
-    together with the two records it stands between: the fewest records are left out that
-    let every record there follow the one before it. Of two ways to do that, the one that
-    leaves out only records the test pointed at wins, and then the one that leaves the
-    records closest together in time (a record seconds from its neighbour, in step with
-    the numbering, is that neighbour's). 'kind' says how it came out:
+    together with the two records it stands between, by what the log can bear out: every
+    way of leaving records out so that each record left can follow the one before it is a
+    reading of the log, and a reading that leaves out more than another one needs is no
+    reading of its own. If there is one reading, that is it. If there are several, a
+    reading that leaves out a record keeping step with one that stays (_in_step) asks for
+    a coincidence - and if all but one do, that one is it. Otherwise the log does not say,
+    and every record that some reading leaves out is named as a doubt. Nothing is decided
+    by counting: one failed write is not so much likelier than two in a row that the
+    fewer records could be called the old ones. 'kind' says how it came out:
 
       between   the records before and after are one power-up's, and it does not come
                 between them
@@ -1118,30 +1131,38 @@ def stray_report(rows):
         q = p
         while q + 1 in found:
             q += 1
-        left = nearest(p - 1, -1, out, 2)       # the record the knot stands after, and the one before that
-        right = nearest(q + 1, 1, found, 2)     # ... and the same on its other side
+        left = nearest(p - 1, -1, out, STRAY_REACH + 1)     # the records the knot stands after, nearest first
+        right = nearest(q + 1, 1, found, STRAY_REACH + 1)   # ... and those on its other side
         knot = list(range(p, q + 1))
-        # (the two it stands between are suspects too - one of them may be the old record
-        # that accused the rest - but only with a record beyond them to hold them against)
-        suspects = left[:len(left) - 1] + knot + right[:len(right) - 1]
+        # (the two on either side are suspects too - an old record may have accused the
+        # rest, and two writes can fail in a row. The third is what they are held against.
+        # Where the log begins or ends before a third there is nothing to hold them
+        # against, and nothing on that side is taken for good.)
+        suspects = left[:STRAY_REACH] + knot + right[:STRAY_REACH]
         if len(suspects) > STRAY_KNOT:
             doubt.update(knot)
             out.update(knot)
             continue
         chain = left[::-1] + knot + right
-        best, ways = None, []
+
+        def staying(drop):
+            return [rows[k] for k in chain if k not in drop]
+
+        ways = []
         for mask in range(1 << len(suspects)):
-            drop = {suspects[n] for n in range(len(suspects)) if mask >> n & 1}
-            kept = [rows[k] for k in chain if k not in drop]
-            links = list(zip(kept, kept[1:]))
-            score = (sum(1 for x, y in links if not _can_follow(x, y)), len(drop),
-                     len(drop - found), -sum(1 for x, y in links if _close(x, y)))
-            if best is None or score < best:
-                best, ways = score, [drop]
-            elif score == best:
-                ways.append(drop)
-        gone = set().union(*ways)
-        if len(ways) > 1:
+            drop = frozenset(suspects[n] for n in range(len(suspects)) if mask >> n & 1)
+            kept = staying(drop)
+            ways.append((sum(1 for x, y in zip(kept, kept[1:]) if not _can_follow(x, y)), drop))
+        least = min(broken for broken, _drop in ways)
+        fits = [drop for broken, drop in ways if broken == least]
+        readings = [d for d in fits if not any(e < d for e in fits)]
+        if len(readings) > 1:
+            plain = [d for d in readings
+                     if not any(_in_step(rows[k], y) for k in d for y in staying(d))]
+            if len(plain) == 1:
+                readings = plain
+        gone = set().union(*readings)
+        if len(readings) > 1:
             doubt.update(gone)
         out.update(gone)
     # What the first test found and the settling let stand is held once more against the
@@ -1151,13 +1172,16 @@ def stray_report(rows):
         if a and c and one_power_up(rows[a[0]], rows[c[0]]) and not between(rows[a[0]], rows[k], rows[c[0]]):
             out.add(k)
 
+    if len(out) == len(rows):
+        return []                               # (nothing would be left to show: then nothing is left out)
     report = []
     for k in sorted(out):
-        a, c = nearest(k - 1, -1, out, 1)[0], nearest(k + 1, 1, out, 1)[0]
+        a, c = (nearest(k - 1, -1, out, 1) or [None])[0], (nearest(k + 1, 1, out, 1) or [None])[0]
+        if k in doubt or a is None or c is None:
+            report.append((k, a, c, "doubt"))   # (at an end of the log: nothing to hold it against)
+            continue
         ra, r, rc = rows[a], rows[k], rows[c]
-        if k in doubt:
-            kind = "doubt"
-        elif one_power_up(ra, rc) and not between(ra, r, rc):
+        if one_power_up(ra, rc) and not between(ra, r, rc):
             kind = "between"
         elif _can_follow(ra, rc) and not (_can_follow(ra, r) and _can_follow(r, rc)):
             kind = "fit"
@@ -1309,6 +1333,9 @@ def summarise(rows, last=12, out=None, session=None):
     strays = [rows[k] for k, _a, _c, _kind in report]
     if strays:
         rows = [r for r in rows if all(r is not f for f in strays)]
+    # (left out where the log ends: then the log may not end where the rows that are left do)
+    ending = [every[k] for k, _a, c, _kind in report if c is None] if rows else []
+    newest = rows[-1] if rows else None
     stale = stale_rows(rows)                # on the whole log: a picked session is not cut out first
     runs = split_sessions(rows)
     picked = session is not None
@@ -1334,7 +1361,9 @@ def summarise(rows, last=12, out=None, session=None):
         gone = {r.seq for r in strays}
         gaps = sum(1 for a, b in pairs
                    if b.seq != a.seq + 1 and not all(n in gone for n in range(a.seq + 1, b.seq)))
-    report = [e for e in report if rows[0].seq < every[e[0]].seq < rows[-1].seq]
+    if picked:                              # (of the whole log, every one is told)
+        report = [e for e in report if rows[0].seq < every[e[0]].seq < rows[-1].seq
+                  or (e[2] is None and rows[-1] is newest)]
     unsure = any(kind == "doubt" for _k, _a, _c, kind in report)
     out.append("%d records, #%d to #%d, in %d session(s)%s%s" % (
         len(rows), rows[0].seq, rows[-1].seq, len(runs),
@@ -1346,7 +1375,11 @@ def summarise(rows, last=12, out=None, session=None):
     n = 0
     while n < len(report):
         k, a, c, kind = report[n]
-        r, ra, rc = every[k], every[a], every[c]
+        r, ra, rc = every[k], None if a is None else every[a], None if c is None else every[c]
+        where = ("between #%d (%s) and #%d (%s)" % (ra.seq, say(ra), rc.seq, say(rc)) if ra and rc
+                 else "after #%d (%s), where the log ends" % (ra.seq, say(ra)) if ra
+                 else "before #%d (%s), where the log begins" % (rc.seq, say(rc)) if rc
+                 else "and no record is left to hold them against")
         group = [r]
         while kind == "doubt" and n + 1 < len(report) and report[n + 1][1:] == (a, c, kind):
             n += 1
@@ -1365,16 +1398,15 @@ def summarise(rows, last=12, out=None, session=None):
                        "%s the write of the real #%d failed. It is left out of what follows. Its row:"
                        % (r.seq, say(r), ra.seq, say(ra), rc.seq, say(rc), old, r.seq))
         elif len(group) == 1:
-            out.append("NOTE: record #%d (%s) does not fit where it stands, between #%d (%s) and #%d (%s), "
-                       "but the log does not show for certain that it is the one out of place. It may be "
-                       "%s a write failed. It is left out of what follows. Its row:"
-                       % (r.seq, say(r), ra.seq, say(ra), rc.seq, say(rc), old))
+            out.append("NOTE: record #%d (%s) does not fit where it stands, %s, but the log does not show "
+                       "for certain that it is the one out of place. It may be %s a write failed. It is "
+                       "left out of what follows. Its row:" % (r.seq, say(r), where, old))
         else:
             names = ["#%d (%s)" % (x.seq, say(x)) for x in group]
-            out.append("NOTE: records %s and %s do not all fit where they stand, between #%d (%s) and #%d "
-                       "(%s), and the log does not show which of them is out of place. At least one is most "
-                       "likely %s a write failed. They are left out of what follows. Their rows:"
-                       % (", ".join(names[:-1]), names[-1], ra.seq, say(ra), rc.seq, say(rc), old))
+            out.append("NOTE: records %s and %s do not all fit where they stand, %s, and the log does not "
+                       "show which of them is out of place. At least one is most likely %s a write "
+                       "failed. They are left out of what follows. Their rows:"
+                       % (", ".join(names[:-1]), names[-1], where, old))
         for x in group:
             out.append("  " + ",".join(x.cells.values()))
     if all(r.secs is None for r in rows):
@@ -1444,6 +1476,13 @@ def summarise(rows, last=12, out=None, session=None):
     # the car stopped, or switched on again to take this very dump.
     stop = max((i for i, r in enumerate(rows) if turning(r)), default=None)
     out.append("")
+    if ending and rows[-1] is newest:
+        out.append("Mind the NOTE: %s after #%d, at the end of this log, %s. So the log may not end where "
+                   "this says." % (
+                       "1 record" if len(ending) == 1 else "%d records" % len(ending), newest.seq,
+                       "is left out here - the log does not show for certain that it does not belong to it"
+                       if len(ending) == 1 else
+                       "are left out here - the log does not show which of them belong to it"))
     scope = "session %d" % session if picked else "this log"
     if stop is None:
         tail = rows[-last:]

@@ -536,7 +536,7 @@ const ECU_COLUMNS = ['rpm', 'oil_psi', 'oil_C', 'clt_C', 'map_kPa', 'tps', 'lamb
 // alarm is, on the gauge's whole-second clock, 3 s before the first record that could have shown it at most. Where
 // the log has no clock, four records are taken for that. (BLIND_S, BLIND_RECORDS in tools/blackbox.py.)
 const BLIND_S = 3, BLIND_RECORDS = 4;
-const STRAY_KNOT = 6;        // suspect records standing together beyond which no attempt is made to tell them apart
+const STRAY_REACH = 2, STRAY_KNOT = 8;        // suspect records standing together beyond which no attempt is made to tell them apart
 const LAST_ROWS = 25;
 const AFTER_STOP = 3;        // records shown after the engine's last turn, to show how it stopped
 const TIGHT_S = 5;           // records of one run are 1 or 2 s apart: this close is "the very next one"
@@ -1372,12 +1372,16 @@ function follows(a, b) {     // how well b fits as the record written straight a
 // session number, or a time that does not lie between theirs. That test alone can point at the wrong record: an
 // old record makes a pair with a good one two or three numbers on, and the pair accuses the good record between
 // them; where one power-up ends and the next begins, the good record and the old one accuse each other. So each
-// knot of suspects is settled together with the two records it stands between: the fewest records are left out
-// that let every record there follow the one before it. Of two ways to do that, the one that leaves out only
-// records the test pointed at wins, and then the one that leaves the records closest together in time. 'kind':
+// knot of suspects is settled together with the two records on either side of it, by what the log can bear out:
+// every way of leaving records out so that each record left can follow the one before it is a reading of the
+// log, and a reading that leaves out more than another one needs is no reading of its own. If there is one
+// reading, that is it. If there are several, a reading that leaves out a record keeping step with one that stays
+// (inStep) asks for a coincidence - and if all but one do, that one is it. Otherwise the log does not say, and
+// every record that some reading leaves out is named as a doubt. Nothing is decided by counting. 'kind':
 //   between   the records before and after are one power-up's, and it does not come between them
 //   fit       it does not fit between the records before and after, which fit together without it
 //   doubt     one of several records of which at least one is out of place, and the log does not show which
+// 'before' and 'after' are null where the log begins or ends first.
 // (stray_report() in tools/blackbox.py, step for step.)
 function straysAmong(header, rows) {
   const cSeq = header.indexOf('seq'), cSes = header.indexOf('session'), cTime = header.indexOf('time');
@@ -1394,8 +1398,15 @@ function straysAmong(header, rows) {
   const onePowerUp = (a, c) => a.session === c.session && canFollow(a, c);
   const between = (a, r, c) => r.session === a.session
     && (a.secs === null || c.secs === null || (r.secs !== null && dayGap(a.secs, r.secs) <= dayGap(a.secs, c.secs)));
-  // ... and they are as close together as the records of one stretch of recording
-  const close = (a, b) => a.session === b.session && a.secs !== null && b.secs !== null && dayGap(a.secs, b.secs) <= TIGHT_S * (b.seq - a.seq);
+  // a and b, whichever comes first, keep step: the same session number, and as far apart on the clock as their
+  // numbers say for one stretch of recording - a record every second or every two, so n numbers on is n - 1 to
+  // 2 n + 2 s later. An older log's record does that with a record of this one by chance only.
+  const inStep = (x, y) => {
+    const a = y.seq < x.seq ? y : x, b = y.seq < x.seq ? x : y;
+    if (a.session !== b.session || a.secs === null || b.secs === null) return false;
+    const n = b.seq - a.seq, gap = dayGap(a.secs, b.secs);
+    return gap >= n - 1 && gap <= 2 * n + 2;
+  };
   const nearest = (i, step, skip, count) => {
     const got = [];
     for (; i >= 0 && i < rec.length && got.length < count; i += step) if (!skip.has(i)) got.push(i);
@@ -1422,33 +1433,43 @@ function straysAmong(header, rows) {
     if (found.has(p - 1)) continue;                   // p: the first of a knot of suspects, p..q
     let q = p;
     while (found.has(q + 1)) q++;
-    const left = nearest(p - 1, -1, out, 2);          // the record the knot stands after, and the one before that
-    const right = nearest(q + 1, 1, found, 2);        // ... and the same on its other side
+    const left = nearest(p - 1, -1, out, STRAY_REACH + 1);        // the records the knot stands after, nearest first
+    const right = nearest(q + 1, 1, found, STRAY_REACH + 1);      // ... and those on its other side
     const knot = [];
     for (let k = p; k <= q; k++) knot.push(k);
-    // (the two it stands between are suspects too - one of them may be the old record that accused the rest -
-    // but only with a record beyond them to hold them against)
-    const suspects = left.slice(0, left.length - 1).concat(knot, right.slice(0, right.length - 1));
+    // (the two on either side are suspects too - an old record may have accused the rest, and two writes can fail
+    // in a row. The third is what they are held against. Where the log begins or ends before a third there is
+    // nothing to hold them against, and nothing on that side is taken for good.)
+    const suspects = left.slice(0, STRAY_REACH).concat(knot, right.slice(0, STRAY_REACH));
     if (suspects.length > STRAY_KNOT) {
       for (const k of knot) { doubt.add(k); out.add(k); }
       continue;
     }
     const chain = left.slice().reverse().concat(knot, right);
-    let best = null, ways = [];
+    const bit = new Map(suspects.map((k, b) => [k, b]));
+    const staying = (mask) => chain.filter((k) => !(bit.has(k) && (mask >> bit.get(k)) & 1)).map((k) => rec[k]);
+    const broken = [];
+    let least = Infinity;
     for (let mask = 0; mask < (1 << suspects.length); mask++) {
-      const drop = new Set(suspects.filter((_, b) => (mask >> b) & 1));
-      const kept = chain.filter((k) => !drop.has(k)).map((k) => rec[k]);
-      let breaks = 0, near = 0, unaccused = 0;
-      for (let k = 1; k < kept.length; k++) {
-        if (!canFollow(kept[k - 1], kept[k])) breaks++;
-        if (close(kept[k - 1], kept[k])) near++;
-      }
-      for (const k of drop) if (!found.has(k)) unaccused++;
-      const score = [breaks, drop.size, unaccused, -near];
-      const cmp = best === null ? -1 : score.reduce((acc, v, k) => acc || v - best[k], 0);
-      if (cmp < 0) { best = score; ways = [drop]; } else if (cmp === 0) ways.push(drop);
+      const kept = staying(mask);
+      let n = 0;
+      for (let k = 1; k < kept.length; k++) if (!canFollow(kept[k - 1], kept[k])) n++;
+      broken.push(n);
+      if (n < least) least = n;
     }
-    for (const way of ways) for (const k of way) { out.add(k); if (ways.length > 1) doubt.add(k); }
+    const fits = [];
+    for (let mask = 0; mask < broken.length; mask++) if (broken[mask] === least) fits.push(mask);
+    let readings = fits.filter((d) => !fits.some((e) => e !== d && (e & d) === e));
+    if (readings.length > 1) {
+      const plain = readings.filter((d) => {
+        const kept = staying(d);
+        return !suspects.some((k, b) => ((d >> b) & 1) && kept.some((y) => inStep(rec[k], y)));
+      });
+      if (plain.length === 1) readings = plain;
+    }
+    let gone = 0;
+    for (const d of readings) gone |= d;
+    suspects.forEach((k, b) => { if ((gone >> b) & 1) { out.add(k); if (readings.length > 1) doubt.add(k); } });
   }
   // What the first test found and the settling let stand is held once more against the two it now stands between:
   // a record with no time between two that have one, say.
@@ -1460,10 +1481,13 @@ function straysAmong(header, rows) {
     if (a.length && c.length && onePowerUp(rec[a[0]], rec[c[0]]) && !between(rec[a[0]], rec[k], rec[c[0]])) out.add(k);
   }
 
+  if (out.size === rec.length) return [];             // (nothing would be left to show: then nothing is left out)
   return inOrder(out).map((k) => {
-    const a = nearest(k - 1, -1, out, 1)[0], c = nearest(k + 1, 1, out, 1)[0];
+    const na = nearest(k - 1, -1, out, 1), nc = nearest(k + 1, 1, out, 1);
+    const a = na.length ? na[0] : null, c = nc.length ? nc[0] : null;
+    if (doubt.has(k) || a === null || c === null) return { i: k, before: a, after: c, kind: 'doubt' };   // (at an end of the log: nothing to hold it against)
     const ra = rec[a], r = rec[k], rc = rec[c];
-    const kind = doubt.has(k) ? 'doubt' : onePowerUp(ra, rc) && !between(ra, r, rc) ? 'between'
+    const kind = onePowerUp(ra, rc) && !between(ra, r, rc) ? 'between'
       : canFollow(ra, rc) && !(canFollow(ra, r) && canFollow(r, rc)) ? 'fit' : 'doubt';
     return { i: k, before: a, after: c, kind };
   });
@@ -1693,7 +1717,8 @@ function buildModel(bytes, meta) {
     const all = m.rows || m.csv.rows, found = straysAmong(m.csv.header, all), at = found.map((st) => st.i);
     if (at.length) {
       const drop = new Set(at), src = m.log.src;
-      m.strays = found.map((st) => ({ row: all[st.i], before: all[st.before], after: all[st.after], kind: st.kind, a: st.before, c: st.after }));
+      m.strays = found.map((st) => ({ row: all[st.i], before: st.before === null ? null : all[st.before], after: st.after === null ? null : all[st.after],
+        kind: st.kind, a: st.before, c: st.after }));
       const breaks = (m.csv.breaks || []).map((k) => k - at.filter((i) => i < k).length);
       m.log = readLog({ header: m.csv.header, rows: all.filter((_, i) => !drop.has(i)), breaks }, m.layout);
       if (src) m.log.src = src.filter((_, i) => !drop.has(i));
@@ -1797,22 +1822,25 @@ function judge(m) {
     const seq = cell(st.row, 'seq'), old = 'an older log\'s record of the same number, still in its slot because';
     const kept = ' It is left out of what is shown below; the saved files keep it.'
       + (c.header.join(',') === KNOWN_HEADER ? ' Its readings: ' + readingWords(st.row, m.layout) + '.' : '');
-    const around = '#' + cell(st.before, 'seq') + ' (' + say(st.before) + ') and #' + cell(st.after, 'seq') + ' (' + say(st.after) + ')';
+    const name = (row) => '#' + cell(row, 'seq') + ' (' + say(row) + ')';
+    const where = st.before && st.after ? 'between ' + name(st.before) + ' and ' + name(st.after)
+      : st.before ? 'after ' + name(st.before) + ', where the log ends' : st.after ? 'before ' + name(st.after) + ', where the log begins'
+      : 'and no record is left to hold them against';
     if (st.kind === 'between') {
       strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') cannot have been written where it stands: #' + cell(st.before, 'seq')
         + ' before it and #' + cell(st.after, 'seq') + ' after it are from one power-up (' + say(st.before) + ' and ' + (cell(st.after, 'time') || 'no clock')
         + '), and it does not come between them. It is most likely ' + old + ' the write of the real #' + seq + ' failed.' + kept);
     } else if (st.kind === 'fit') {
       strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') cannot have been written where it stands: a session number only goes up, and so does '
-        + 'the clock within one power-up - by that it does not fit between ' + around + ', which fit together without it. It is most likely ' + old
+        + 'the clock within one power-up - by that it does not fit ' + where + ', which fit together without it. It is most likely ' + old
         + ' the write of the real #' + seq + ' failed.' + kept);
     } else if (group.length === 1) {
-      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') does not fit where it stands, between ' + around
+      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') does not fit where it stands, ' + where
         + ', but the log does not show for certain that it is the one out of place. It may be ' + old + ' a write failed.' + kept);
     } else {
       const names = group.map((g) => '#' + cell(g.row, 'seq') + ' (' + say(g.row) + ')');
-      strayLines.push('NOTE: records ' + names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] + ' do not all fit where they stand, between '
-        + around + ', and the log does not show which of them is out of place. At least one is most likely ' + old
+      strayLines.push('NOTE: records ' + names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] + ' do not all fit where they stand, '
+        + where + ', and the log does not show which of them is out of place. At least one is most likely ' + old
         + ' a write failed. They are left out of what is shown below; the saved files keep them.');
     }
   }
@@ -3215,7 +3243,12 @@ function drawLast(m) {
     }
   }
   $('lastH').textContent = cut ? 'The last records that arrived' : title;
-  $('lastNote').textContent = (cut ? 'This copy is damaged or cut short: these may NOT be the last records the gauge holds. ' : '') + note + ' "–" means no reading.'
+  // (records left out where the log ends: then the log may not end where the rows that are left do)
+  const ending = (m.strays || []).filter((st) => st.after === null).length;
+  const mind = !ending ? '' : 'Mind the NOTE: ' + plural(ending, 'record') + ' after #' + log.cells[log.n - 1][0] + ', at the end of this log, '
+    + (ending === 1 ? 'is left out here - the log does not show for certain that it does not belong to it' : 'are left out here - the log does not show which of them belong to it')
+    + '. So the log may not end where this says. ';
+  $('lastNote').textContent = (cut ? 'This copy is damaged or cut short: these may NOT be the last records the gauge holds. ' : '') + mind + note + ' "–" means no reading.'
     + (m.extra ? ' Records marked "from the chip image" are not in the log the gauge printed; they were read from the chip image.' : '');
 }
 

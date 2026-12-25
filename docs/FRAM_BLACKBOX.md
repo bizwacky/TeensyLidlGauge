@@ -407,13 +407,27 @@ What `show` and the page say about a log, beyond the numbers:
   not lie between theirs. On a chip that has been formatted this is what a
   failed write leaves behind - the slot still holds an older log's record
   of the same number, and the gauge's own dump prints it. Such a record is
-  named and left out of the summary; the files keep it. (One or two in a
-  row are found. Where one power-up ends and the next begins, an old record
-  and the good record beside it point at each other: the tools keep the
-  one that lies seconds from its neighbours, and where no clock settles it
-  they name both and say that one of them is out of place. An old record
-  whose session number and time of day happen to fit between its
-  neighbours cannot be told from a new one.)
+  named and left out of the summary; the files keep it. What the tools can
+  and cannot tell:
+  * One or two old records in a row are found. Three or more in a row, or
+    several failed writes within a few records of one another, are beyond
+    the rule: there the old records can pass for the log, and a good record
+    beside them can be the one that is named.
+  * Where one power-up ends and the next begins, an old record and the good
+    records beside it point at each other. The tools do not settle that by
+    how many records stand on either side. They go by what keeps step: a
+    record with the session number of a record that stays, and the clock a
+    second or two on for every number between them, belongs with it - an
+    old log's record does that by chance only.
+  * Where nothing settles it - no clock, the two logs' clocks agreeing to
+    the second, or the log ending before another record comes - every
+    record involved is named, with the words that the log does not show
+    which of them is out of place. All of them are left out of the summary,
+    the good ones too; their rows are printed with the note. Where they are
+    the log's last records, the closing words say that the log may not end
+    where the summary has it end.
+  * An old record whose session number and time of day happen to fit
+    between its neighbours cannot be told from a new one.
 
 `decode` is the forensic one. The gauge's own CSV stops at the first record
 it cannot read; the image keeps everything, and `decode` recovers what is

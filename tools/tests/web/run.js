@@ -110,7 +110,9 @@ const RECIPES = {
   doubtAlone: [['clock:13:00:00', 'alarm:9'], FORMAT.concat(['clock:11:00:00', 'alarm:8'])],
   // after a format, the write of record #6 fails on the bus: its slot keeps the old log's #6
   stray: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:16:00:00', 'alarm:5', 'fail:2', 'alarm:5'])],
-  // ... two writes fail in a row (#13, #14), and the old records left there carry times right beside the new ones
+  // ... two writes fail in a row (#13, #14)
+  strayTwo: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:16:00:00', 'drive:24', 'fail:5', 'alarm:5'])],
+  // ... and the old records left there carry times right beside the new ones: the two logs' clocks agree to the second
   strayPair: [['clock:10:00:08', 'alarm:30'], FORMAT.concat(['clock:10:00:00', 'drive:24', 'fail:5', 'alarm:5'])],
   // ... the write of the second record of a power-up fails (#10): the old record left there carries the session
   // number of the power-up before, and with that power-up's last record it points at the good first record, #9
@@ -1407,17 +1409,27 @@ test('a record left in place by a failed write, and a file of old logs: named an
   eq(csv.bytes.toString('latin1').trimEnd().split('\n').length, 11, 'the file keeps all ten records');
   const file = path.join(TMP, 'stray.txt');
   has(tool('show', file), note, 'tools/blackbox.py show says the same');
-  // two writes fail in a row, and old #13 has the very second of the new #11: the good #12 between them stays
+  // two writes fail in a row: both old records are named, with the good records on either side
+  const two = transcript(image('strayTwo'), ['clock:16:30:00']);
+  fs.writeFileSync(path.join(TMP, 'strayTwo.txt'), two);
+  r = await openFile(s, 'strayTwo.txt', two);
+  eq([r.level, +r.dumpRows, +r.rows, +r.strays], ['warn', 17, 15, 2], 'two old records in a row');
+  for (const [seq, time] of [[13, '10:00:13'], [14, '10:00:14']]) {
+    const said = 'NOTE: record #' + seq + ' (session 1, ' + time + ') cannot have been written where it stands: #12 before it and #15 after it are from one power-up (session 1, 16:00:23 and 16:00:27), and it does not come between them.';
+    has(r.verdict, said, 'the old record is named, with the good records on either side');
+    has(tool('show', path.join(TMP, 'strayTwo.txt')), said, 'tools/blackbox.py show says the same');
+  }
+  // ... and with the two logs' clocks agreeing to the second (old #13 has the very second of the new #11): read
+  // one way #13 and #14 are the old ones, read the other #11 and #12 are. Nothing in the log tells the readings
+  // apart, so the four are named as a doubt and none for certain.
   const pair = transcript(image('strayPair'), ['clock:16:30:00']);
   fs.writeFileSync(path.join(TMP, 'strayPair.txt'), pair);
   r = await openFile(s, 'strayPair.txt', pair);
-  eq([r.level, +r.dumpRows, +r.rows, +r.strays], ['warn', 17, 15, 2], 'two old records in a row');
-  for (const [seq, time] of [[13, '10:00:21'], [14, '10:00:22']]) {
-    const two = 'NOTE: record #' + seq + ' (session 1, ' + time + ') cannot have been written where it stands: #12 before it and #15 after it are from one power-up (session 1, 10:00:23 and 10:00:27), and it does not come between them.';
-    has(r.verdict, two, 'the old record is named, with the good records on either side');
-    has(tool('show', path.join(TMP, 'strayPair.txt')), two, 'tools/blackbox.py show says the same');
-  }
-  lacks(r.verdict, 'NOTE: record #12', 'the good record before them is not thrown out');
+  eq([r.level, +r.dumpRows, +r.rows, +r.strays], ['warn', 17, 13, 4], 'two old records beside clocks that agree');
+  const four = 'NOTE: records #11 (session 1, 10:00:21), #12 (session 1, 10:00:23), #13 (session 1, 10:00:21) and #14 (session 1, 10:00:22) do not all fit where they stand, between #10 (session 1, 10:00:19) and #15 (session 1, 10:00:27), and the log does not show which of them is out of place.';
+  has(r.verdict, four, 'named as a doubt');
+  has(tool('show', path.join(TMP, 'strayPair.txt')), four, 'tools/blackbox.py show says the same');
+  lacks(r.verdict, 'cannot have been written', 'and nothing is said for certain');
   // the write of the second record of a power-up fails: the old record has the session number of the power-up
   // before, and with its last record it points at the good first record. Only the old one goes.
   const edge = transcript(image('strayEdge'), ['clock:17:00:00']);
@@ -1448,6 +1460,24 @@ test('a record left in place by a failed write, and a file of old logs: named an
   has(r.verdict, blind, 'said as a doubt, not as a finding');
   has(tool('show', path.join(TMP, 'strayBlind.csv')), blind, 'tools/blackbox.py show says the same');
   lacks(r.verdict, 'cannot have been written', 'and nothing is said to be certain');
+  // two writes fail right after the first record of a power-up, and the old records left there have the session
+  // number of the power-up before: one good record against two old ones. The good one keeps step with the next.
+  r = await openFile(s, 'strayStep.csv', made('strayStep.csv', [[3, 108, '12:07:41'], [4, 108, '12:07:42'], [5, 108, '12:08:17'], [6, 109, '10:29:25'],
+    [7, 108, '22:09:09'], [8, 108, '22:09:10'], [9, 109, '10:29:31'], [10, 109, '10:29:32'], [11, 109, '10:29:34'], [12, 109, '10:29:35']]));
+  eq([+r.rows, +r.strays, +r.sessions], [8, 2, 2], 'one good record against two old ones');
+  const step = 'NOTE: record #7 (session 108, 22:09:09) cannot have been written where it stands: #6 before it and #9 after it are from one power-up (session 109, 10:29:25 and 10:29:31), and it does not come between them.';
+  has(r.verdict, step, 'the old ones are named');
+  has(tool('show', path.join(TMP, 'strayStep.csv')), step, 'tools/blackbox.py show says the same');
+  lacks(r.verdict, 'NOTE: record #6', 'and the good one stays');
+  // the last write of all fails: no record follows to show which of the last two is the old one
+  r = await openFile(s, 'strayEnd.csv', made('strayEnd.csv', [[3, 78, '16:54:35'], [4, 78, '16:54:37'], [5, 78, '16:54:39'], [6, 79, '02:59:19'], [7, 78, '02:17:04']]));
+  eq([+r.rows, +r.strays], [3, 2], 'the last two records of the log');
+  const end = 'NOTE: records #6 (session 79, 02:59:19) and #7 (session 78, 02:17:04) do not all fit where they stand, after #5 (session 78, 16:54:39), where the log ends, and the log does not show which of them is out of place.';
+  has(r.verdict, end, 'said as a doubt, with where it is');
+  has(tool('show', path.join(TMP, 'strayEnd.csv')), end, 'tools/blackbox.py show says the same');
+  const mind = 'Mind the NOTE: 2 records after #5, at the end of this log, are left out here - the log does not show which of them belong to it. So the log may not end where this says.';
+  has(await s.page.evaluate(() => document.getElementById('lastNote').innerText), mind, 'the closing words say that the log may not end there');
+  has(tool('show', path.join(TMP, 'strayEnd.csv')), mind, 'and so does tools/blackbox.py show');
   // a healthy log has none
   r = await openFile(s, 'multi.txt', (await stockGrab()).txt.bytes);
   eq([r.level, +r.strays], ['good', 0], 'a healthy log');
