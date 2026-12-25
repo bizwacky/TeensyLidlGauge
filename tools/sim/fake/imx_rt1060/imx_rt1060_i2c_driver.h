@@ -43,6 +43,13 @@
 //   failLater()      one more such stretch, to follow the one above: its
 //                    failSkip counts from where that one ends. This is how a
 //                    test fails the same read twice with good reads between.
+//   downMs           the bus is dead (every transfer ends in a NACK) for
+//                    that many ms, beginning with the transfer after
+//                    downSkip more. An outage has a length in time, not in
+//                    transfers, and here time is the gauge's clock plus what
+//                    the firmware has waited between tries: this is how a
+//                    test tells a firmware that waits an outage out from one
+//                    that counts itself to the end of the chip.
 //   shortNext        that many following reads of data come one byte short
 //   shortSkip        ...after that many more reads have gone through
 //   flipRead         the Nth read of data from now (1 = the next) arrives
@@ -51,6 +58,9 @@
 //   failWrites       that many following writes of DATA end in an error and
 //                    store nothing, while every read works: what it takes to
 //                    see a write fail and its read-back succeed.
+//   failWritesSkip   ...after that many more writes of data have gone
+//                    through: this is how a clear or a format is stopped at
+//                    one slot and not at its first.
 //   tearNextWriteAt  the next write that starts inside [tearLo, tearHi)
 //                    stores only that many data bytes and the power is then
 //                    "gone": every later write is thrown away. F-RAM commits
@@ -67,7 +77,8 @@
 #include <stdint.h>
 #include <string.h>
 
-extern uint32_t g_simMillis; // fake/Arduino.h: the gauge's clock
+extern uint32_t g_simMillis;   // fake/Arduino.h: the gauge's clock
+extern uint32_t g_simWaitedMs; // ...and what the firmware asked delay() for: no clock moves there, it is counted
 
 class SimFramBus
     {
@@ -80,8 +91,11 @@ public:
     uint32_t failNext   = 0;     // fault injection: fail this many transfers
     uint32_t failSkip   = 0;     // ...after letting this many through first
     uint32_t failWrites = 0;     // fault injection: fail this many data writes
+    uint32_t failWritesSkip = 0; // ...after letting this many through first
     uint32_t flipRead   = 0;     // fault injection: flip a bit in the Nth read from now
     bool     failHang   = false; // fault injection: failNext transfers never finish (see above)
+    uint32_t downMs     = 0;     // fault injection: the bus is dead for this many ms (see above)
+    uint32_t downSkip   = 0;     // ...from the transfer after this many more
     uint32_t shortNext  = 0;     // fault injection: this many reads come one byte short
     uint32_t shortSkip  = 0;     // ...after letting this many through first
     uint32_t tearNextWriteAt = NO_TEAR; // fault injection: see above
@@ -122,7 +136,11 @@ public:
         {
         if (!start(address)) return;
         moved_ = n;
-        if (n > 2 && failWrites) { failWrites--; error_ = true; return; }
+        if (n > 2 && failWrites)
+            {
+            if (failWritesSkip) failWritesSkip--;
+            else                { failWrites--; error_ = true; return; }
+            }
         if (n < 2 || powerDead)
             return;
         counter = ((uint32_t)(address & 1) << 16) | ((uint32_t)buffer[0] << 8) | buffer[1];
@@ -161,6 +179,8 @@ private:
     bool   pending_ = false;
     bool   error_   = false;
     bool   hung_    = false; // the library's state: a transfer began and will never be seen to end
+    bool     down_      = false; // a downMs outage is running...
+    uint32_t downUntil_ = 0;     // ...until then
     size_t moved_   = 0;
     struct Stretch { uint32_t skip, count; bool hang; };
     Stretch later_[8];
@@ -181,6 +201,20 @@ private:
         pending_ = true;
         transfers++;
         error_ = (address != 0x50 && address != 0x51);
+        if (down_ || downMs)
+            {
+            const uint32_t now = g_simMillis + g_simWaitedMs;
+            if (!down_)
+                {
+                if (downSkip) downSkip--;
+                else          { down_ = true; downUntil_ = now + downMs; downMs = 0; }
+                }
+            if (down_)
+                {
+                if ((int32_t)(now - downUntil_) < 0) { error_ = true; return false; }
+                down_ = false;
+                }
+            }
         if (failSkip)      failSkip--;
         else if (failNext)
             {

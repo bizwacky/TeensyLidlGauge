@@ -302,6 +302,13 @@ FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len)
     return FRAM_READ_FAILED;
     }
 
+uint8_t framErrorsToSpare()
+    {
+    if (!g_data.fram.present || s_consecErrors >= FRAM_MAX_CONSEC_ERRS)
+        return 0;
+    return (uint8_t)(FRAM_MAX_CONSEC_ERRS - s_consecErrors);
+    }
+
 bool framIdle()
     {
     return s_qCount == 0 && !s_inFlight;

@@ -2694,6 +2694,15 @@ class PowerUp(SimCase):
         self.assertIn(b"impacts: dump done", hits)
         for step in ("shortread:3:1", "failafter:9:2", "failafter:30:1:hang"):
             self.assertEqual(bench.sim("key:E", step, "pump:8000", image=chip)[0], hits, step)
+        # the fuel slot list reads its records the same way - and a bit flipped on the wire no longer lists a slot
+        # that holds a record as "empty/invalid"
+        slots = bench.sim("key:f", "pump:600", image=chip)[0]
+        self.assertIn(b"<- newest", slots)
+        self.assertNotIn(b"read error", slots)
+        for step in ("shortread:2:1", "shortread:9:2", "failafter:3:1", "failafter:14:2", "failafter:2:1:hang",
+                     "flipread:1", "flipread:3", "flipread:16"):
+            self.assertEqual(bench.sim("key:f", step, "pump:600", image=chip)[0], slots, step)
+        self.assertIn(b"read error", bench.sim("key:f", "failafter:2:3", "pump:600", image=chip)[0])
         # three tries, and then it does end: a chip that will not be read is said to be that
         said = bench.sim("key:r", "shortread:5:3", "pump:20000", image=chip)[0]
         self.assertIn(b"#BBX RAW END lines=5 ", said)
@@ -2760,6 +2769,21 @@ class PowerUp(SimCase):
         self.assertIn(b"impacts: none stored", said)
         self.assertIn(b": recording to slot 0", said)
         self.assertIn(b"impacts: 1 of 8 slots used", said)
+        # ...but not an impact from BEFORE the format, from while the store was off. The gauge still had it on
+        # offer, and wrote it to the fresh chip under the clock, the session and the record number of the moment
+        # after the format - with zeros for its frames, which had long left the buffer.
+        said = bench.sim("clock:16:00:00", "imu:0.3,-0.1", "drive:4", "hit:11.0", "drive:20", "key:X", "pump:300", "key:Y",
+                         "pump:500", "drive:3", "key:e", "pump:600", "hit:8.0", "drive:8", "key:e", "pump:600",
+                         image=chip, boot_fail=["8:6", "56:6"])[0]
+        before, since = said.split(b"FRAM: format complete")
+        self.assertNotIn(b"IMPACT #", before)
+        self.assertIn(b"impacts: none stored", since.split(b"IMPACT #")[0])     # the first 'e': nothing came back
+        self.assertEqual(since.count(b": recording to slot 0"), 1)              # then the hit after the format,
+        self.assertIn(b"peak 9.0 g", since)                                     # (8 g on top of the 1 g it stands in)
+        self.assertNotIn(b"peak 12.0 g", since)
+        self.assertNotIn(b"SAMPLES-LOST", since)                                # whole,
+        self.assertIn(b"session 1 at 16:00:2", since)                           # and under its own time
+        self.assertIn(b"impacts: 1 of 8 slots used", since)
 
     def test_a_level_calibration_that_cannot_be_read_is_not_written_over(self):
         def numbers(image):     # the record numbers in the two calibration slots (FRAM_ADDR_IMUCAL in config.h)
@@ -2776,11 +2800,155 @@ class PowerUp(SimCase):
         self.assertEqual(numbers(after), [2, 1])
         # and three times more: no record was found and one could not be read, so the number a new one has to
         # outrank is not known. Saved as number 1 it would lose to an older record at the next power-up.
-        said = bench.sim("calsave", "pump:50", image=chip, save=after, boot_fail=["%d:3" % last, "4:3"])[0]
+        said = bench.sim("calsave", "pump:50", image=chip, save=after, boot_fail="%d:6" % last)[0]
+        self.assertIn(b"IMU: WARNING the level calibration records could not be read at power-up. A LEVEL SET done in "
+                      b"this power-up holds until the gauge is switched off, and is not saved", said)
         self.assertIn(b"IMU: no level calibration", said)
         self.assertIn(b"IMU: level calibration NOT saved - the chip's calibration records could not be read at power-up", said)
         self.assertEqual(read(after), read(chip))
         self.assertIn(b"IMU: level calibration restored", bench.sim("pump:1", image=after)[0])
+
+    def test_a_second_look_at_the_level_calibration_takes_nothing_away(self):
+        # The second look began from nothing: the record the first look HAD read was dropped, and if the second
+        # look then got only the other slot, the OLDER calibration was restored - without a word.
+        def numbers(image):
+            return [struct.unpack_from("<I", read(image), 0x0240 + 32 * slot)[0] for slot in (0, 1)]
+        # LEVEL SET twice: with the gauge 10 degrees nose-up, then level. The newer record is in slot 0.
+        chip = self.make("cal2.bin", "calsave:10", "pump:50", "calsave", "pump:50", image=self.chip())
+        self.assertEqual(numbers(chip), [2, 1])
+        level = b"IMU: level calibration restored (mounting 0.0 deg nose-up"
+        self.assertIn(level, bench.sim("pump:1", image=chip)[0])
+        last = self.at_power_up(chip)[0] - 2        # the older record's slot is the last thing a power-up reads
+        after = self.path("after.bin")
+        # The older one cannot be read, in either look. The newer one stands; the gauge says that one was not
+        # read; and a LEVEL SET then outranks both.
+        said = bench.sim("calsave", "pump:50", image=chip, save=after, boot_fail="%d:6" % last)[0]
+        self.assertIn(level, said)
+        self.assertIn(b"IMU: WARNING one of the two level calibration records could not be read at power-up - the "
+                      b"calibration in use may not be the latest. Switching the gauge off and on reads them again", said)
+        self.assertNotIn(b"NOT saved", said)
+        self.assertEqual(numbers(after), [2, 3])
+        # Only the slot that could not be read is asked again. (Both were: with the newer record in slot 1, a
+        # failure of ITS second read left the older one.)
+        newest = self.make("cal3.bin", "calsave:20", "pump:50", image=chip)
+        self.assertEqual(numbers(newest), [2, 3])
+        last = self.at_power_up(newest)[0] - 2
+        said = bench.sim("pump:1", image=newest, boot_fail=["%d:3" % (last - 2), "4:3"])[0]
+        self.assertIn(b"IMU: level calibration restored (mounting 20.0 deg nose-up", said)
+        self.assertNotIn(b"IMU: WARNING", said)
+        # The newer one cannot be read, in either look: the older is used - and the gauge says that it may be.
+        said = bench.sim("pump:1", image=newest, save=after, boot_fail="%d:6" % last)[0]
+        self.assertIn(level, said)
+        self.assertIn(b"the calibration in use may not be the latest", said)
+        self.assertEqual(read(after), read(newest))
+
+    def test_a_second_look_is_not_what_ends_the_chip(self):
+        # Eight failures in a row and the gauge gives the chip up for the rest of the power-up: no black box, no
+        # fuel memory. The level calibration is the last thing a power-up reads, and nothing touches the bus for a
+        # while after it. When both its slots had failed their three tries, the second look made tries seven and
+        # eight: a bus dead for 30 ms at that moment cost the whole run its records, where it need have cost one
+        # power-up its level calibration.
+        chip = self.make("cal2.bin", "calsave:10", "pump:50", "calsave", "pump:50", image=self.chip())
+        first = self.at_power_up(chip)[0] - 4       # where the first of the two calibration slots is read
+        run = ["drive:6", "key:i", "pump:300"]
+        records = int(info(bench.sim(*run, image=chip)[0])["records"])
+        for ms in (30, 60, 400, 22):
+            said = bench.sim(*run, image=chip, boot_down="%d:%d" % (first, ms))[0]
+            self.assertNotIn(b"giving up on the chip", said, ms)
+            now = info(said)
+            self.assertEqual((now["present"], now["mounted"], int(now["records"])), ("1", "1", records), ms)
+            self.assertIn(b"IMU: WARNING the level calibration records could not be read at power-up", said, ms)
+        # (What that costs: a bus that comes back within the 5 ms a second look would have waited. At 22 ms the
+        # calibration used to be restored, and is not now.) A shorter outage is waited out, as before:
+        for ms in (4, 12):
+            said = bench.sim("pump:1", image=chip, boot_down="%d:%d" % (first, ms))[0]
+            self.assertIn(b"IMU: level calibration restored (mounting 0.0 deg nose-up", said, ms)
+            self.assertNotIn(b"IMU: WARNING", said, ms)
+
+    def test_a_level_set_that_is_not_saved_says_so(self):
+        # A power-up that runs without the chip - left alone after a read that failed, or not answering - printed
+        # "IMU: no level calibration", the roll screen asked for a LEVEL SET, and the LEVEL SET was dropped without
+        # a line: after the next power-up the old calibration was back.
+        chip = self.make("cal.bin", "calsave", "pump:50", image=self.chip())
+        after = self.path("after.bin")
+        for fail in ("2:3", "0:3"):         # the header cannot be read; the chip does not answer at all
+            said = bench.sim("calsave", "pump:300", image=chip, save=after, boot_fail=fail)[0]
+            self.assertIn(b"IMU: the level calibration on the memory chip was not read - the chip is not in use in this "
+                          b"power-up", said, fail)
+            self.assertIn(b"IMU: level calibration NOT saved - the memory chip is not in use in this power-up. It holds "
+                          b"until the gauge is switched off; do the LEVEL SET again after the next power-up", said, fail)
+            self.assertEqual(read(after), read(chip), fail)
+        # ...and one that is saved says nothing of the kind
+        said = bench.sim("calsave", "pump:300", image=chip)[0]
+        self.assertNotIn(b"NOT saved", said)
+        self.assertNotIn(b"was not read", said)
+
+    def test_a_capture_header_that_cannot_be_read_is_not_an_empty_slot_in_the_lists(self):
+        # 'e' and 'E' took "this header could not be read" for "nothing there": a chip with a capture answered
+        # "none stored", a dump ended "done" with no rows - or went by the slot's older header copy and gave a
+        # finished capture out as cut short, 72 rows less, and "done".
+        chip = self.make("multi.bin", "clock:17:00:00", "imu:0.3,-0.1", "drive:4", "hit:9", "drive:8", "hit:15", "drive:8",
+                         image=self.chip())
+        listed = bench.sim("key:e", "pump:600", image=chip)[0]
+        self.assertIn(b"impacts: 3 of 8 slots used", listed)
+        dumped = bench.sim("key:E", "pump:8000", image=chip)[0]
+        self.assertIn(b"impacts: dump done", dumped)
+        self.assertEqual(dumped.count(b"\n3,"), 1200)
+        # three tries that fail: the slot is named, the others are listed, and the list says it is not complete
+        said = bench.sim("fail:3", "key:e", "pump:600", "key:e", "pump:600", image=chip)[0]
+        self.assertEqual(said.count(b"Send 'e' again"), 1)
+        first, second = said.split(b"Send 'e' again")
+        self.assertIn(b"impact slot 0: could not be read", first)
+        self.assertIn(b"impacts: READ ERROR - 1 of 8 slots could not be read, so this list is not complete", first)
+        self.assertNotIn(b"impact 1 (slot 0)", first)             # not from its other header copy
+        self.assertNotIn(b"INCOMPLETE", first)
+        self.assertNotIn(b"none stored", first)
+        self.assertIn(b"impact 2 (slot 1): complete", first)
+        self.assertIn(b"impact 1 (slot 0): complete", second)     # asked again: all there
+        self.assertIn(b"impacts: 3 of 8 slots used", second)
+        # ...and a dump ends, and says why, where it said "done"
+        for steps in (("key:E", "fail:6", "pump:8000"), ("key:E", "failafter:0:3", "pump:8000")):
+            said = bench.sim(*steps, image=chip)[0]
+            self.assertIn(b"impacts: dump ABORTED (read error)", said, steps)
+            self.assertNotIn(b"impacts: dump done", said, steps)
+            self.assertNotIn(b"INCOMPLETE", said, steps)
+        # one or two tries that fail are not seen at all
+        for step in ("fail:1", "fail:2"):
+            self.assertEqual(bench.sim(step, "key:e", "pump:600", image=chip)[0], listed, step)
+            self.assertEqual(bench.sim("key:E", step, "pump:8000", image=chip)[0], dumped, step)
+
+    def test_a_clear_that_fails_forgets_nothing_it_did_not_erase(self):
+        # C then Y, and the first write does not read back: the clear stops there. The slots it never got to were
+        # struck from the gauge's own list all the same. 'e' (which reads the chip) listed the captures, 'E' said
+        # "none stored", and the next impact was written over the first of them.
+        chip = self.make("multi.bin", "clock:17:00:00", "imu:0.3,-0.1", "drive:4", "hit:9", "drive:8", "hit:15", "drive:8",
+                         "hit:11", "drive:8", image=self.chip())
+        said = bench.sim("imu:0.3,-0.1", "key:C", "pump:300", "failwrites:3", "key:Y", "pump:500", "key:e", "pump:600",
+                         "key:E", "pump:9000", "drive:2", "hit:7.0", "drive:8", "key:e", "pump:600", image=chip)[0]
+        self.assertIn(b"impacts: CLEAR FAILED", said)
+        self.assertIn(b"impacts: 4 of 8 slots used", said)
+        self.assertIn(b"impacts: dumping 4 capture(s)", said)
+        self.assertIn(b"impacts: dump done", said)
+        self.assertNotIn(b"none stored", said)
+        self.assertIn(b"IMPACT #5: recording to slot 4", said)    # a free slot - not on top of capture 1
+        self.assertIn(b"impact 1 (slot 0): complete", said.split(b"IMPACT #5: stored")[1])
+        self.assertIn(b"impacts: 5 of 8 slots used", said)
+        self.assertIn(b"impacts: CLEAR FAILED - a write did not read back: captures may still be on the chip ('e' lists "
+                      b"what is there). Send C then Y again", said)
+        # a clear cut short later forgets what it did erase, and no more
+        # (two header copies a slot: four writes go through, then one fails its three tries)
+        said = bench.sim("key:C", "pump:300", "failwrites:3:4", "key:Y", "pump:500", "key:e", "pump:600", image=chip)[0]
+        self.assertIn(b"impacts: CLEAR FAILED", said)
+        listed = said.split(b"CLEAR FAILED")[1]
+        self.assertNotIn(b"impact 1 (slot 0)", listed)
+        self.assertNotIn(b"impact 2 (slot 1)", listed)
+        self.assertIn(b"impact 3 (slot 2): complete", listed)
+        self.assertIn(b"impact 4 (slot 3): complete", listed)
+        self.assertIn(b"impacts: 2 of 8 slots used", listed)
+        # and one that works clears, as ever
+        said = bench.sim("key:C", "pump:300", "key:Y", "pump:500", "key:e", "pump:600", "key:E", "pump:600", image=chip)[0]
+        self.assertIn(b"impacts: all captures cleared", said)
+        self.assertIn(b"impacts: none stored - nothing to dump", said)
 
     def test_a_format_that_stops_half_way_is_done_again_at_the_next_power_up(self):
         # The header used to be written first: a format cut short left a chip that looked formatted, with the old

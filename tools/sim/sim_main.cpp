@@ -22,7 +22,7 @@
 // nothing reads the wall clock.
 //
 //   sim [--image in.bin] [--save out.bin] [--no-debug] [--boot-fail SKIP:N[:hang]] [--boot-flip N]
-//       [--boot-short SKIP:N] step...
+//       [--boot-short SKIP:N] [--boot-down SKIP:MS] step...
 //
 //   --boot-fail SKIP:N   at power-up, N I2C transfers fail after the first
 //             SKIP have gone through. A read is two transfers (the address,
@@ -39,6 +39,11 @@
 //   --boot-short SKIP:N   at power-up, N reads come one byte short with no
 //             error, after the first SKIP have gone through (1:1 is the
 //             header once, 1:2 the header twice running)
+//
+//   --boot-down SKIP:MS   at power-up the bus is dead for MS ms, beginning
+//             with the transfer after the first SKIP: every transfer in
+//             that time fails. The time is the gauge's own: the pauses the
+//             firmware makes between tries are what uses it up
 //
 //   clock:HH:MM:SS  set the RTC          clock:unset   RTC never set
 //   idle:N    N seconds powered, ECU talking, engine stopped, no alarms
@@ -71,9 +76,11 @@
 //             of a format); failafter:SKIP:N:hang - they never end (see
 //             --boot-fail)
 //   shortread:SKIP:N   N reads come one byte short, after the next SKIP
-//   calsave   what a finished LEVEL SET does to the chip: the level
-//             calibration is saved (the gesture itself is not simulated)
-//   failwrites:N  the next N writes to the chip fail, while reads work
+//   calsave[:DEG]  what a finished LEVEL SET does to the chip: the level
+//             calibration is saved (the gesture itself is not simulated), for
+//             a gauge mounted DEG degrees nose-up (0 if left out)
+//   failwrites:N[:SKIP]  the next N writes to the chip fail, while reads
+//             work - the N after the next SKIP, if that is given
 //   flipread:N    the Nth read from now arrives with one bit flipped
 //   tear:N    the next log record write stops after N bytes and the power is
 //             gone: nothing later reaches the chip (44, the size of a record =
@@ -531,6 +538,14 @@ int main(int argc, char** argv)
                 { fprintf(stderr, "sim: bad --boot-fail '%s' (SKIP:N or SKIP:N:hang)\n", argv[i]); return 2; }
             Master.failLater(skip, count, got == 3); // given twice: the second stretch follows the first
             }
+        else if (a == "--boot-down" && i + 1 < argc)
+            {
+            unsigned skip, ms;
+            if (sscanf(argv[++i], "%u:%u", &skip, &ms) != 2)
+                { fprintf(stderr, "sim: bad --boot-down '%s' (SKIP:MS)\n", argv[i]); return 2; }
+            Master.downSkip = skip;
+            Master.downMs   = ms;
+            }
         else if (a == "--boot-short" && i + 1 < argc)
             {
             unsigned skip, count;
@@ -594,7 +609,14 @@ int main(int argc, char** argv)
         else if (verb == "txbuf") { Serial.txLimit = num; }
         else if (verb == "txexact") { Serial.txExact = true; }
         else if (verb == "fail")  { Master.failSkip = 0; Master.failNext = num; Master.failHang = false; }
-        else if (verb == "failwrites") { Master.failWrites = num; }
+        else if (verb == "failwrites")
+            {
+            unsigned count, skip = 0;
+            if (sscanf(arg.c_str(), "%u:%u", &count, &skip) < 1)
+                { fprintf(stderr, "sim: bad failwrites '%s' (N or N:SKIP)\n", arg.c_str()); return 2; }
+            Master.failWrites     = count;
+            Master.failWritesSkip = skip;
+            }
         else if (verb == "flipread")   { Master.flipRead = num; }
         else if (verb == "failafter")
             {
@@ -609,7 +631,8 @@ int main(int argc, char** argv)
             }
         else if (verb == "calsave")
             {
-            const float up[3] = { 0.0f, 0.0f, 1.0f };
+            const float deg   = arg.empty() ? 0.0f : (float)atof(arg.c_str());
+            const float up[3] = { sinf(deg * 0.01745329f), 0.0f, cosf(deg * 0.01745329f) };
             framImuCalSave(up);
             }
         else if (verb == "shortread")

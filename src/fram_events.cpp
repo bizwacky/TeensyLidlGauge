@@ -310,6 +310,9 @@ void framEventsMount()
     for (uint8_t i = 0; i < FRAM_EVENT_SLOTS; i++)
         again[i] = !loadSlot(i);
     int8_t unread = -1;
+    // (Not held back by framErrorsToSpare(), as the level calibration's
+    // second look is: the fuel record is read straight after this, so a bus
+    // that is still dead would be counted out there in any case.)
     for (uint8_t i = 0; i < FRAM_EVENT_SLOTS; i++)
         if (again[i] && !loadSlot(i)) unread = (int8_t)i;
     if (!g_data.fram.present)
@@ -360,7 +363,9 @@ bool framEventsFormat()
         // (the first write that fails ends it: see formatChip() in fram_log.cpp)
         ok = ok && framWriteChecked(headerAddr(i, 0), zeros, sizeof(zeros));
         ok = ok && framWriteChecked(headerAddr(i, 1), zeros, sizeof(zeros));
-        s_slot[i] = {};
+        // A slot that was not blanked is not forgotten: 'e', 'E' and the
+        // choice of the next slot to write go on telling the truth about it.
+        if (ok) s_slot[i] = {};
         }
     s_recOpen = false;
     motionEventStoreBusy(false);
@@ -370,6 +375,12 @@ bool framEventsFormat()
         // at power-up is gone with the rest, and the store is good again.
         s_offWhy  = nullptr;
         s_mounted = true;
+        // An impact from while the store was off stays unstored. motion.cpp
+        // still offers it, but its frames have left the RAM ring, and it
+        // would be filed under the clock, the session and the record number
+        // of this moment - on a chip that holds nothing from before.
+        MotionEventView v;
+        if (motionEventView(v)) s_doneId = v.id;
         }
     return ok;
     }
@@ -469,17 +480,32 @@ static void printSummary(const EventHeader& h, uint8_t slot, const char* lead)
 
 static void listCaptures()
     {
-    uint8_t shown = 0;
+    uint8_t shown = 0, unreadSlots = 0;
     for (uint8_t i = 0; i < FRAM_EVENT_SLOTS; i++)
         {
         EventHeader h;
-        if (!readHeader(i, h)) continue;
+        bool        unread;
+        const bool  found = readHeader(i, h, &unread);
+        if (unread)
+            {
+            // One of its two header copies could not be read just now. Going
+            // by the other alone would list a finished capture as cut short
+            // (the older copy) - or the slot as empty.
+            Serial.printf("impact slot %u: could not be read\n", i);
+            unreadSlots++;
+            continue;
+            }
+        if (!found) continue;
         printSummary(h, i, "");
         shown++;
         }
-    if (!shown) Serial.println("impacts: none stored");
-    else        Serial.printf("impacts: %u of %u slots used. 'E' dumps the waveforms as CSV.\n",
-                              shown, FRAM_EVENT_SLOTS);
+    if (unreadSlots)
+        Serial.printf("impacts: READ ERROR - %u of %u slots could not be read, so this list is not complete. Send 'e' again\n",
+                      unreadSlots, FRAM_EVENT_SLOTS);
+    else if (!shown)
+        Serial.println("impacts: none stored");
+    else
+        Serial.printf("impacts: %u of %u slots used. 'E' dumps the waveforms as CSV.\n", shown, FRAM_EVENT_SLOTS);
     }
 
 // The dump prints every capture, oldest first, one block per superloop pass
@@ -543,7 +569,17 @@ void framEventsDumpPump()
     const uint8_t slot = s_dumpSlots[s_dumpPos];
     if (!s_dumpHdrLoaded)
         {
-        if (!readHeader(slot, s_dumpHdr))
+        bool       unread;
+        const bool found = readHeader(slot, s_dumpHdr, &unread);
+        if (unread)
+            {
+            // Not "vanished", and not to be dumped from its older header
+            // copy as a capture cut short (see listCaptures): the dump ends,
+            // and says why.
+            framEventsDumpAbort("ABORTED (read error)");
+            return;
+            }
+        if (!found)
             {
             s_dumpPos++; // vanished (cleared mid-dump): next
             return;
@@ -646,8 +682,8 @@ bool framEventsConfirmClear()
         if (framEventsFormat())
             Serial.println("impacts: all captures cleared");
         else
-            Serial.println("impacts: CLEAR FAILED - a write did not read back: captures may still be on the chip, "
-                           "and show again after the next power-up. Send C then Y again");
+            Serial.println("impacts: CLEAR FAILED - a write did not read back: captures may still be on the chip "
+                           "('e' lists what is there). Send C then Y again");
         }
     return true;
     }

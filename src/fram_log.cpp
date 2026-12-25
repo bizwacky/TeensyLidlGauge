@@ -82,7 +82,10 @@ static const uint32_t FRAM_MAGIC          = ((uint32_t)'G' << 24) | ((uint32_t)'
 // What the header says from the first write of a format to its last: "being
 // formatted". Not a valid header to any firmware, so a chip left like this
 // is formatted at the next power-up - and its formatCount says which format
-// that is, so the count survives a format that had to be done twice.
+// that is, so the count survives a format that had to be done twice. (Not
+// if the power went inside one of the two header writes themselves, some
+// 0.3 ms each: a torn header fails its CRC, nothing in it is believed, and
+// the count starts at 1 again - as for any chip whose header is lost.)
 static const uint32_t FRAM_MAGIC_FORMATTING = ~FRAM_MAGIC;
 // v2: DIALFAIL joined the alarm catalog between NO CAN and BATTCOLD, which
 // shifted the bit numbers of every alarm below it in LogRecord.alarmBits.
@@ -365,23 +368,36 @@ static void fuelSaveTick()
 
 bool framImuCalLoad(float up[3])
     {
-    if (!s_mounted)
-        return false;
-
-    bool found = false;
-    ImuCalRecord best = {};
-    // Twice over if a slot could not be READ: by the second time the bus has
-    // had a moment, and "could not be read" must not be taken for "holds
-    // nothing" (see framImuCalSave).
-    for (uint8_t pass = 0; pass < 2; pass++)
+    if (!g_data.fram.present || !s_mounted)
         {
-        bool unread = false;
-        found = false;
+        // The caller's next line is "no level calibration", and the roll
+        // screen will ask for a LEVEL SET. True of this power-up; of the
+        // chip, nothing is known.
+        Serial.println("IMU: the level calibration on the memory chip was not read - the chip is not in use in this power-up");
+        return false;
+        }
+
+    bool         found = false;
+    ImuCalRecord best  = {};
+    // A slot that could not be READ is asked once more, after the other one:
+    // by then the bus has had a moment, and "could not be read" must not be
+    // taken for "holds nothing" (see framImuCalSave). What the first look
+    // found stands - a second look can add a newer record, never take one
+    // away. And it is taken only where its tries cannot be the failures that
+    // make the gauge give the chip up (framErrorsToSpare): these are the
+    // last reads of a power-up, nothing else touches the bus for a while
+    // after them, and a bus that is dead for a moment longer costs this
+    // power-up its level calibration instead of its black box.
+    bool unread[2] = { true, true };
+    for (uint8_t pass = 0; pass < 2; pass++)
         for (uint8_t slot = 0; slot < 2; slot++)
             {
+            if (!unread[slot]) continue;
+            if (pass && framErrorsToSpare() <= FRAM_READ_TRIES) continue;
             ImuCalRecord rec;
             const FramRead got = framReadRecord(FRAM_ADDR_IMUCAL + slot * sizeof(ImuCalRecord), &rec, sizeof(rec));
-            if (got == FRAM_READ_FAILED) unread = true;
+            if (got == FRAM_READ_FAILED) continue;
+            unread[slot] = false;
             if (got != FRAM_READ_GOOD) continue;
             if (rec.seq == 0) continue;
             // A direction, so its length must be 1 - anything else is not ours.
@@ -389,11 +405,25 @@ bool framImuCalLoad(float up[3])
             if (!isfinite(len2) || len2 < 0.9f || len2 > 1.1f) continue;
             if (!found || rec.seq > best.seq) { best = rec; found = true; }
             }
-        s_imuCalSeqUnknown = unread && !found;
-        if (!unread) break;
-        }
+    const bool gap = unread[0] || unread[1];
+    s_imuCalSeqUnknown = gap && !found;
     if (!found)
+        {
+        if (gap)
+            Serial.println("IMU: WARNING the level calibration records could not be read at power-up. A LEVEL SET done "
+                           "in this power-up holds until the gauge is switched off, and is not saved");
         return false;
+        }
+    if (gap)
+        {
+        // The record in hand may be the older of the two. It is used - the
+        // mounting seldom changes between two LEVEL SETs - and said. (A LEVEL
+        // SET now is saved all the same: it goes to the slot that could not
+        // be read, under a number above the one in hand, and so outranks
+        // whatever either slot held.)
+        Serial.println("IMU: WARNING one of the two level calibration records could not be read at power-up - the "
+                       "calibration in use may not be the latest. Switching the gauge off and on reads them again");
+        }
 
     s_imuCalSeq = best.seq + 1;
     up[0] = best.up[0];
@@ -405,7 +435,14 @@ bool framImuCalLoad(float up[3])
 void framImuCalSave(const float up[3])
     {
     if (!g_data.fram.present || !s_mounted)
-        return; // no chip: the calibration lasts until the next power cycle
+        {
+        // No chip in use: the calibration lasts until the next power cycle.
+        // Said aloud, because the roll screen has been asking for this LEVEL
+        // SET ("NOT LEVEL") whatever the chip holds.
+        Serial.println("IMU: level calibration NOT saved - the memory chip is not in use in this power-up. "
+                       "It holds until the gauge is switched off; do the LEVEL SET again after the next power-up");
+        return;
+        }
     if (s_imuCalSeqUnknown)
         {
         // The slots could not be read at power-up, so the number a new record
@@ -1185,9 +1222,12 @@ static void printFuelSlots()
     for (uint8_t slot = 0; slot < FRAM_FUEL_SLOTS; slot++)
         {
         FuelRecord rec;
-        if (!framReadSure(FRAM_ADDR_FUEL + slot * sizeof(FuelRecord), &rec, sizeof(rec)))
+        // (read as the power-up reads it: one flipped bit must not list a
+        // slot that holds a record as empty)
+        const FramRead got = framReadRecord(FRAM_ADDR_FUEL + slot * sizeof(FuelRecord), &rec, sizeof(rec));
+        if (got == FRAM_READ_FAILED)
             { Serial.printf("  %2u: read error\n", slot); continue; }
-        if (framCrc16(&rec, sizeof(rec) - 2) != rec.crc)
+        if (got != FRAM_READ_GOOD)
             { Serial.printf("  %2u: empty/invalid\n", slot); continue; }
         Serial.printf("  %2u: seq %-8lu %7.3f gal remaining, %8.3f burned%s\n",
                       slot, (unsigned long)rec.seq,
@@ -1268,6 +1308,11 @@ static void consoleKey(char c)
         if (s_notMountedWhy)
             Serial.printf("FRAM: not available - %s%s. Switch the gauge off and on, then try again\n", s_notMountedWhy,
                           g_data.fram.present ? "" : " - and the chip has since stopped answering");
+        else if (s_mounted)
+            // In use at power-up, and given up on since (fram.cpp). Not "no
+            // chip": the log is on it, and the next power-up tries it again.
+            Serial.printf("FRAM: not available - the chip has stopped answering (%u failed transfers in a row) and is "
+                          "given up on until the gauge is switched off and on again\n", FRAM_MAX_CONSEC_ERRS);
         else
             Serial.println("FRAM: not available");
         return;
