@@ -1450,7 +1450,7 @@ test('a record left in place by a failed write, and a file of old logs: named an
   };
   r = await openFile(s, 'strayFit.csv', made('strayFit.csv', [[7, 1, '13:00:07'], [8, 1, '13:00:08'], [9, 2, '13:30:01'], [10, 1, '14:00:10'], [11, 3, '15:00:01'], [12, 3, '15:00:02']]));
   eq([+r.rows, +r.strays, +r.sessions], [5, 1, 3], 'an old record between two power-ups');
-  const fit = 'NOTE: record #10 (session 1, 14:00:10) cannot have been written where it stands: a session number only goes up, and so does the clock within one power-up - by that it does not fit between #9 (session 2, 13:30:01) and #11 (session 3, 15:00:01), which fit together without it. It is most likely an older log\'s record of the same number, still in its slot because the write of the real #10 failed.';
+  const fit = 'NOTE: record #10 (session 1, 14:00:10) cannot have been written where it stands: from one record to the next a session number stays or goes up by one, within one power-up the clock is set or it is not, and the gauge writes one record a second at most. By that it does not fit between #9 (session 2, 13:30:01) and #11 (session 3, 15:00:01), which fit together without it. It is most likely an older log\'s record of the same number, still in its slot because the write of the real #10 failed.';
   has(r.verdict, fit, 'named by what does not fit');
   has(tool('show', path.join(TMP, 'strayFit.csv')), fit, 'tools/blackbox.py show says the same');
   // ... and with no clock, a good record and an old one that cannot be told apart: both are named, and the page says so
@@ -1475,9 +1475,66 @@ test('a record left in place by a failed write, and a file of old logs: named an
   const end = 'NOTE: records #6 (session 79, 02:59:19) and #7 (session 78, 02:17:04) do not all fit where they stand, after #5 (session 78, 16:54:39), where the log ends, and the log does not show which of them is out of place.';
   has(r.verdict, end, 'said as a doubt, with where it is');
   has(tool('show', path.join(TMP, 'strayEnd.csv')), end, 'tools/blackbox.py show says the same');
-  const mind = 'Mind the NOTE: 2 records after #5, at the end of this log, are left out here - the log does not show which of them belong to it. So the log may not end where this says.';
-  has(await s.page.evaluate(() => document.getElementById('lastNote').innerText), mind, 'the closing words say that the log may not end there');
+  const mind = 'Mind the NOTE: 2 records after #5, at the end of this log, are left out here. So the log does not end where this says: the gauge wrote, or tried to write, after #5.';
+  has(await s.page.evaluate(() => document.getElementById('lastNote').innerText), mind, 'the closing words say that the log does not end there');
   has(tool('show', path.join(TMP, 'strayEnd.csv')), mind, 'and so does tools/blackbox.py show');
+  // The page and the tool, word for word: every NOTE up to what is done with the record, and the closing "Mind".
+  const notesOf = (text) => (String(text).match(/NOTE: records? #[\s\S]*?(?= It is left out| They are left out)/g) || []).map((x) => x.replace(/\s+/g, ' ').trim());
+  const mindOf = (text) => (/Mind the NOTE: [^\n]*?tried to write, after #\d+\./.exec(String(text)) || [''])[0];
+  const both = async (name, recs, rows, kinds, what) => {
+    const res = await openFile(s, name, made(name, recs)), said = tool('show', path.join(TMP, name));
+    const page = notesOf(res.verdict), closing = await s.page.evaluate(() => document.getElementById('lastNote').innerText);
+    eq(page, notesOf(said), what + ': the page\'s NOTEs against tools/blackbox.py show');
+    eq(mindOf(closing), mindOf(said), what + ': the closing words against tools/blackbox.py show');
+    eq([+res.rows, +res.strays], [rows, kinds.length], what + ': records shown and left out');
+    eq(page.map((x) => /cannot have been written/.test(x) ? 'cannot' : /may not be this log's/.test(x) ? 'may not' : 'which'), kinds, what + ': how sure each NOTE is');
+    return { page, closing, res };
+  };
+  const rules = 'from one record to the next a session number stays or goes up by one, within one power-up the clock is set or it is not, and the gauge writes one record a second at most';
+  // The write of the last record of all fails, and the pointer after it is written: what the gauge prints as its
+  // last record is the old log's - after a crash, the one row that matters most. No record follows to hold it
+  // against, but a session number never goes back.
+  const six = [1, 2, 3, 4, 5, 6].map((n) => [n, 78, '16:54:3' + n]);
+  let got = await both('strayLast.csv', six.concat([[7, 77, '02:17:04']]), 6, ['cannot'], 'the last record of all is an older log\'s');
+  has(got.page[0], 'NOTE: record #7 (session 77, 02:17:04) cannot have been written after #6 (session 78, 16:54:36), the record before it, where the log ends: ' + rules
+    + '. It is most likely an older log\'s record of the same number, still in its slot because the write of the real #7 failed.', 'said in words');
+  has(got.closing, 'Mind the NOTE: 1 record after #6, at the end of this log, is left out here. So the log does not end where this says: the gauge wrote, or tried to write, after #6.', 'and the closing words say that the log does not end there');
+  eq((await lastRows(s.page)).rows.map((x) => x.seq).includes('7'), false, 'it is not among the last records shown');
+  await both('strayLastBare.csv', six.concat([[7, 78, '']]), 6, ['cannot'], 'the same, the old record with no clock');
+  await both('strayLastThree.csv', six.slice(0, 4).concat([[5, 9, '02:17:04'], [6, 9, '02:17:05'], [7, 9, '02:17:07']]), 4, ['cannot', 'cannot', 'cannot'], 'three old records where the log ends');
+  got = await both('strayFirst.csv', [[1, 9, '02:17:04']].concat([2, 3, 4, 5].map((n) => [n, 3, '16:54:3' + n])), 4, ['cannot'], 'the first record is an older log\'s');
+  has(got.page[0], 'NOTE: record #1 (session 9, 02:17:04) cannot have been written before #2 (session 3, 16:54:32), the record after it, where the log begins: ' + rules + '.', 'said in words');
+  eq(mindOf(got.closing), '', 'nothing is left out where the log ends');
+  // an old record that carries this power-up's number and a later time of day: nothing can tell it from a good one
+  await both('strayNone.csv', six.concat([[7, 78, '19:10:00']]), 7, [], 'a last record that fits');
+  // A power-up whose one record was never written still leaves its number behind: 5, then 7 two records on, is no
+  // proof against either - the 2 between them is.
+  const day = [[1, 5, '08:00:01'], [2, 5, '08:00:02'], [3, 5, '08:00:04'], [4, 5, '08:00:05']];
+  got = await both('strayLost.csv', day.concat([[5, 2, '11:11:11'], [6, 7, '09:30:00'], [7, 7, '09:30:01'], [8, 7, '09:30:03'], [9, 7, '09:30:04']]), 8, ['cannot'], 'an old record after a power-up that recorded nothing');
+  has(got.page[0], 'By that it does not fit between #4 (session 5, 08:00:05) and #6 (session 7, 09:30:00), which fit together without it.', 'said in words');
+  // two old records with a clock in a log that has none: within one power-up the clock is set or it is not
+  got = await both('strayBare.csv', [1, 2, 3, 4].map((n) => [n, 5, '']).concat([[5, 5, '11:11:11'], [6, 5, '11:11:12']], [7, 8, 9, 10].map((n) => [n, 5, ''])), 8, ['cannot', 'cannot'],
+    'records with a clock in a power-up that has none');
+  has(got.page[0], '#4 before it and #7 after it are from one power-up (session 5 and the clock not set), and it does not come between them.', 'said in words');
+  // ... two that keep step with each other where one power-up ends: counting would throw out the good #24
+  await both('strayKeep.csv', [18, 19, 20, 21].map((n) => [n, 20, '']).concat([[22, 20, '11:07:40'], [23, 20, '11:07:42']], [24, 25, 26, 27].map((n) => [n, 22, ''])), 8, ['cannot', 'cannot'],
+    'two old records in step where one power-up ends');
+  // A clock that runs backwards is no proof: the records carry no date, and a gauge left powered all day writes
+  // the next record of the same power-up half a day later.
+  await both('strayDay.csv', [[1, 5, '08:00:01'], [2, 5, '08:00:02'], [3, 5, '08:00:04'], [4, 5, '21:30:05'], [5, 5, '21:30:06'], [6, 5, '21:30:08'], [7, 5, '21:30:09']], 7, [],
+    'a gauge left powered for half a day');
+  // ... with an old record right behind such a gap the records before it go as well, but only the old one for certain
+  got = await both('strayNight.csv', [[1, 5, '18:00:01'], [2, 5, '08:00:02'], [3, 9, '11:11:11'], [4, 5, '08:00:05'], [5, 5, '08:00:06'], [6, 5, '08:00:08'], [7, 5, '08:00:09']], 4,
+    ['may not', 'may not', 'cannot'], 'an old record behind an overnight gap');
+  has(got.page[0], 'NOTE: record #1 (session 5, 18:00:01), before #4 (session 5, 08:00:05), where the log begins, may not be this log\'s - the log does not show it for certain either way.', 'said in words');
+  // Two logs written at the same time of day under the same session numbers: #7 and #8 are the old ones, and #7
+  // keeps step with #4 by chance. That pair points at the good #5 and #6 - half a minute off: no "cannot".
+  got = await both('strayChance.csv', [[1, 1, '03:31:56'], [2, 1, '03:38:36'], [3, 1, '03:38:37'], [4, 1, '03:38:39'], [5, 1, '03:39:14'], [6, 1, '03:39:15'], [7, 1, '03:38:45'],
+    [8, 1, '03:45:25'], [9, 2, '06:46:06'], [10, 2, '06:46:07'], [11, 2, '06:46:42']], 9, ['may not', 'may not'], 'clocks that agree by chance');
+  has(got.page[0], 'NOTE: record #5 (session 1, 03:39:14), between #4 (session 1, 03:38:39) and #7 (session 1, 03:38:45), may not be this log\'s', 'said in words');
+  // a log of three records: nothing to hold any of them against, so nothing is said for certain - and of two, nothing at all
+  await both('strayThree.csv', [[1, 5, ''], [2, 9, ''], [3, 9, '']], 1, ['may not', 'may not'], 'a log of three records');
+  await both('strayPairOnly.csv', [[1, 5, ''], [2, 9, '']], 2, [], 'a log of two records');
   // a healthy log has none
   r = await openFile(s, 'multi.txt', (await stockGrab()).txt.bytes);
   eq([r.level, +r.strays], ['good', 0], 'a healthy log');
