@@ -203,7 +203,8 @@ given in each footprint's 3D model settings (most are under `Parts/`).
   (16 rotating CRC'd slots - kill-switch-proof) and the black-box flight
   recorder (~74 min circular log of every gauge field, PDM temperatures and
   output events, roof switches, g + active alarms; it runs while the engine
-  turns or a yellow/red alarm is up - with the engine stopped for five
+  turns or a yellow/red alarm is up (NO CAN and the other CAN-link alarms
+  apart) - with the engine stopped for five
   minutes at most each time it stops or the gauge is powered up, so one
   sitting of a parked car costs 300 of the ring's 2210 records at most),
   plus

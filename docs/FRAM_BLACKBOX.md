@@ -210,7 +210,11 @@ for - then halts. When recording starts again, the very second that called
 for it is the first record.
 
 Cadence: every 2 s nominal, every 1 s while an alarm is up
-(`LOG_NOMINAL_EVERY_S` / `LOG_ALARM_EVERY_S`). The 2210-record ring
+(`LOG_NOMINAL_EVERY_S` / `LOG_ALARM_EVERY_S`) - "an alarm", here and in
+the rest of this section, being one that counts for the recorder: yellow
+or red, and not a CAN-link alarm. NO CAN by itself, or a blue or green
+alarm (CLT COLD, CRANKING), neither starts the recorder nor speeds it up.
+The 2210-record ring
 therefore holds **~74 min of nominal running**, ~37 min of continuous-alarm
 running, oldest overwritten first. A realistic engine failure - an hour of
 nominal running, then a minute or two of alarms - fits with room to spare.
@@ -248,12 +252,22 @@ is never limited. What follows:
 * "Engine turning" is the recorder's own test: the engine computer's rpm
   message arriving, with an rpm above zero. An engine that runs while that
   message does not reach the gauge counts as stopped. With an alarm up
-  the recorder now gives that five minutes; without one it has always
-  stopped after the 30 s of grace.
+  the recorder gives that five minutes; without one it stops after the
+  30 s of grace - and NO CAN, the one alarm a lost engine computer is sure
+  to raise, is not one.
 
 A PDM output event (a trip, an open load, a fault) rides in the next record
-written. Each raises a yellow or red alarm, so the 1 s cadence is already
-running when it lands. If several happen inside one second the worst one is
+written. Nearly always that is within the second: the verdict raises a
+yellow or red alarm, and the alarm starts the recorder at its 1 s cadence.
+Not every event does. All of these alarms but the engine-output trip want
+the verdict to hold for 200 ms, so an open load or a fault that is gone
+again sooner - or whose PDM stops reporting in that time - raises none.
+With the engine running the event is then in a record two seconds later at
+most. With the recorder stopped (engine off, nothing else up) it waits for
+the next record, whenever that is written, and that record - at the next
+engine start, perhaps - carries it as if it had happened then; if the
+gauge is switched off first, the event is gone. If several
+happen inside one second the worst one is
 kept: this is a backup log, not a sequence-of-events recorder. An event
 that arrives while the recorder is stopped by the five-minute limit is not
 recorded at all - it is dropped rather than kept for the first record of
@@ -263,9 +277,15 @@ the next drive, which would show it at the wrong time.
 its own.** rpm, oil, coolant, MAP, throttle, lambda, battery and injector
 duty come from the engine computer over CAN, and a record carries them as
 they stand. If the computer goes quiet while the gauge stays powered - a
-cut harness, a dead feed - the recorder runs on for its 30 s (up to five
-minutes while a yellow or red alarm is up), and every one of those records
-repeats the last values received. Engine readings that all stand still to
+cut harness, a dead feed - the recorder runs on for its 30 s and stops,
+and every one of those records repeats the last values received. NO CAN,
+which comes up a few seconds after the feed is lost, does not keep it
+running, and
+the alarms made from the computer's readings (OIL LOW, CLT HOT ...) go out
+with the feed. Only an alarm from elsewhere that is up at the time - FUEL
+LOW from the gauge's own sender input, DIALFAIL, a PDM or battery alarm
+whose box still reaches the gauge - keeps it going, for up to the five
+minutes. Engine readings that all stand still to
 the digit, record after record, are a computer that has stopped talking,
 not an engine holding its speed.
 
@@ -485,30 +505,48 @@ What `show` and the page say about a log, beyond the numbers:
   the gauge cannot set its own clock, so a step back in the time of day is
   the next day (it stayed powered past midnight, or for hours without
   recording);
-* a record that cannot have been written where it stands. On a chip that
-  has been formatted this is what a failed write leaves behind - the slot
-  still holds an older log's record of the same number, and the gauge's
-  own dump prints it. Two things give one away:
-  * one or two records in a row between two records of one power-up, with
-    another session number, a time that does not lie between theirs, or a
-    time where they have none (or none where they have one);
+* a record that does not fit where it stands. On a chip that has been
+  formatted this is what a failed write leaves behind - the slot still
+  holds an older log's record of the same number, and the gauge's own dump
+  prints it. Two things give one away:
+  * one to four records in a row between two records of one power-up,
+    with another session number, a time that does not lie between theirs,
+    or a time where they have none (or none where they have one). Four is
+    the most one outage of the chip's bus can cost: a record is two
+    writes, and at the eighth failed transfer in a row the gauge gives the
+    chip up;
   * two records next to each other in the numbering of which the second
     cannot have been written after the first: the session number goes back
-    or jumps by more than one, or it stays and only one of the two has a
-    time. That is all there is to go by where one power-up ends and the
-    next begins - and at the last record of the log, which after a crash
-    is the one that matters most.
+    or jumps by more than two, or it stays and only one of the two has a
+    time. A jump of exactly two proves nothing - a power-up that lost its
+    power between a record and its pointer, followed by one whose only
+    write failed, uses up a session number and leaves no record - but an
+    older log's record does the same far more easily, so both records are
+    looked at. That is all there is to go by where one power-up ends and
+    the next begins - and at the last record of the log, which after a
+    crash is the one that matters most.
 
-  Such a record is named and left out of the summary; the files keep it,
-  and its row is printed with the note. What the tools can and cannot tell:
-  * "Cannot have been written" is said only on proof. One proof is a
-    record that cannot follow the one before it, or that the one after it
-    cannot follow: from one record to the next a session number stays or
-    goes up by one, within one power-up the clock is set or it is not, and
-    the gauge writes one record a second at most. The other is a record
-    between two that keep step - a second or two on the clock for every
-    number between them - whose time does not lie between theirs and is at
-    least a quarter of an hour from both.
+  Such a record is named and left out of the summary; the files keep it -
+  the page's saved `.csv` too - and the note comes with its row (`show`) or
+  its readings in words (the page). What the tools can and cannot tell:
+  * **Which record is the old one is the likeliest reading of the log, not
+    a proven one** - and a line under the notes says so. Each knot of
+    suspect records is settled together with the three records on either
+    side of it: every way of leaving one stretch of them out so that the
+    rest can have been written one after the other is a reading of the
+    log. If there is one such reading, the records it leaves out are the
+    ones named; if there are several, the log does not say (below). The
+    reading is the wrong way round - a good record named, the old ones
+    kept - if five or more writes failed in a row there, which takes a bus
+    that fails on and off, or if writes failed in two places a few records
+    apart.
+  * What a record is held against: from one record to the next a session
+    number stays or goes up by one (by two where a power-up left no
+    record), within one power-up the clock is set or it is not, and the
+    gauge writes one record a second at most. And a record between two
+    that keep step - a second or two on the clock for every number between
+    them - is out of place if its time does not lie between theirs and is
+    at least a quarter of an hour from both.
   * A clock that merely runs backwards is no proof: the records carry no
     date, and a gauge left powered writes the next record of the same
     power-up most of a day later. A record that only for that reason does
@@ -526,17 +564,32 @@ What `show` and the page say about a log, beyond the numbers:
     record involved is named, with the words that the log does not show
     which of them is out of place. All of them are left out of the summary,
     the good ones too.
+  * Where the tools find no reading at all - the log is a handful of
+    records, every one of them under suspicion and nothing to hold any of
+    them against, or more writes failed in a row than the rule sees across
+    - nothing is left out on that say-so. Two records next to each other
+    that cannot both be this log's are then named as that - "cannot both
+    be this log's as they stand" - and **both are kept**: read what
+    follows with that in mind.
   * Where records are left out at the very end of the log, the closing
     words say so ("Mind the NOTE"): the log does not end where the summary
-    has it end - the gauge wrote, or tried to write, after that.
+    has it end - the gauge wrote, or tried to write, after that. And where
+    a record within the last dozen is named without being sure, or two that
+    cannot both be this log's are kept there, the closing words point at
+    that note too: if the records after it are an older log's as well, the
+    log does not end where the summary says.
+  * A time that is not a time - a spreadsheet has rewritten the cell -
+    proves nothing and is held against no record; `9:05:00` is read as
+    09:05:00.
   * Beyond the rule: an old record whose session number and time of day
     happen to fit - the same power-up number and a later time, say - cannot
-    be told from a new one, as the last record of the log either. Three or
-    more old records in a row are found only by their session number, or by
-    a clock that is set where the log's is not. Where writes failed in two
-    places within a few records of each other, a good record beside them
-    can be the one that is named. And in a log of only a few records, where
-    every one of them is under suspicion, nothing is said for certain.
+    be told from a new one, as the last record of the log either. Old
+    records where one power-up ends and the next begins are found only by
+    their session number, or by a clock that is set where the log's is not.
+    Five or more old records in a row are beyond it: they are missed, or
+    the good records beside them are named in their place. So can a good
+    record be where writes failed in two places within a few records of
+    each other.
 
 `decode` is the forensic one. The gauge's own CSV stops at the first record
 it cannot read; the image keeps everything, and `decode` recovers what is
@@ -553,7 +606,8 @@ recoverable:
   upward over whatever the old one had there - on a ring that had gone
   round, that is not its oldest part. Each old log comes out as a run of
   its own, with an empty line before the next; `show` and the page start a
-  new session there. Two old logs come out as one run where the numbers of
+  new session there, and the page keeps the empty lines when it saves the
+  file again. Two old logs come out as one run where the numbers of
   one happen to run on into the other and neither the session number nor
   the clock speaks against it;
 * a chip whose header or pointers are damaged, or that was last formatted
@@ -640,8 +694,10 @@ Two things never to do:
    it with the engine never turning are the gauge standing powered,
    this dump included (five minutes of records each, at most). If the
    harness or the engine computer's feed was cut, the gauge logged on for
-   half a minute (up to five with an alarm up) with the last readings it
-   had received: both tools point at the last live record and count the
+   about half a minute with the last readings it had received (NO CAN does
+   not keep the recorder going; another alarm that stayed up - FUEL LOW,
+   say - does, for up to five minutes): both tools point at the last live
+   record and count the
    repeats after it. Note the date and the gauge-vs-phone clock difference
    it reports - records carry a time of day, not a date.
 5. Power the gauge down again.
