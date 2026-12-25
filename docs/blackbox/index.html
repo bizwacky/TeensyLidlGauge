@@ -326,6 +326,9 @@ svg .ev { fill: var(--ink); }
 .legendline { display: flex; flex-wrap: wrap; gap: 4px 16px; color: var(--ink2); font-size: 0.88rem; margin: 0 2px 8px; align-items: center; }
 .legendline span { display: inline-flex; align-items: center; gap: 6px; }
 
+details.impact { border-top: 1px solid var(--line); }
+details.impact:last-child { border-bottom: 1px solid var(--line); }
+details.impact pre.raw { margin: 0 0 10px; }
 .sec { margin: 0 0 22px; }
 footer { color: var(--muted); font-size: 0.88rem; padding-top: 8px; padding-bottom: 28px; }
 code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.92em; }
@@ -444,6 +447,12 @@ table.kv tr:nth-child(even) td { background: none; }
       <div id="timeline"></div>
     </section>
 
+    <section class="sec" id="impactSec" aria-labelledby="impactH" hidden>
+      <h3 id="impactH">Impact captures</h3>
+      <p class="sub" id="impactNote"></p>
+      <div id="impacts"></div>
+    </section>
+
     <section class="sec" id="chartSec" aria-labelledby="chartH">
       <h3 id="chartH">Traces</h3>
       <div class="pick">
@@ -505,7 +514,7 @@ table.kv tr:nth-child(even) td { background: none; }
    ===================================================================================== */
 
 const APP_NAME = 'blackbox-web';
-const APP_VERSION = '1.5.0';
+const APP_VERSION = '1.6.0';
 
 // ---- 1. the rules of the wire ----------------------------------------------------------
 
@@ -1743,6 +1752,98 @@ function readImage(bytes) {
   };
 }
 
+// ---- the impact captures (src/fram_events.cpp) ------------------------------------------------
+// The top 32 KB of a layout-5 chip: eight slots of 4096 B, each two copies of a 64-byte header and then 100 blocks of
+// 39 B - twelve frames of (lon, lat, vert), one companded byte each, and the attitude at the block's end. They are
+// read as tools/blackbox.py reads them, and the CSV made of them is the one the gauge's own 'E' prints, character
+// for character: the arithmetic is the gauge's single precision (Math.fround), the rounding is C's.
+const IMPACTS = { at: 0x18000, slots: 8, slotBytes: 4096, magic: 0xE30E, blocksAt: 128, blockBytes: 39 };
+const IMPACT_HEADER = 'impact_id,t_ms,lon_g,lat_g,vert_g,roll_deg,pitch_deg,yaw_dps';
+
+// "%.1f", "%.2f" and "%+.2f" of a single-precision number as C prints it: the float is exact in a double and so is
+// ten or a hundred times it, so rounding that product half to even is the correctly rounded decimal (see printf1).
+function cfix(x, digits, plus) {
+  const scale = digits === 2 ? 100 : 10, neg = x < 0 || Object.is(x, -0);
+  const t = Math.abs(x) * scale, lo = Math.floor(t), d = t - lo;
+  const n = d > 0.5 || (d === 0.5 && lo % 2 === 1) ? lo + 1 : lo;
+  return (neg ? '-' : plus ? '+' : '') + Math.floor(n / scale) + '.' + String(n % scale).padStart(digits, '0');
+}
+
+// The captures on a chip, in slot order. Of a slot's two header copies the newest whose magic and checksum are
+// right counts - the firmware's readHeader(). Nothing is looked for on a chip of the layout before them (its ring
+// ran through this part of the chip), nor on one whose own header does not read.
+function readImpacts(bytes) {
+  const I = IMPACTS, out = [];
+  if (!bytes || bytes.length !== CHIP.size) return out;
+  const v = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const sound = (at, len) => crc16(bytes.subarray(at, at + len - 2), len - 2) === v.getUint16(at + len - 2, true);
+  if (!sound(0, 32) || v.getUint32(0, true) !== CHIP.magic) return out;
+  const L = CHIP_LAYOUTS.find((l) => v.getUint16(4, true) === l.layout && v.getUint16(6, true) === l.recSize && v.getUint32(8, true) === l.capacity);
+  if (!L || L.layout < 5) return out;
+  for (let slot = 0; slot < I.slots; slot++) {
+    let best = null;
+    for (let copy = 0; copy < 2; copy++) {
+      const at = I.at + slot * I.slotBytes + copy * 64, id = v.getUint32(at + 4, true), rev = bytes[at + 3];
+      if (v.getUint16(at, true) !== I.magic || id === 0 || !sound(at, 64)) continue;
+      if (best && !(id > best.id || (id === best.id && rev > best.rev))) continue;
+      const u8 = (o) => bytes[at + o], u16 = (o) => v.getUint16(at + o, true), i16 = (o) => v.getInt16(at + o, true);
+      best = { slot, state: u8(2), rev, id, logSeq: v.getUint32(at + 8, true), session: u8(12), hh: u8(13), mm: u8(14), ss: u8(15),
+        blocksWritten: u8(16), blocksTotal: u8(17), preBlocks: u8(18), triggerFrame: u8(19), rate: u16(20), decim: u8(22), blockFrames: u8(23),
+        flags: u8(24), tps: u8(25), rpm: u16(26), fullScale: u16(28), trig100: u16(30), peak100: u16(32), peakLon100: i16(34), peakLat100: i16(36),
+        peakVert100: i16(38), peakFrame: u16(40), overMs: u16(42), dvLon100: i16(44), dvLat100: i16(46), dvVert100: i16(48), airMs: u16(50) };
+    }
+    if (best) out.push(best);
+  }
+  return out;
+}
+const impactComplete = (c) => c.state === 2;
+const impactClock = (c) => (c.hh === 0xFF ? '--:--:--' : pad2(c.hh) + ':' + pad2(c.mm) + ':' + pad2(c.ss));
+
+// A capture in the gauge's own three lines (printSummary(), what 'e' lists).
+function impactLines(c, lead) {
+  const g = (hundredths) => Math.fround(hundredths / 100);
+  return [
+    lead + 'impact ' + c.id + ' (slot ' + c.slot + '): ' + (impactComplete(c) ? 'complete' : 'INCOMPLETE (power lost while recording?)') + ', ' + c.blocksWritten + '/' + c.blocksTotal
+      + ' blocks, session ' + c.session + ' at ' + impactClock(c) + ', black-box seq ' + c.logSeq,
+    lead + '  peak ' + cfix(g(c.peak100), 2) + ' g (lon ' + cfix(g(c.peakLon100), 2, true) + ', lat ' + cfix(g(c.peakLat100), 2, true) + ', vert ' + cfix(g(c.peakVert100), 2, true)
+      + '), dv lon ' + cfix(g(c.dvLon100), 2, true) + ' lat ' + cfix(g(c.dvLat100), 2, true) + ' vert ' + cfix(g(c.dvVert100), 2, true) + ' m/s, '
+      + c.overMs + ' ms over ' + cfix(g(c.trig100), 1) + ' g, air ' + c.airMs + ' ms',
+    lead + '  rpm ' + c.rpm + ', tps ' + c.tps + '%, flags:' + (c.flags & 1 ? ' level-set' : ' NOT-level-set') + (c.flags & 2 ? '' : ' trim-unsettled')
+      + (c.flags & 4 ? ' SAMPLES-LOST' : '') + (c.flags & 8 ? ' SENSOR-CLIPPED' : '')
+  ];
+}
+
+// The waveform, one entry per frame (framEventsDumpPump()): time zero is the trigger, and a block's attitude, taken
+// at its end, stands on each of its frames.
+function impactFrames(bytes, c) {
+  const I = IMPACTS, f = Math.fround, frames = c.blockFrames, out = [];
+  if (frames === 0 || frames * 3 + 3 > I.blockBytes) return out;
+  const frameMs = f(f(1000 * c.decim) / (c.rate || 1)), trigger = c.preBlocks * frames + c.triggerFrame, scale = c.fullScale;
+  const s8 = (b) => (b << 24) >> 24;
+  const g = (code) => { const u = f(code / 127), square = f(u * u); return f((code < 0 ? -square : square) * scale); };
+  const room = Math.floor((I.slotBytes - I.blocksAt) / I.blockBytes);         // no further than the slot goes
+  for (let block = 0; block < Math.min(c.blocksWritten, room); block++) {
+    const at = I.at + c.slot * I.slotBytes + I.blocksAt + block * I.blockBytes;
+    const roll = s8(bytes[at + frames * 3]) * 2, pitch = s8(bytes[at + frames * 3 + 1]), yaw = s8(bytes[at + frames * 3 + 2]) * 4;
+    for (let k = 0; k < frames; k++) {
+      out.push({ t: f((block * frames + k - trigger) * frameMs), lon: g(s8(bytes[at + k * 3])), lat: g(s8(bytes[at + k * 3 + 1])), vert: g(s8(bytes[at + k * 3 + 2])), roll, pitch, yaw });
+    }
+  }
+  return out;
+}
+
+// All of them as the gauge's 'E' prints them: oldest first, each under its summary as three note lines.
+function impactsCsv(bytes, caps) {
+  const lines = [IMPACT_HEADER];
+  for (const c of caps.slice().sort((a, b) => a.id - b.id)) {
+    lines.push(...impactLines(c, '# '));
+    for (const r of impactFrames(bytes, c)) {
+      lines.push(c.id + ',' + cfix(r.t, 1) + ',' + cfix(r.lon, 2) + ',' + cfix(r.lat, 2) + ',' + cfix(r.vert, 2) + ',' + r.roll + ',' + r.pitch + ',' + r.yaw);
+    }
+  }
+  return lines.join('\n') + '\n';
+}
+
 // ---- small formatters -------------------------------------------------------------------------
 
 const pad2 = (n) => String(n).padStart(2, '0');
@@ -1837,6 +1938,7 @@ function buildModel(bytes, meta) {
   m.result = m.host.get('result') || null;
   m.transport = m.host.get('transport') || null;
   m.chip = m.image && m.image.state === 'verified' ? readImage(m.image.bytes) : null;
+  m.impacts = m.image && m.image.state === 'verified' ? readImpacts(m.image.bytes) : [];
   m.beyond = beyondTheLog(m);
   // What only the image holds goes into the log where its numbers put it. Each record on the chip vouches for
   // itself with its own checksum, so a row decoded from it is as good as one the gauge printed.
@@ -2905,6 +3007,9 @@ function saveables(m) {
     const sure = m.image.state === 'verified';
     out.push(['.bin', m.image.bytes, 'application/octet-stream', sure ? 'Save the chip image (.bin)' : 'Save the chip image (.bin, NOT verified)', sure ? '.bin' : '-UNVERIFIED.bin']);
   }
+  if (m.impacts && m.impacts.length) {
+    out.push(['-impacts.csv', new TextEncoder().encode(impactsCsv(m.image.bytes, m.impacts)), 'text/csv', 'Save the impact waveforms (.csv)', '-impacts.csv']);
+  }
   return out;
 }
 
@@ -3190,7 +3295,7 @@ function show(m, kept) {
     old: m.old ? '1' : '0', name: m.name, result: m.result || '', logTries: m.host.get('log_tries') || '', imageTries: m.host.get('image_tries') || '',
     beyond: m.beyond.tail ? 'tail:' + m.beyond.tail.seq : m.beyond.doubt ? 'doubt:' + m.beyond.doubt.seq : m.beyond.lost ? 'lost:' + m.beyond.lost.seq : '',
     newer: m.beyond.newer.length, older: m.beyond.older.length, apart: m.beyond.same === false ? '1' : '0', dumpRows: m.csv ? m.csv.rows.length : 0,
-    strays: (m.strays || []).length
+    strays: (m.strays || []).length, impacts: (m.impacts || []).length
   });
   $('resultH').textContent = m.source === 'gauge' ? 'The log, just read from the gauge' : m.source === 'kept' ? 'Kept log ' + m.name : 'From the file ' + m.fileName;
 
@@ -3212,7 +3317,100 @@ function show(m, kept) {
     setupCharts(m);
     setupTable(m);
   }
+  drawImpacts(m);
   drawTech(m);
+}
+
+// ---- the impact captures on screen ------------------------------------------------------------------
+// Each capture: the gauge's own three lines about it, and its waveform - the three axes one under the other on one
+// time axis, then roll and pitch. Drawn when it is opened (a chip can hold eight of 1200 frames each).
+const WAVES = [['vert', 'Vertical', 'g'], ['lon', 'Longitudinal', 'g'], ['lat', 'Lateral', 'g']];
+const ZOOM_WORDS = ['Show the half second around the hit', 'Show the whole capture'];
+
+function drawImpacts(m) {
+  const caps = (m.impacts || []).slice().sort((a, b) => b.id - a.id);     // newest first, as the sessions are
+  $('impactSec').hidden = !caps.length;
+  if (!caps.length) { $('impacts').replaceChildren(); return; }
+  $('impactNote').textContent = plural(caps.length, 'capture') + ' on the chip, newest first: what the gauge\'s motion sensor saw around each hit hard enough to set it off. '
+    + 'Time zero is the trigger. Longitudinal: + is speeding up, - is braking. Lateral: + is turning left. Vertical reads +1 g standing still. '
+    + 'The numbers are in the -impacts.csv file.';
+  const open = [];
+  const kids = caps.map((c, k) => {
+    const frames = impactFrames(m.image.bytes, c), whole = impactComplete(c);
+    const box = h('div', { class: 'waves' });
+    const zoom = h('button', { type: 'button', class: 'quiet' }, ZOOM_WORDS[0]);
+    const d = h('details', { class: 'impact', dataset: { impact: c.id, complete: whole ? '1' : '0', frames: frames.length, zoom: '0' } },
+      h('summary', null, 'Impact #' + c.id + ': ' + cfix(Math.fround(c.peak100 / 100), 1) + ' g, session ' + c.session + (c.hh === 0xFF ? '' : ' at ' + impactClock(c))
+        + (whole ? '' : ' - INCOMPLETE')),
+      h('pre', { class: 'raw' }, impactLines(c, '').join('\n')),
+      whole ? null : h('p', { class: 'sub' }, 'The power went while this one was being recorded: what was on the chip by then is here, '
+        + plural(c.blocksWritten, 'block') + ' of ' + c.blocksTotal + '.'),
+      frames.length ? h('div', { class: 'pick' }, zoom) : h('p', { class: 'sub' }, 'No waveform was stored for this one.'),
+      box);
+    const draw = () => drawWaves(box, frames, d.dataset.zoom === '1');
+    zoom.onclick = () => { d.dataset.zoom = d.dataset.zoom === '1' ? '0' : '1'; zoom.textContent = ZOOM_WORDS[+d.dataset.zoom]; draw(); };
+    d.addEventListener('toggle', () => { if (d.open) draw(); });
+    if (k === 0) { d.open = true; open.push(draw); }
+    return d;
+  });
+  $('impacts').replaceChildren(...kids);
+  for (const draw of open) draw();
+}
+
+function drawWaves(box, frames, zoomed) {
+  if (!frames.length) { box.replaceChildren(); return; }
+  const W = Math.max(240, Math.floor(box.clientWidth) - 22);              // as drawCharts(): nothing is scaled
+  const first = frames[0].t, last = frames[frames.length - 1].t;
+  let t0 = first, t1 = last;
+  if (zoomed && Math.min(last, 400) > Math.max(first, -100)) { t0 = Math.max(first, -100); t1 = Math.min(last, 400); }
+  if (t1 <= t0) t1 = t0 + 1;
+  const pts = (key) => frames.map((r) => [r.t, r[key]]);
+  const panels = WAVES.map(([key, title, unit]) => wavePanel(title, unit, [{ cls: 1, name: '', pts: pts(key) }], t0, t1, W));
+  panels.push(wavePanel('Roll and pitch', '\u00B0', [{ cls: 1, name: 'roll', pts: pts('roll') }, { cls: 2, name: 'pitch', pts: pts('pitch') }], t0, t1, W));
+  box.replaceChildren(...panels);
+}
+
+function wavePanel(title, unit, series, t0, t1, W) {
+  const left = 46, right = 14, top = 8, plotH = 96, foot = 24, pw = W - left - right, H = top + plotH + foot;
+  const within = (sr) => sr.pts.filter((pt) => pt[0] >= t0 && pt[0] <= t1);
+  let lo = 0, hi = 0;                                                    // zero is always on the chart
+  const spans = series.map((sr) => {
+    let a = Infinity, b = -Infinity;
+    for (const pt of within(sr)) { if (pt[1] < a) a = pt[1]; if (pt[1] > b) b = pt[1]; }
+    if (a < lo) lo = a;
+    if (b > hi) hi = b;
+    return a === Infinity ? 'no samples' : a.toFixed(unit === 'g' ? 2 : 0) + ' to ' + b.toFixed(unit === 'g' ? 2 : 0);
+  });
+  const sc = yScale(lo, hi, {});
+  const xOf = (t) => left + pw * (t - t0) / (t1 - t0), yOf = (val) => top + plotH * (1 - (val - sc.lo) / (sc.hi - sc.lo));
+  const g = svgEl('svg', { viewBox: '0 0 ' + W + ' ' + H, width: W, height: H, role: 'img',
+    'aria-label': title + ', ' + unit + ', from ' + Math.round(t0) + ' to ' + Math.round(t1) + ' ms around the trigger: '
+      + series.map((sr, j) => (sr.name ? sr.name + ' ' : '') + spans[j]).join(', ') + '.' });
+  for (const t of sc.ticks) {
+    const y = Math.round(yOf(t)) + 0.5;
+    g.append(svgEl('line', { class: Math.abs(t) < 1e-9 ? 'axis' : 'grid', x1: left, x2: left + pw, y1: y, y2: y }),
+      svgEl('text', { x: left - 7, y: y + 4, 'text-anchor': 'end' }, tickText(t, sc.step)));
+  }
+  // across: milliseconds from the trigger, in the largest round step whose labels still have room
+  const step = [5, 10, 20, 50, 100, 200, 500, 1000, 2000].find((st) => (t1 - t0) / st * 58 <= pw) || 5000;
+  for (let t = Math.ceil(t0 / step) * step; t <= t1; t += step) {
+    const x = xOf(t);
+    g.append(svgEl('text', { x, y: H - 6, 'text-anchor': x < left + 16 ? 'start' : x > left + pw - 16 ? 'end' : 'middle' },
+      t === 0 ? '0' : step >= 100 ? (t / 1000) + ' s' : t + ' ms'));
+  }
+  if (t0 <= 0 && t1 >= 0) {                                              // the trigger
+    const x = Math.round(xOf(0)) + 0.5;
+    g.append(svgEl('line', { class: 'cross', x1: x, x2: x, y1: top, y2: top + plotH }));
+  }
+  for (const sr of series) {
+    let d = '';
+    for (const pt of within(sr)) d += (d ? 'L' : 'M') + xOf(pt[0]).toFixed(1) + ' ' + yOf(pt[1]).toFixed(1);
+    if (d) g.append(svgEl('path', { class: 'ln s' + sr.cls, d }));
+  }
+  const keys = series.map((sr, j) => h('span', { class: 'item' },
+    series.length > 1 ? h('i', { class: 'key' + (sr.cls === 2 ? ' s2' : '') }) : null, sr.name ? sr.name + ' ' : null, h('b', null, spans[j])));
+  return h('figure', { class: 'panel', dataset: { wave: title } },
+    h('figcaption', null, h('span', { class: 'ptitle' }, title, h('span', { class: 'unit' }, ' \u00B7 ' + unit)), h('span', { class: 'pvals' }, keys)), g);
 }
 
 function drawSave(m, kept) {
@@ -3874,6 +4072,8 @@ function drawTech(m) {
         : k.doubt ? 'record ' + recWords(k.doubt) + ': the last one written, or one left over from before a format - the chip does not say (' + k.doubtHow + ')'
           : 'nothing that belongs to this log'],
       ['row of that record', k.tail ? k.tail.row : k.doubt ? k.doubt.row : '-'],
+      ['impact captures', k.layout < 5 ? 'none: this chip is of the layout before them' : m.impacts.length ? plural(m.impacts.length, 'capture') + ' in ' + IMPACTS.slots + ' slots: '
+        + m.impacts.map((c) => '#' + c.id + ' in slot ' + c.slot).join(', ') : 'none stored'],
       ['not part of this log', k.leftovers ? plural(k.leftovers, 'record') + ' (left over from before a format, as a rule): tools/blackbox.py decode --leftovers reads them' : 'nothing'],
       ['same log as the log dump', m.beyond.same === null ? 'not compared' : m.beyond.same ? 'yes: every record both hold is the same, character for character' : 'NO: ' + m.beyond.apart]
     ]));
@@ -3988,7 +4188,7 @@ function boot() {
 }
 
 // Handles for the test suite (tools/tests/web). Nothing in the page itself uses them.
-window.blackbox = { version: APP_VERSION, app, ui, CaptureParser, buildModel, readImage, crc32, crc16 };
+window.blackbox = { version: APP_VERSION, app, ui, CaptureParser, buildModel, readImage, readImpacts, impactLines, impactsCsv, crc32, crc16 };
 
 boot();
 </script>

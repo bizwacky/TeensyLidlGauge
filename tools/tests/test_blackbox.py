@@ -178,13 +178,24 @@ class Tables(unittest.TestCase):
             f.write('#include <stdio.h>\n#include "imu_codec.h"\nint main()\n    {\n'
                     '    for (int code = 0; code < 256; code++) printf("%.1f\\n", imuExpandU((uint8_t)code, 320.0f));\n'
                     '    for (int v = -128; v < 128; v++) printf("%.2f\\n", (int8_t)v / 50.0f);\n'
+                    # an impact capture's frames: every code at three full scales, and the time of every frame
+                    '    for (int fs = 0; fs < 3; fs++) for (int v = -128; v < 128; v++)\n'
+                    '        printf("%.2f\\n", imuExpand((int8_t)v, fs == 0 ? 320.0f : fs == 1 ? 100.0f : 16.0f));\n'
+                    '    const float frameMs = 1000.0f * 4 / 960;\n'
+                    '    for (int n = 0; n < 1200; n++) printf("%.1f\\n", (n - 250) * frameMs);\n'
                     '    return 0;\n    }\n')
         subprocess.run([cxx, "-O1", "-I", os.path.join(REPO, "src"), os.path.join(tmp, "g.cpp"),
                         "-o", os.path.join(tmp, "g")], check=True)
         lines = subprocess.run([os.path.join(tmp, "g")], stdout=subprocess.PIPE, check=True).stdout.decode().split()
-        peaks, means = lines[:256], lines[256:]
+        peaks, means, frames, times = lines[:256], lines[256:512], lines[512:1280], lines[1280:]
         self.assertEqual((len(peaks), len(means), peaks[0], peaks[255], means[0], means[128]),
                          (256, 256, "0.0", "320.0", "-2.56", "0.00"))
+        self.assertEqual((len(frames), len(times), frames[0], frames[128], frames[255], times[0], times[250]),
+                         (768, 1200, "-325.06", "0.00", "320.00", "-1041.7", "0.0"))
+        self.assertEqual(["%.2f" % blackbox._expand(v, scale) for scale in (320.0, 100.0, 16.0) for v in range(-128, 128)],
+                         frames)
+        frame_ms = blackbox._f32(blackbox._f32(1000.0 * 4) / 960)
+        self.assertEqual(["%.1f" % blackbox._f32((n - 250) * frame_ms) for n in range(1200)], times)
         self.assertEqual(blackbox.G_PEAK, peaks)
 
         def cells(g_lon, g_lat, g_peak, impact):

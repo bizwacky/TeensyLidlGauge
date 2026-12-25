@@ -358,17 +358,22 @@ press **Connect**, pick the gauge, press **Grab**. It takes the CSV and the
 chip image, checks both against the gauge's checksums, and shows the
 sessions, alarms, PDM events, the traces and the last moments - the records
 up to where the engine last turned, which is not always where the log ends.
+If the chip holds impact captures it lists them, newest first, and draws
+each one: vertical, longitudinal and lateral g and the roll and pitch
+around the hit.
 
 **Grab does not put files on the device by itself.** The capture is kept in
 the browser's own storage (the last 10, under "Kept on this device"), so a
-closed tab does not lose it. Press **Save all 3 files** to write them out;
-on a phone, **Share...** hands the capture and the CSV to another app.
+closed tab does not lose it. Press **Save all 3 files** (4 with impact
+captures) to write them out; on a phone, **Share...** hands the capture and
+the CSVs to another app.
 
 | file | what it is |
 |---|---|
 | `blackbox-YYYYMMDD-HHMMSS.txt` | the capture: everything the gauge said, as it said it. Keep this one - the other two can be remade from it |
 | `...csv` | the log, ready for a spreadsheet |
 | `...bin` | the chip image, 131072 bytes, for `blackbox.py decode`. The impact captures are in it too: they are its top 32 KB |
+| `...-impacts.csv` | the waveforms of the impact captures, read out of the chip image: the same text the gauge's `E` prints. Only there when the chip holds any |
 
 A dump that did not pass its check is never saved under the plain name.
 What arrived of a damaged log is `...-INCOMPLETE.csv`; a chip image that
@@ -419,7 +424,7 @@ python3 tools/blackbox.py ports           # list the USB serial ports and say wh
 python3 tools/blackbox.py serve           # serve the web page on http://localhost:8000 (--port N for another)
 ```
 
-`grab` writes the same three files as the web page into the current
+`grab` writes the same files as the web page into the current
 directory (`-o DIR` to put them elsewhere, `-p PORT` to name the port). It
 asks again by itself if a dump arrives damaged, keeps whatever did arrive
 if the cable comes out half way, and works with a gauge still on the
@@ -430,6 +435,17 @@ Apple's command line tools.
 The `.csv` that `grab` and `parse` write is the gauge's own CSV plus the
 records that only the chip image has (below); each time they say which
 records those are. `show` on a `.txt` capture reads both the same way.
+
+**The impact captures come with the chip image**, so no `e` or `E` has to be
+typed to get them. `grab`, `parse`, `show` and `decode` list every capture
+on the chip in the words the gauge's `e` uses, and write the waveforms next
+to the log as `NAME-impacts.csv` (`decode --impacts FILE` names another
+file) - the same text, character for character, that `E` prints: one row
+per frame with the time from the trigger, lon, lat and vert g, roll, pitch
+and yaw rate, each capture under three lines of notes that start with `#`.
+A capture cut short by the power going is listed as `INCOMPLETE`, with the
+rows it has. A chip of record layout 4 has no captures and none are looked
+for. What the bytes mean is in [Impact captures](#impact-captures).
 
 A file can hold more than one grab - a terminal's log file used twice, two
 captures joined. The tools and the page use the newest log dump that passed
@@ -608,7 +624,11 @@ Two things never to do:
    repeats after it. Note the date and the gauge-vs-phone clock difference
    it reports - records carry a time of day, not a date.
 5. Power the gauge down again.
-6. **Keep the `.txt` and the `.bin`.** Copy them somewhere else.
+6. **Keep the `.txt` and the `.bin`.** Copy them somewhere else. The impact
+   captures are inside the `.bin`; the tools list them and write their
+   waveforms out. Clear them on the gauge (`C`, `Y`) only once those files
+   are safe: until then the two hardest hits stay on the chip, and a
+   cleared capture cannot be read any more.
 
 **The clock.** The gauge never sets its own clock. PJRC's Teensy Loader
 sets it from the computer when it uploads firmware (so PJRC's documentation

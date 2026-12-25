@@ -126,6 +126,8 @@ const RECIPES = {
   torn: [['clock:12:00:00', 'drive:30', 'alarm:6', 'tear:44', 'alarm:3']],
   // the IMU alive for part of it, a hit hard enough for an impact capture, and the IMU gone quiet again
   imu: [['clock:10:00:00', 'drive:4', 'imu:0.5,-0.25', 'drive:8', 'hit:12.3', 'drive:8', 'imu:-1.4,2.2,0.3', 'alarm:6', 'imu:off', 'drive:6']],
+  // three impact captures: a hit from below, one from above while braking and turning, and one the power cut short
+  hits: [['clock:10:00:00', 'imu:0.3,-0.1', 'drive:4', 'hit:12.3', 'drive:8', 'imu:-0.6,0.9', 'hit:-30:4', 'alarm:8', 'hit:55:20', 'drive:2']],
   // the same after a format, on a chip that still holds a longer, older log behind the new one
   tornFormatted: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:12:00:00', 'alarm:6', 'tear:44', 'alarm:3'])],
   // a format and a new log, switched off normally: the next slot holds the OLD log's record of that number
@@ -1058,6 +1060,140 @@ const lastRows = (page) => page.evaluate(() => ({
   rows: Array.from(document.querySelectorAll('#lastWrap tr.rec')).map((tr) => ({ seq: tr.dataset.seq, src: tr.dataset.src, bold: tr.classList.contains('last'), head: tr.cells[0].innerText.replace(/\s+/g, ' ') })),
   asides: Array.from(document.querySelectorAll('#lastWrap tr.brk')).map((tr) => tr.innerText)
 }));
+
+// The impact captures of a chip as tools/blackbox.py reads them: each one's three lines, and the waveform CSV.
+function pythonImpacts(file) {
+  const code = 'import sys, json; sys.path.insert(0, "tools"); import blackbox; i = blackbox.Image(open(sys.argv[1], "rb").read()); '
+    + 'print(json.dumps({"ids": [c.id for c in i.captures], "slots": [c.slot for c in i.captures], "lines": [c.summary() for c in i.captures], "csv": i.impacts_csv()}))';
+  const done = require('child_process').spawnSync('python3', ['-c', code, file], { cwd: REPO, maxBuffer: 64 << 20 });
+  if (done.status !== 0) throw new Failure('python: ' + done.stderr);
+  return JSON.parse(done.stdout);
+}
+// The same of the page.
+const pageImpacts = (s, file) => s.page.evaluate((b64) => {
+  const bytes = Uint8Array.from(atob(b64), (ch) => ch.charCodeAt(0)), B = window.blackbox, caps = B.readImpacts(bytes);
+  return { ids: caps.map((c) => c.id), slots: caps.map((c) => c.slot), lines: caps.map((c) => B.impactLines(c, '')), csv: B.impactsCsv(bytes, caps) };
+}, fs.readFileSync(file).toString('base64'));
+
+// A chip whose capture slots hold what no gauge would write, each header with its checksum made good: every byte
+// value in every place a frame can be, header copies that differ, numbers at the ends of their ranges, geometries
+// that make no sense, values that fall exactly between two printed decimals.
+function oddHits(name, from) {
+  const file = path.join(TMP, name + '.bin');
+  const code = [
+    'import sys, struct; sys.path.insert(0, "tools"); import blackbox',
+    'b = bytearray(open(sys.argv[1], "rb").read())',
+    'x = 12345',
+    'for at in range(blackbox.ADDR_EVENTS, blackbox.CHIP_SIZE):',
+    '    x = (x * 1103515245 + 12345) & 0x7FFFFFFF',
+    '    b[at] = (x >> 16) & 0xFF',
+    'def head(slot, copy, sound=True, **kw):',
+    '    f = dict(magic=0xE30E, state=2, rev=1, id=1, log_seq=7, session=3, hh=10, mm=0, ss=59, blocks_written=100, blocks_total=100, pre_blocks=20,',
+    '             trigger_frame=5, rate=960, decim=4, block_frames=12, flags=3, tps=80, rpm=4500, full_scale=320, trig100=600, peak100=1331,',
+    '             peak_lon100=50, peak_lat100=-25, peak_vert100=1330, peak_frame=250, over_ms=9, dv_lon100=1, dv_lat100=0, dv_vert100=114, air_ms=0,',
+    '             pad=bytes(10), crc=0)',
+    '    f.update(kw)',
+    '    at = blackbox.ADDR_EVENTS + slot * 4096 + copy * 64',
+    '    struct.pack_into(blackbox.EVENT_FMT, b, at, *[f[n] for n in blackbox.EVENT_FIELDS])',
+    '    struct.pack_into("<H", b, at + 62, blackbox.crc16(bytes(b[at:at + 62])) ^ (0 if sound else 0x0100))',
+    'head(0, 0, id=7, rev=9)',                                  // the same capture twice: the later rewrite counts
+    'head(0, 1, id=7, rev=7, state=1, blocks_written=40)',
+    'head(1, 0, id=50)',                                        // two captures in one slot: the newer one counts
+    'head(1, 1, id=51, rev=0, state=1, hh=255, flags=15, blocks_written=255, rate=0, decim=0, full_scale=0, trig100=625, peak100=65535,',
+    '     peak_lon100=-32768, peak_lat100=32767, peak_vert100=-1, dv_lon100=-32768, dv_lat100=32767, dv_vert100=-5, air_ms=65535, over_ms=65535,',
+    '     rpm=65535, tps=255, session=255, log_seq=4294967295)',
+    'head(2, 0, id=3, block_frames=13); head(2, 1, id=3, block_frames=13)',      // more frames than a block holds: no rows
+    'head(3, 0, id=4, block_frames=0, flags=0); head(3, 1, id=9, sound=False)',   // one copy damaged
+    'head(4, 0, id=8, sound=False)',
+    'head(4, 1, id=5, block_frames=5, rate=1000, decim=3, full_scale=100, pre_blocks=2, trigger_frame=3, trig100=1225, blocks_written=101, peak100=12)',
+    'head(5, 0, id=7, full_scale=16, rate=833, decim=7, blocks_written=10, hh=9, mm=5, ss=3); head(5, 1, id=6)',   // a number another slot has too
+    'head(6, 0, magic=0xE30F); head(6, 1, magic=0x0EE3)',       // not a capture
+    'head(7, 0, id=0); head(7, 1, id=0)',                       // nor this
+    'open(sys.argv[2], "wb").write(b)'
+  ].join('\n') + '\n';
+  const done = require('child_process').spawnSync('python3', ['-c', code, image(from), file], { cwd: REPO });
+  if (done.status !== 0) throw new Failure('python: ' + done.stderr);
+  return file;
+}
+
+test('impact captures: the page reads them from the chip image as tools/blackbox.py does, to the character', async () => {
+  const s = await session(null, {});
+  for (const name of ['hits', 'imu', 'multi']) {
+    const py = pythonImpacts(image(name)), js = await pageImpacts(s, image(name));
+    eq(js, py, name + ': the page against tools/blackbox.py');
+    eq(py.ids, { hits: [1, 2, 3], imu: [1], multi: [] }[name], name + ': the captures on the chip');
+  }
+  const hits = pythonImpacts(image('hits'));
+  eq(hits.csv.split('\n').filter((ln) => /^\d/.test(ln)).length, (200 + +/(\d+)\/100 blocks/.exec(hits.lines[2][0])[1]) * 12, 'rows: twelve frames a block');
+  has(hits.lines[2][0], 'INCOMPLETE (power lost while recording?)', 'the capture the power cut short');
+  // what no gauge would write
+  const odd = oddHits('oddHits', 'hits'), py = pythonImpacts(odd), js = await pageImpacts(s, odd);
+  eq([py.ids, py.slots], [[7, 51, 3, 4, 5, 7], [0, 1, 2, 3, 4, 5]], 'odd chip: which header copy counts, and what is no capture');
+  eq(js.lines, py.lines, 'odd chip: the lines, the page against tools/blackbox.py');
+  ok(js.csv === py.csv, 'odd chip: the waveform CSV, the page against tools/blackbox.py (' + js.csv.length + ' and ' + py.csv.length + ' characters)');
+  has(py.lines[1][0], 'impact 51 (slot 1): INCOMPLETE (power lost while recording?), 255/100 blocks, session 255 at --:--:--, black-box seq 4294967295', 'odd chip: the ends of the ranges');
+  has(py.lines[1][1], 'peak 655.35 g (lon -327.68, lat +327.67, vert -0.01), dv lon -327.68 lat +327.67 vert -0.05 m/s, 65535 ms over 6.2 g, air 65535 ms', 'odd chip: 6.25 prints as C prints it');
+  has(py.lines[1][2], 'rpm 65535, tps 255%, flags: level-set SAMPLES-LOST SENSOR-CLIPPED', 'odd chip: every flag');
+  has(py.lines[3][2], 'flags: NOT-level-set trim-unsettled', 'odd chip: no flag');
+  has(py.lines[4][1], ' ms over 12.2 g', 'odd chip: 12.25 prints as C prints it');
+  const rowsOf = (id) => py.csv.split('\n').filter((ln) => ln.startsWith(id + ','));
+  eq([rowsOf(51).length, rowsOf(3).length, rowsOf(4).length, rowsOf(5).length, rowsOf(7).length], [101 * 12, 0, 0, 101 * 5, 100 * 12 + 10 * 12], 'odd chip: rows of each capture');
+  ok(rowsOf(51).some((ln) => /^51,-0\.0,/.test(ln)) && rowsOf(51).some((ln) => /,-0\.00,/.test(ln)), 'odd chip: a full scale of nothing prints the sign it has, as C does');
+  // a chip of the layout before the captures, and ones with no readable header
+  const junk = await s.page.evaluate(() => [new Uint8Array(131072), new Uint8Array(1000), new Uint8Array(131072).fill(255)].map((b) => window.blackbox.readImpacts(b).length));
+  eq(junk, [0, 0, 0], 'no readable header: no captures');
+  eq(s.errors, [], 'script errors');
+});
+
+test('impact captures on the page: listed newest first with the gauge\'s own words, drawn, and saved as a CSV', async () => {
+  const s = await session(null, {});
+  const cap = Buffer.concat([hostLines('2026-12-24T14:35:02+01:00', '10:00:25', '10:00:25', '+0', 'ok'), transcript(image('hits'))]);
+  const r = await openFile(s, 'hits.txt', cap);
+  eq([r.level, r.csv, r.image, r.impacts], ['good', 'verified', 'verified', '3'], 'verdict');
+  eq(r.saves, ['all', '.txt', '.csv', '.bin', '-impacts.csv'], 'what can be saved');
+  has(r.saveText, 'Save all 4 files', 'the button for all of them');
+  const bin = await saved(s, '.bin'), waves = await saved(s, '-impacts.csv');
+  ok(/^blackbox-\d{8}-\d{6}-impacts\.csv$/.test(waves.name), 'the file name: ' + waves.name);
+  const file = path.join(TMP, 'hits-page.bin');
+  fs.writeFileSync(file, bin.bytes);
+  const py = pythonImpacts(file);
+  ok(waves.bytes.toString('latin1') === py.csv, 'the saved waveforms against tools/blackbox.py on the saved chip image');
+  const seen = () => s.page.evaluate(() => ({
+    hidden: document.getElementById('impactSec').hidden, note: document.getElementById('impactNote').textContent,
+    list: Array.from(document.querySelectorAll('#impacts details.impact')).map((d) => ({
+      id: d.dataset.impact, complete: d.dataset.complete, open: d.open, title: d.querySelector('summary').textContent, lines: d.querySelector('pre.raw').textContent.split('\n'),
+      panels: Array.from(d.querySelectorAll('figure.panel')).map((f) => f.dataset.wave), paths: d.querySelectorAll('figure.panel svg path.ln').length,
+      label: (d.querySelector('figure.panel svg') || { getAttribute: () => '' }).getAttribute('aria-label'), zoom: (d.querySelector('button') || {}).textContent || '' }))
+  }));
+  let v = await seen();
+  eq([v.hidden, v.list.map((x) => x.id), v.list.map((x) => x.open), v.list.map((x) => x.complete)], [false, ['3', '2', '1'], [true, false, false], ['0', '1', '1']], 'three captures, newest first, the newest open');
+  has(v.note, '3 captures on the chip, newest first', 'the note');
+  eq(v.list.map((x) => x.lines), [py.lines[2], py.lines[1], py.lines[0]], 'each in the gauge\'s own three lines');
+  ok(/^Impact #3: 56\.0 g, session 1 at 10:00:\d\d - INCOMPLETE$/.test(v.list[0].title) && /^Impact #2: 29\.0 g, session 1 at 10:00:\d\d$/.test(v.list[1].title), 'titles: ' + v.list.map((x) => x.title).join(' | '));
+  eq([v.list[0].panels, v.list[0].paths, v.list[1].panels], [['Vertical', 'Longitudinal', 'Lateral', 'Roll and pitch'], 5, []], 'the open one is drawn: three axes, then roll and pitch');
+  has(v.list[0].label, 'Vertical, g, from -1042 to ', 'the whole capture, from a second before the trigger');
+  // the half second around the hit, and back
+  await s.page.click('#impacts details.impact[data-impact="3"] button');
+  v = await seen();
+  has(v.list[0].label, 'Vertical, g, from -100 to 400 ms around the trigger', 'zoomed');
+  eq(v.list[0].zoom, 'Show the whole capture', 'the button says what it does next');
+  await s.page.click('#impacts details.impact[data-impact="3"] button');
+  // another one opened: drawn then
+  await s.page.click('#impacts details.impact[data-impact="1"] summary');
+  await s.page.waitForFunction(() => document.querySelectorAll('#impacts details.impact[data-impact="1"] figure.panel').length === 4, null, { timeout: 5000 });
+  v = await seen();
+  has(v.list[2].label, 'from -1042 to 3954 ms around the trigger', 'a whole capture: one second before to four after');
+  has(v.list[2].label, ' to 13.', 'its vertical peak is on the chart');
+  const wide = await s.page.evaluate(() => Array.from(document.querySelectorAll('#impacts figure.panel svg')).every((g) => g.getBoundingClientRect().right <= document.documentElement.clientWidth + 1));
+  ok(wide, 'no chart runs off the side');
+  // a log with no captures, and a chip of the layout before them: the section is not there
+  const none = Buffer.concat([hostLines('2026-12-24T14:35:02+01:00', '10:00:25', '10:00:25', '+0', 'ok'), transcript(image('multi'))]);
+  const r2 = await openFile(s, 'none.txt', none);
+  eq([r2.impacts, r2.saves, (await seen()).hidden], ['0', ['all', '.txt', '.csv', '.bin'], true], 'no captures: no section, no file');
+  const r3 = await openFile(s, 'v4.txt', require('zlib').gunzipSync(fs.readFileSync(path.join(FIXTURES, 'v4_capture.txt.gz'))));
+  eq([r3.impacts, (await seen()).hidden], ['0', true], 'a chip from before the captures');
+  eq(s.errors, [], 'script errors');
+});
 
 test('the chip image: the page reads it as tools/blackbox.py does - every row, the record in the next slot, and why', async () => {
   const s = await session(null, {});

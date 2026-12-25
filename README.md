@@ -256,14 +256,15 @@ given in each footprint's 3D model settings (most are under `Parts/`).
   and the procedures for getting the log out.
 - `docs/blackbox/` - **the black-box reader as a web page**: plug a phone
   (Android, Chrome) or a laptop (Chrome/Edge) into the gauge's USB socket,
-  press Grab, and it takes the log, verifies it and shows it; one more
-  press saves the files. One self-contained HTML file; works offline once
+  press Grab, and it takes the log, verifies it and shows it - the impact
+  captures too, each hit drawn; one more press saves the files. One self-contained HTML file; works offline once
   visited. Serve it from GitHub Pages (`main`, `/docs`) for the phone, or
   run `python3 tools/blackbox.py serve` on the laptop.
 - `tools/blackbox.py` - the same from the command line on macOS/Linux
   (`grab`), plus the offline side: decode a raw chip image (including
-  records the gauge's own dump cannot reach), check a terminal's session
-  log, summarise a log. Python standard library only.
+  records the gauge's own dump cannot reach, and the impact captures'
+  waveforms), check a terminal's session log, summarise a log. Python
+  standard library only.
 - `tools/sim/` - the "virtual gauge": this firmware's own logger and console
   built for a laptop against a modelled F-RAM and USB port. Makes real chip
   images and stands in for the gauge on a serial port.

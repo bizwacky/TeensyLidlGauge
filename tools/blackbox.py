@@ -1051,6 +1051,14 @@ assert struct.calcsize(EVENT_FMT) == 64 and ADDR_EVENTS + EVENT_SLOTS * EVENT_SL
 IMPACT_HEADER = "impact_id,t_ms,lon_g,lat_g,vert_g,roll_deg,pitch_deg,yaw_dps"
 
 
+def _expand(code, scale):
+    """imuExpand() of src/imu_codec.h: g = full scale x (code / 127) squared, signed - in the
+    gauge's single precision."""
+    u = _f32(code / 127.0)
+    square = _f32(u * u)
+    return _f32((-square if code < 0 else square) * scale)
+
+
 class Capture:
     """One impact capture off a chip image."""
 
@@ -1109,12 +1117,7 @@ class Capture:
         frame_ms = _f32(_f32(1000.0 * self.decim) / (self.rate or 1))
         trigger = self.pre_blocks * frames + self.trigger_frame
         scale = float(self.full_scale)
-
-        def g(code):                            # imuExpand(): g = full scale x (code / 127) squared, signed
-            u = _f32(code / 127.0)
-            square = _f32(u * u)
-            return _f32((-square if code < 0 else square) * scale)
-
+        g = lambda code: _expand(code, scale)
         out = []
         room = (EVENT_SLOT_BYTES - EVENT_BLOCKS_AT) // EVENT_BLOCK_BYTES     # no further than the slot goes
         for block in range(min(self.blocks_written, room)):

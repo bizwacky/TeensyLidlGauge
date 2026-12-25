@@ -308,6 +308,12 @@ Reading them out, on the serial console (`pio device monitor`, 115200):
 - `C` then `Y` clears them. Do this after reading out a crash: the two
   hardest hits stay on the chip until cleared.
 
+None of that typing is needed to get them off the car: the chip image that
+the black-box tools grab holds the captures, and both the web page
+(`docs/blackbox/`) and `tools/blackbox.py` list them and write the
+waveforms as that same CSV. The page draws each one as well. See "Getting
+the log out" in `FRAM_BLACKBOX.md`.
+
 The format, the slot rules and what a power loss costs are in
 `FRAM_BLACKBOX.md`.
 
