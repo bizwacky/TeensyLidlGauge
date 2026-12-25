@@ -514,7 +514,7 @@ table.kv tr:nth-child(even) td { background: none; }
    ===================================================================================== */
 
 const APP_NAME = 'blackbox-web';
-const APP_VERSION = '1.6.0';
+const APP_VERSION = '1.7.0';
 
 // ---- 1. the rules of the wire ----------------------------------------------------------
 
@@ -545,8 +545,15 @@ const ECU_COLUMNS = ['rpm', 'oil_psi', 'oil_C', 'clt_C', 'map_kPa', 'tps', 'lamb
 // alarm is, on the gauge's whole-second clock, 3 s before the first record that could have shown it at most. Where
 // the log has no clock, four records are taken for that. (BLIND_S, BLIND_RECORDS in tools/blackbox.py.)
 const BLIND_S = 3, BLIND_RECORDS = 4;
-const STRAY_REACH = 2, STRAY_KNOT = 10;       // suspect records standing together beyond which no attempt is made to tell them apart
-const STRAY_NEAR_S = 900;    // a clock alone proves a record out of place only this far from both the records it stands between
+// Records on either side of a knot of suspects that are settled with it. Three: one outage of the bus can cost
+// four records in a row and no more - the eighth failed transfer in a row gives the chip up, and a record is two
+// transfers. A bus that fails on and off can cost more, and then the rule reads the log the wrong way round: what it
+// says is the likeliest reading, never a proof (STRAY_RUN old records in a row are what it takes).
+const STRAY_REACH = 3, STRAY_RUN = STRAY_REACH + 2;
+const STRAY_KNOT = 12;       // suspect records standing together beyond which no attempt is made to tell them apart
+const STRAY_CAVEAT = '(Which record is the old one is the likeliest reading, not a proven one: it is the other way round if '
+  + ['no', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight'][STRAY_RUN] + ' or more writes failed in a row there, or if writes failed in two places a few records apart.)';
+const STRAY_NEAR_S = 900;    // a clock alone shows a record out of place only this far from both the records it stands between
 const LAST_ROWS = 25;
 const AFTER_STOP = 3;        // records shown after the engine's last turn, to show how it stopped
 const TIGHT_S = 5;           // records of one run are 1 or 2 s apart: this close is "the very next one"
@@ -1090,7 +1097,7 @@ function readLog(block, layout) {
     for (let i = 0; i < n; i++) {
       const s = cells[i][cTime];
       if (s === '' || (log.oldStyle && s === '--:--:--')) continue;
-      const m = /^(\d\d):(\d\d):(\d\d)$/.exec(s);
+      const m = /^\s*([0-9]{1,2}):([0-9][0-9]):([0-9][0-9])\s*$/.exec(s);       // (9:05:00 too: a spreadsheet's way)
       if (m && +m[1] < 24 && +m[2] < 60 && +m[3] < 60) log.tod[i] = +m[1] * 3600 + +m[2] * 60 + +m[3];
       else bad(i, cTime, s);
     }
@@ -1405,23 +1412,85 @@ function follows(a, b) {     // how well b fits as the record written straight a
   return b.session === ((a.session + 1) & 0xFF) ? 1 : 0;
 }
 
-// The rows that cannot have been written where they stand, as { i, before, after, kind } - 'before' and 'after'
+// The records of a log as the stray rule sees them: number, session number, time of day in seconds (null: the clock
+// was not set), 'odd' (the time cell is neither empty nor a time: something has rewritten it, and nothing is made of
+// it), and whether an empty line stood before the row. null if the log lacks one of the three columns.
+function strayRecords(header, rows, breaks) {
+  const cSeq = header.indexOf('seq'), cSes = header.indexOf('session'), cTime = header.indexOf('time');
+  if (cSeq < 0 || cSes < 0 || cTime < 0) return null;
+  const starts = new Set(breaks || []);
+  return rows.map((row, i) => {
+    const c = row.split(','), text = c[cTime] || '';
+    let t = /^\s*([0-9]{1,2}):([0-9][0-9]):([0-9][0-9])\s*$/.exec(text);       // (9:05:00 too: a spreadsheet's way)
+    if (t && !(+t[1] < 24 && +t[2] < 60 && +t[3] < 60)) t = null;
+    return { seq: parseInt(c[cSeq], 10), session: parseInt(c[cSes], 10), secs: t ? t[1] * 3600 + t[2] * 60 + +t[3] : null,
+      odd: !t && !['', '--:--:--'].includes(text.trim()), brk: starts.has(i) };
+  });
+}
+
+// b cannot have been written after a, if not straight after it, whatever the gauge was doing. From one power-up to
+// the next the session number goes up by one; n numbers apart it can be up by as much as n, since every record
+// between them may have been a power-up of its own - one whose record was never written still left its number
+// behind, in the pointer. And by one more than that: a power-up can use up a session number and leave no record of
+// its own even in the slot it wrote to - its write failed, and the slot held this log's own record of that number,
+// put there by a power-up that lost power before the pointer was moved on. Within one power-up the clock is set or
+// it is not (the gauge cannot set it), and the gauge writes one record a second at most (its 1 s tick), so records
+// n numbers apart are at least n - 1 s apart on the clock. A time cell that does not read as a time proves nothing.
+// A clock that runs backwards is not on this list: the records carry no date, and a gauge left powered writes the
+// next record of the same power-up most of a day later - that looks the same.
+function cannotFollow(a, b) {
+  if (isNaN(a.session) || isNaN(b.session)) return false;
+  const n = b.seq - a.seq;
+  if (a.session !== b.session) return ((b.session - a.session) & 0xFF) > n + 1;
+  if (a.odd || b.odd) return false;
+  if ((a.secs === null) !== (b.secs === null)) return true;
+  return a.secs !== null && dayGap(a.secs, b.secs) < n - 1;
+}
+
+// b's session number is one further on from a's than the numbers between them allow for - the one step more that
+// cannotFollow lets pass. A power-up that left no record at all does that, and it takes a power cut at the wrong
+// millisecond and a failed write at the next power-up. An older log's record does it far more easily. So it is no
+// proof of anything, and it does make the two records suspects.
+function skipsASession(a, b) {
+  return !isNaN(a.session) && !isNaN(b.session) && a.session !== b.session && ((b.session - a.session) & 0xFF) === b.seq - a.seq + 1;
+}
+
+// Pairs [i, j] of rows that stay, next to each other once the rows left out are gone, of which the second cannot
+// have been written after the first (cannotFollow) - a fault that straysAmong found no reading for: more writes
+// failed in a row than it sees across, or the log is a handful of records with nothing to hold them against. One
+// of the two is not this log's, and nothing says which. They are named, and kept. (standing_faults() in
+// tools/blackbox.py.)
+function standingFaults(header, rows, breaks, leftOut) {
+  const rec = strayRecords(header, rows, breaks), out = [];
+  if (!rec) return out;
+  let last = -1;
+  rec.forEach((r, k) => {
+    if (r.brk) last = -1;         // (an empty line: another log's from there on)
+    if (leftOut.has(k)) return;
+    if (last >= 0 && r.seq > rec[last].seq && cannotFollow(rec[last], r)) out.push([last, k]);
+    last = k;
+  });
+  return out;
+}
+
+// The rows that do not fit where they stand, as { i, before, after, kind } - 'before' and 'after'
 // being the nearest rows that stay (null where the log begins or ends first). A healthy log has none: the gauge
 // numbers its records and its power-ups in step and cannot set its clock. A chip that has been formatted can:
 // every log starts again at slot 0 with #1, so when the write of a record fails on the bus, its slot still holds
 // an older log's record of the same number - and the gauge's own dump prints that one in its place.
 //
-// What gives one away: one or two records, in unbroken numbering, between two of the same power-up - with another
+// What gives one away: one to four records, in unbroken numbering, between two of the same power-up - with another
 // session number, or a time that does not lie between theirs. And two records next to each other in the numbering
-// whose session numbers cannot follow, or of which one has a time and the other, with the same session number,
-// has none (cannotFollow): one of the two is not this log's - that is all there is to go by where one power-up
-// ends and the next begins, and at the last record of the log.
+// of which the second cannot have been written after the first (cannotFollow), or only after a power-up that left
+// no record (skipsASession): one of the two is not this log's, or most likely not - that is all there is to go by
+// where one power-up ends and the next begins, and at the last record of the log.
 //
-// Neither test says which record it is. An old record makes a pair with a good one two or three numbers on, and
-// the pair accuses the good record between them; where one power-up ends and the next begins, the good record
-// and the old one accuse each other. So each knot of suspects is settled together with the two records on either
-// side of it, by what the log can bear out: every way of leaving records out so that no fault is left among the
-// rest is a reading of the log, and a reading that leaves out more than another one needs is no reading of its
+// Neither test says which record it is. An old record makes a pair with a good one a few numbers on, and the pair
+// accuses the good records between them; where one power-up ends and the next begins, the good record and the old
+// one accuse each other. So each knot of suspects is settled together with the three records on either side of it
+// (STRAY_REACH), by what the log can bear out: every way of leaving records out so that no fault is left among the
+// rest is a reading of the log - one that needs a power-up that left no record only if no other does - and a
+// reading that leaves out more than another one needs is no reading of its
 // own. A fault is what cannot be, whatever the gauge was doing: a record that cannot have been written after the
 // one before it, or one standing between two that keep step (inStep) without coming between them. A clock that
 // only runs backwards is no fault: the records carry no date, and a gauge left powered writes the next record of
@@ -1440,41 +1509,28 @@ function follows(a, b) {     // how well b fits as the record written straight a
 //             against it, and not plainly (the two it stands between do not keep step, or its time is minutes
 //             from theirs), it goes with a record that cannot have been written where it stands, or nothing is
 //             left to hold it against
-// For certain - every kind but the last two - takes a fault, or a clock plainly out of place: never a clock that
-// only runs backwards.
+// Every kind but the last two takes a fault, or a clock plainly out of place: never a clock that only runs
+// backwards, nor a session number that only skips one. Even so it is the likeliest reading and no proof - see
+// STRAY_REACH. In a log of a handful, where every record is a suspect, nothing is left out; two records that cannot
+// both be this log's, and stay, are for standingFaults() to name.
 // 'breaks': the rows before which an empty line stood - another log starts there, and is not held against this one.
 // (stray_report() in tools/blackbox.py, step for step.)
 function straysAmong(header, rows, breaks) {
-  const cSeq = header.indexOf('seq'), cSes = header.indexOf('session'), cTime = header.indexOf('time');
-  if (cSeq < 0 || cSes < 0 || cTime < 0) return [];
-  const starts = new Set(breaks || []);
-  const rec = rows.map((row, i) => {
-    const c = row.split(','), t = /^(\d\d):(\d\d):(\d\d)$/.exec(c[cTime] || '');
-    return { seq: parseInt(c[cSeq], 10), session: parseInt(c[cSes], 10), secs: t ? t[1] * 3600 + t[2] * 60 + +t[3] : null, brk: starts.has(i) };
-  });
-  // b cannot have been written after a, if not straight after it, whatever the gauge was doing. From one power-up
-  // to the next the session number goes up by one; n numbers apart it can be up by as much as n, since every
-  // record between them may have been a power-up of its own - one whose record was never written still left its
-  // number behind, in the pointer. Within one power-up the clock is set or it is not (the gauge cannot set it),
-  // and the gauge writes one record a second at most (its 1 s tick), so records n numbers apart are at least
-  // n - 1 s apart on the clock. A clock that runs backwards is not on this list: the records carry no date, and a
-  // gauge left powered writes the next record of the same power-up most of a day later - that looks the same.
-  const cannotFollow = (a, b) => {
-    if (isNaN(a.session) || isNaN(b.session)) return false;
-    const n = b.seq - a.seq;
-    if (a.session !== b.session) return ((b.session - a.session) & 0xFF) > n;
-    if ((a.secs === null) !== (b.secs === null)) return true;
-    return a.secs !== null && dayGap(a.secs, b.secs) < n - 1;
-  };
+  const rec = strayRecords(header, rows, breaks);
+  if (!rec) return [];
   // Nothing in their session numbers and clocks is against b having been written after a: none of those proofs,
   // and within one power-up the clock does not run backwards (follows: less than half a day on counts as
   // forwards). The second is how the records most likely lie, not a proof: it makes a record a suspect, and
   // never more than that.
   const canFollow = (a, b) => !cannotFollow(a, b) && (a.session !== b.session || follows(a, b) > 0);
   const onePowerUp = (a, c) => a.session === c.session && canFollow(a, c);    // (NaN is no session number: never one power-up)
-  const between = (a, r, c) => r.session === a.session && (r.secs === null) === (a.secs === null)
-    && (a.secs === null || dayGap(a.secs, r.secs) <= dayGap(a.secs, c.secs));
-  const apart = (x, y) => Math.min(dayGap(x.secs, y.secs), dayGap(y.secs, x.secs));     // on the clock, whichever way round is shorter
+  const between = (a, r, c) => {
+    if (r.session !== a.session) return false;
+    if (a.odd || r.odd || c.odd || (a.secs === null) !== (c.secs === null)) return true;      // (a time cell that is no time: no clock to go by)
+    return (r.secs === null) === (a.secs === null) && (a.secs === null || dayGap(a.secs, r.secs) <= dayGap(a.secs, c.secs));
+  };
+  // on the clock, whichever way round is shorter (no clock to go by: nothing is plain)
+  const apart = (x, y) => x.secs === null || y.secs === null ? 0 : Math.min(dayGap(x.secs, y.secs), dayGap(y.secs, x.secs));
   // a and b, whichever comes first, keep step: the same session number, and as far apart on the clock as their
   // numbers say for one stretch of recording - a record every second or every two, so n numbers on is n - 1 to
   // 2 n + 2 s later. An older log's record does that with a record of this one by chance only.
@@ -1497,7 +1553,7 @@ function straysAmong(header, rows, breaks) {
 
   const found = new Set();
   for (let i = 0; i + 2 < rec.length; i++) {
-    for (let g = 2; g <= 3 && i + g < rec.length; g++) {
+    for (let g = 2; g <= STRAY_REACH + 2 && i + g < rec.length; g++) {
       let run = true;
       for (let j = i; j < i + g; j++) if (!nextNumber(rec[j], rec[j + 1])) run = false;
       if (!run) break;
@@ -1508,11 +1564,14 @@ function straysAmong(header, rows, breaks) {
       if (odd) break;       // (two side by side, with later times, show only against the record after the second)
     }
   }
+  const standBetween = new Set(found);
   // No pair stands around an old record where one power-up ends and the next begins, or around the last record
   // of the log. But of two records next to each other in the numbering, one is not this log's if the second
-  // cannot have been written after the first. Both are suspects.
+  // cannot have been written after the first. Both are suspects. (... and so are two of which the second is a
+  // session number further on than a power-up between them accounts for: that takes a power-up that left no
+  // record - see skipsASession - and no fault is made of it.)
   for (let i = 0; i + 1 < rec.length; i++) {
-    if (nextNumber(rec[i], rec[i + 1]) && cannotFollow(rec[i], rec[i + 1])) { found.add(i); found.add(i + 1); }
+    if (nextNumber(rec[i], rec[i + 1]) && (cannotFollow(rec[i], rec[i + 1]) || skipsASession(rec[i], rec[i + 1]))) { found.add(i); found.add(i + 1); }
   }
 
   let out = new Set();
@@ -1525,9 +1584,9 @@ function straysAmong(header, rows, breaks) {
     const right = nearest(q + 1, 1, found, STRAY_REACH + 1);      // ... and those on its other side
     const knot = [];
     for (let k = p; k <= q; k++) knot.push(k);
-    // (the two on either side are suspects too - an old record may have accused the rest, and two writes can fail
-    // in a row. The third is what they are held against. Where the log begins or ends before a third there is
-    // nothing to hold them against, and nothing on that side is taken for good.)
+    // (the three on either side are suspects too - an old record may have accused the rest, and four writes can
+    // fail in a row. The fourth is what they are held against. Where the log begins or ends before a fourth there
+    // is nothing to hold them against, and nothing on that side is taken for good.)
     const suspects = left.slice(0, STRAY_REACH).concat(knot, right.slice(0, STRAY_REACH));
     if (suspects.length > STRAY_KNOT) {
       for (const k of knot) { doubt.add(k); out.add(k); }
@@ -1548,23 +1607,31 @@ function straysAmong(header, rows, breaks) {
       }
       return n;
     };
-    // The ways of leaving whole units out that leave the fewest faults among the records left - each no more than
-    // it needs - and how many faults those leave. What is left out is one stretch of the records: one write that
-    // failed, or several in a row. (Two stretches a few records apart are beyond this rule.)
+    // In how many places these records can all be this log's only by something rare: a power-up that left no record
+    // at all (skipsASession).
+    const unlikely = (kept) => {
+      let n = 0;
+      for (let j = 1; j < kept.length; j++) if (skipsASession(kept[j - 1], kept[j])) n++;
+      return n;
+    };
+    // The ways of leaving whole units out that leave the fewest faults among the records left - and, of those, the
+    // fewest places that take something rare - each no more than it needs; and how many faults those leave. What is
+    // left out is one stretch of the records: one write that failed, or several in a row. (Two stretches a few
+    // records apart are beyond this rule.)
     const readings = (units) => {
       const ways = [];
-      let least = Infinity;
       for (let mask = 0; mask < (1 << units.length); mask++) {
         let drop = 0, lo = -1, hi = -1, count = 0;
         units.forEach((unit, n) => { if ((mask >> n) & 1) drop |= unit; });
         for (let n = 0; n < chain.length; n++) if ((drop >> n) & 1) { if (lo < 0) lo = n; hi = n; count++; }
         if (drop && hi - lo >= count) continue;
-        const broken = faults(chain.filter((_, n) => !((drop >> n) & 1)).map((k) => rec[k]));
-        ways.push({ broken, drop });
-        if (broken < least) least = broken;
+        const kept = chain.filter((_, n) => !((drop >> n) & 1)).map((k) => rec[k]);
+        ways.push({ broken: faults(kept), rare: unlikely(kept), drop });
       }
-      const fits = ways.filter((w) => w.broken === least).map((w) => w.drop);
-      return { ways: fits.filter((d) => !fits.some((e) => e !== d && (e & d) === e)), broken: least };
+      let least = ways[0];
+      for (const w of ways) if (w.broken < least.broken || (w.broken === least.broken && w.rare < least.rare)) least = w;
+      const fits = ways.filter((w) => w.broken === least.broken && w.rare === least.rare).map((w) => w.drop);
+      return { ways: fits.filter((d) => !fits.some((e) => e !== d && (e & d) === e)), broken: least.broken };
     };
     // Records that keep step stand or fall together: an old record keeps step with a record of this log by
     // chance only. So what can be left out is a whole set of records in step with one another - and none of a
@@ -1608,9 +1675,10 @@ function straysAmong(header, rows, breaks) {
   let maybe = new Set();
   if (out.size === rec.length) {
     // Every record a suspect: a log of a handful, with nothing to hold any of them against. Then only what the
-    // two tests pointed at is named, and none of it for certain - and nothing at all if that, too, is every
-    // record there is.
-    out = maybe = new Set(found);
+    // first test pointed at is named, and none of it for certain - and nothing at all if that, too, is every
+    // record there is. (Two records of which the second cannot follow the first stay, both of them:
+    // standingFaults() names them.)
+    out = maybe = standBetween;
     if (out.size === rec.length) return [];
   }
   return inOrder(out).map((k) => {
@@ -1957,9 +2025,22 @@ function buildModel(bytes, meta) {
   // verdict. The files keep it: they are the gauge's words.
   m.strays = [];
   m.strayEnd = 0;
+  m.faults = [];        // pairs of records that stay and cannot both be this log's
+  m.strayNear = [];     // numbers of what is named without being sure, close to the end of the log and not at it
   if (m.log) {
     const all = m.rows || m.csv.rows, apartAt = m.rows ? [] : m.csv.breaks || [];
     const found = straysAmong(m.csv.header, all, apartAt), at = found.map((st) => st.i);
+    const gone = new Set(at), faults = standingFaults(m.csv.header, all, apartAt, gone);
+    m.faults = faults.map(([i, j]) => ({ a: all[i], b: all[j] }));
+    const seqAt = m.csv.header.indexOf('seq'), seqOf = (i) => parseInt(all[i].split(',')[seqAt], 10);
+    const stay = all.map((_, i) => i).filter((i) => !gone.has(i));
+    if (stay.length && seqAt >= 0) {
+      // (the records after it have nothing behind them to be held against either)
+      const edge = seqOf(stay[Math.max(0, stay.length - STRAY_KNOT)]), newest = seqOf(stay[stay.length - 1]), near = new Set();
+      for (const st of found) if ((st.kind === 'doubt' || st.kind === 'maybe') && seqOf(st.i) >= edge && seqOf(st.i) < newest) near.add(seqOf(st.i));
+      for (const [i, j] of faults) if (seqOf(j) >= edge) { near.add(seqOf(i)); near.add(seqOf(j)); }
+      m.strayNear = Array.from(near).sort((x, y) => x - y);
+    }
     if (at.length) {
       const drop = new Set(at), src = m.log.src;
       // (left out after the last row that is left, in the same log: then the log does not end where that row does)
@@ -2066,31 +2147,34 @@ function judge(m) {
   const n = log ? log.n : 0, own = c ? c.rows.length : 0;       // 'own': the rows of the dump itself, without what the image adds
 
   const strayLines = [];
+  const cell = (row, name) => row.split(',')[c.header.indexOf(name)];
+  const clock = (row) => { const t = cell(row, 'time'); return t === '--:--:--' ? '' : t; };       // (old firmware's way of writing: not set)
+  const say = (row) => 'session ' + cell(row, 'session') + (clock(row) ? ', ' + clock(row) : '');
+  const name = (row) => '#' + cell(row, 'seq') + ' (' + say(row) + ')';
+  const old = 'an older log\'s record of the same number, still in its slot because';
+  const rules = 'from one record to the next a session number stays or goes up by one (by two where a power-up left no record), '
+    + 'within one power-up the clock is set or it is not, and the gauge writes one record a second at most';
+  const readable = !!c && !!c.header && KNOWN_HEADERS.includes(c.header.join(','));
   for (let k = 0, strays = m.strays || []; k < strays.length; k++) {
     const st = strays[k], group = [st];
     while (st.kind === 'doubt' && k + 1 < strays.length && strays[k + 1].kind === 'doubt' && strays[k + 1].a === st.a && strays[k + 1].c === st.c) group.push(strays[++k]);
-    const cell = (row, name) => row.split(',')[c.header.indexOf(name)];
-    const say = (row) => 'session ' + cell(row, 'session') + (cell(row, 'time') ? ', ' + cell(row, 'time') : '');
-    const seq = cell(st.row, 'seq'), old = 'an older log\'s record of the same number, still in its slot because';
+    const seq = cell(st.row, 'seq');
     const kept = ' It is left out of what is shown below; the saved files keep it.'
-      + (KNOWN_HEADERS.includes(c.header.join(',')) ? ' Its readings: ' + readingWords(st.row, m.layout) + '.' : '');
-    const name = (row) => '#' + cell(row, 'seq') + ' (' + say(row) + ')';
+      + (readable ? ' Its readings: ' + readingWords(st.row, m.layout) + '.' : '');
     const where = st.before && st.after ? ', between ' + name(st.before) + ' and ' + name(st.after) + ','
       : st.before ? ', after ' + name(st.before) + ', where the log ends,' : st.after ? ', before ' + name(st.after) + ', where the log begins,'
       : '';       // (no record is left to hold it against)
-    const rules = 'from one record to the next a session number stays or goes up by one, within one power-up the clock is set or it is not, '
-      + 'and the gauge writes one record a second at most';
     if (st.kind === 'between') {
-      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') cannot have been written where it stands: #' + cell(st.before, 'seq')
-        + ' before it and #' + cell(st.after, 'seq') + ' after it are from one power-up (' + say(st.before) + ' and ' + (cell(st.after, 'time') || 'the clock not set')
+      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') does not fit where it stands: #' + cell(st.before, 'seq')
+        + ' before it and #' + cell(st.after, 'seq') + ' after it are from one power-up (' + say(st.before) + ' and ' + (clock(st.after) || 'the clock not set')
         + '), and it does not come between them. It is most likely ' + old + ' the write of the real #' + seq + ' failed.' + kept);
     } else if (st.kind === 'fit') {
-      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') cannot have been written where it stands: ' + rules + '. By that it does not fit between '
+      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') does not fit where it stands: ' + rules + '. By that it does not go between '
         + name(st.before) + ' and ' + name(st.after) + ', which fit together without it. It is most likely ' + old
         + ' the write of the real #' + seq + ' failed.' + kept);
     } else if (st.kind === 'after' || st.kind === 'before') {
       const last = st.kind === 'after';
-      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') cannot have been written ' + st.kind + ' ' + name(last ? st.before : st.after)
+      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') does not fit ' + st.kind + ' ' + name(last ? st.before : st.after)
         + ', the record ' + (last ? 'before' : 'after') + ' it, where the log ' + (last ? 'ends' : 'begins') + ': ' + rules + '. It is most likely ' + old
         + ' the write of the real #' + seq + ' failed.' + kept);
     } else if (group.length === 1) {        // ('maybe' - or one of a doubt, apart from the others)
@@ -2100,8 +2184,15 @@ function judge(m) {
       const names = group.map((g) => '#' + cell(g.row, 'seq') + ' (' + say(g.row) + ')');
       strayLines.push('NOTE: records ' + names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] + ' do not all fit where they stand'
         + (where || ',') + ' and the log does not show which of them is out of place. At least one is most likely ' + old
-        + ' a write failed. They are left out of what is shown below; the saved files keep them.');
+        + ' a write failed. They are left out of what is shown below; the saved files keep them.'
+        + (readable ? ' Their readings: ' + group.map((g) => '#' + cell(g.row, 'seq') + ': ' + readingWords(g.row, m.layout)).join('; ') + '.' : ''));
     }
+  }
+  if ((m.strays || []).some((st) => st.kind !== 'doubt' && st.kind !== 'maybe')) strayLines.push(STRAY_CAVEAT);
+  for (const f of m.faults || []) {
+    strayLines.push('NOTE: records ' + name(f.a) + ' and ' + name(f.b) + ' cannot both be this log\'s as they stand: ' + rules
+      + '. The log does not show which of them is out of place - most likely one is ' + old + ' a write failed, and so may others near it be.'
+      + ' Both are kept in what is shown below: read it with that in mind.');
   }
   if (m.result === 'unplugged') v.lines.push('The gauge was unplugged (or lost power) before the grab finished.');
   else if (m.result === 'stopped') v.lines.push('The grab was stopped before it finished.');
@@ -2276,16 +2367,19 @@ function csvFile(m) {
   if (!c || !c.header) return null;
   let rows = m.rows || c.rows;
   if (m.log && m.log.oldStyle) {
-    const at = m.log.at, t = at.get('time'), r = at.get('roof_sw'), a = at.get('alarm_hex');
-    rows = m.log.cells.map((cells) => {
-      const out = cells.slice();
-      if (t !== undefined && out[t] === '--:--:--') out[t] = '';
-      if (r !== undefined && /^[0-9A-Fa-f]{2}$/.test(out[r])) out[r] = String(parseInt(out[r], 16));
-      if (a !== undefined && /^[0-9A-Fa-f]+$/.test(out[a])) out[a] = '0x' + out[a].toUpperCase();
+    // (every row the gauge printed - also those left out of what is shown: the note about them says the files keep them)
+    const t = c.header.indexOf('time'), r = c.header.indexOf('roof_sw'), a = c.header.indexOf('alarm_hex');
+    rows = rows.map((row) => {
+      const out = row.split(',');
+      if (t >= 0 && out[t] === '--:--:--') out[t] = '';
+      if (r >= 0 && /^[0-9A-Fa-f]{2}$/.test(out[r])) out[r] = String(parseInt(out[r], 16));
+      if (a >= 0 && /^[0-9A-Fa-f]+$/.test(out[a])) out[a] = '0x' + out[a].toUpperCase();
       return out.join(',');
     });
   }
-  const bytes = bytesOf(c.header.join(',') + '\n' + rows.map((row) => row + '\n').join(''));
+  // (a plain CSV file with empty lines between its logs keeps them: without them the logs would read as one)
+  const apartAt = new Set(!m.rows && m.bare ? c.breaks || [] : []);
+  const bytes = bytesOf(c.header.join(',') + '\n' + rows.map((row, i) => (apartAt.has(i) ? '\n' : '') + row + '\n').join(''));
   if (c.verified && !m.rows && crc32(0, bytes, 0, bytes.length) !== c.end.crc32) throw new Error('internal error: the CSV about to be saved is not the CSV that was checked');
   return bytes;
 }
@@ -3602,7 +3696,11 @@ function drawLast(m) {
   const ending = m.strayEnd || 0, newest = '#' + log.cells[log.n - 1][0];
   const mind = !ending ? '' : 'Mind the NOTE: ' + plural(ending, 'record') + ' after ' + newest + ', at the end of this log, ' + (ending === 1 ? 'is' : 'are')
     + ' left out here. So the log does not end where this says: the gauge wrote, or tried to write, after ' + newest + '. ';
-  $('lastNote').textContent = (cut ? 'This copy is damaged or cut short: these may NOT be the last records the gauge holds. ' : '') + mind + note + ' "–" means no reading.'
+  // (what is named without being sure, close to the end of the log and not at it)
+  const near = m.strayNear || [];
+  const close = !near.length ? '' : 'Mind the NOTE about ' + (near.length === 1 ? '#' + near[0] : near.length === 2 ? '#' + near[0] + ' and #' + near[1] : '#' + near[0] + ' to #' + near[near.length - 1])
+    + ', close to the end of this log: if the records after ' + (near.length === 1 ? 'it' : 'them') + ' are an older log\'s as well, the log does not end where this says. ';
+  $('lastNote').textContent = (cut ? 'This copy is damaged or cut short: these may NOT be the last records the gauge holds. ' : '') + mind + close + note + ' "–" means no reading.'
     + (m.extra ? ' Records marked "from the chip image" are not in the log the gauge printed; they were read from the chip image.' : '');
 }
 

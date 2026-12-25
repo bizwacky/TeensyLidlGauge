@@ -578,7 +578,7 @@ class Row:
         self.seq = _int(self.cells.get("seq"))
         self.session = _int(self.cells.get("session"))
         self.time = self.cells.get("time") or ""
-        m = re.match(r"^\s*(\d{1,2}):(\d\d):(\d\d)\s*$", self.time)     # (9:05:00 too: a spreadsheet's way)
+        m = re.match(r"^\s*([0-9]{1,2}):([0-9][0-9]):([0-9][0-9])\s*$", self.time)   # (9:05:00 too: a spreadsheet's way)
         if m and not (int(m.group(1)) < 24 and int(m.group(2)) < 60 and int(m.group(3)) < 60):
             m = None
         self.secs = int(m.group(1)) * 3600 + int(m.group(2)) * 60 + int(m.group(3)) if m else None
