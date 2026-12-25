@@ -514,7 +514,7 @@ table.kv tr:nth-child(even) td { background: none; }
    ===================================================================================== */
 
 const APP_NAME = 'blackbox-web';
-const APP_VERSION = '1.7.0';
+const APP_VERSION = '1.8.0';
 
 // ---- 1. the rules of the wire ----------------------------------------------------------
 
@@ -2205,6 +2205,10 @@ function judge(m) {
       v.level = 'warn';
       v.label = 'EMPTY LOG';
       v.lines.push('The gauge says its log is empty: nothing has been recorded.');
+    } else if (formatFailed(m.info)) {
+      v.label = 'FORMAT FAILED';
+      v.lines.push('The gauge answers, but a format of its memory chip (FRAM) did not complete, and it leaves the chip alone until it is switched off and on again. '
+        + 'So there is no log in this capture. Switch the gauge off and on, then format again from a serial console (X, then Y).');
     } else if (chipLeftAlone(m.info)) {
       v.label = 'CHIP NOT READ';
       v.lines.push('The gauge answers, but it could not read its memory chip (FRAM) when it was switched on, and has left the chip as it is. '
@@ -2367,6 +2371,13 @@ function judge(m) {
 // the next power-up - which is not what "no memory chip" would tell the reader.
 function chipLeftAlone(info) {
   return !!info && info.present === '1' && info.mounted === '0';
+}
+
+// ... because a format did not complete (standdown=format). Then the chip HAS been written to - part old, part
+// new - and "nothing on it was changed" would be wrong. (standdown=read, or firmware that does not say: a read
+// failed at power-up.)
+function formatFailed(info) {
+  return chipLeftAlone(info) && info.standdown === 'format';
 }
 
 // The log as a .csv file. For a verified dump these are the very bytes the checksum covers - plus, where the chip
@@ -2780,7 +2791,8 @@ async function connect(given) {
     app.noFram = who.proto === 'old' ? !!who.noFram : (who.info.present === '0' || who.info.mounted === '0');
     setState('connected');
     gaugeFacts(who);
-    say(who.proto !== 'old' && chipLeftAlone(who.info) ? 'Connected, but the gauge could not read its memory chip when it was switched on. Switch it off and on, then connect again.'
+    say(who.proto !== 'old' && formatFailed(who.info) ? 'Connected, but a format of the gauge\'s memory chip did not complete. Switch it off and on, then format again from a serial console (X, then Y).'
+      : who.proto !== 'old' && chipLeftAlone(who.info) ? 'Connected, but the gauge could not read its memory chip when it was switched on. Switch it off and on, then connect again.'
       : app.noFram ? 'Connected, but the gauge reports no memory chip.' : 'Connected. Press "Grab the log".');
   } catch (e) {
     if (e instanceof GaugeGone) return;    // linkLost() has already said so
@@ -2886,7 +2898,7 @@ async function oneDump(link, p, key, list, opening, reading, count) {
 // Current firmware: the log as CSV ('l'), then the whole chip ('r'), each checked and asked for again if it fails.
 async function grabChecked(link, cap) {
   const p = cap.parser, info = p.infos[0];
-  if (info.present === '0' || info.mounted === '0') { cap.result = chipLeftAlone(info) ? 'chip-unread' : 'no-fram'; return; }
+  if (info.present === '0' || info.mounted === '0') { cap.result = formatFailed(info) ? 'format-failed' : chipLeftAlone(info) ? 'chip-unread' : 'no-fram'; return; }
 
   let ok = false;
   for (let n = 1; n <= TRIES && !ok; n++) {
@@ -2984,6 +2996,7 @@ async function finishGrab(cap, link) {
   else if (cap.result === 'silent') { say('The gauge stopped answering.'); advise('silent'); }
   else if (cap.result === 'no-fram') say('The gauge reports no memory chip: there is no log to read.');
   else if (cap.result === 'chip-unread') say('The gauge could not read its memory chip when it was switched on. Switch it off and on, then connect again.');
+  else if (cap.result === 'format-failed') say('A format of the gauge\'s memory chip did not complete. Switch it off and on, then format again from a serial console (X, then Y).');
   else if (!v) say('Something went wrong reading the log.');
   else if (v.level === 'good') say('Done: the log is read and verified. Save it below.');
   else if (v.level === 'warn') say('Done, with a warning. Read the note below, then save.');
@@ -3304,7 +3317,11 @@ function gaugeFacts(who) {
       : ' It can send its log, but without a checksum, so the copy cannot be proven complete. This firmware cannot send a chip image.'));
   } else {
     const f = who.info;
-    if (chipLeftAlone(f)) {
+    if (formatFailed(f)) {
+      box.className = 'note bad';
+      kids.push(h('p', null, h('b', null, 'Gauge found, but a format of its memory chip (FRAM) did not complete.'),
+        ' It leaves the chip alone, and records nothing, until it is switched off and on again. Do that, then format again from a serial console (X, then Y).'));
+    } else if (chipLeftAlone(f)) {
       box.className = 'note bad';
       kids.push(h('p', null, h('b', null, 'Gauge found, but it could not read its memory chip (FRAM) when it was switched on.'),
         ' It has left the chip as it is: nothing on it was changed, and nothing is recorded until the gauge is switched off and on again. Do that, then connect again.'));

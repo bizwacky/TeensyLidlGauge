@@ -806,7 +806,7 @@ appear between blocks at any time. Payload lines end in a bare LF.
 ```
 i   ->  #BBX INFO proto=1 layout=5 recsize=44 capacity=2210 chip=131072 present=1 mounted=1
         records=61 nextseq=62 nextidx=61 session=3 logging=0 rtc=09:05:32 uptime=3
-        held=0 offrec=0 offmax=300                                                  (one line)
+        held=0 offrec=0 offmax=300 standdown=no                                     (one line)
 
 l   ->  log: scanning ring (send 'q' to abort)...
         log: 61 readable records, oldest first:
@@ -834,10 +834,12 @@ r   ->  raw: the whole chip as hex, 4096 lines (send 'q' to abort)
   nothing is recorded, whatever alarm is up, until the engine turns or the
   gauge is powered up again. Firmware from before the limit sends none of
   the three; a program must not expect them. `present=0`: no chip answers.
-  `present=1 mounted=0`: the chip answers, and the gauge has left it alone
-  since power-up because it could not be read then, or because a format did
-  not complete - there is nothing to dump, nothing on the chip was changed,
-  and it is back after the next power-up (both tools say so). Firmware older than this format answers `i` with its help text
+  `present=1 mounted=0`: the chip answers, and the gauge leaves it alone
+  until the next power-up; there is nothing to dump. `standdown` says why:
+  `read` - it could not be read at power-up, and nothing on it was changed;
+  `format` - a format did not complete, and the chip is part old, part new
+  (format again after the next power-up); `no` otherwise. Both tools say
+  which. Firmware from before this sends no `standdown`. Firmware older than this format answers `i` with its help text
   (`FRAM console: ...`).
 * `status` is `ok`, `aborted` (a key was pressed), `read-error` (the chip
   did not answer, or a record no longer read as it had a moment before

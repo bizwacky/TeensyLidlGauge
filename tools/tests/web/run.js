@@ -908,6 +908,28 @@ test('a chip the gauge could not read at power-up (present=1 / mounted=0): said 
   await rules(s);
 });
 
+test('a format that did not complete (standdown=format): not passed off as a chip on which nothing was changed', async () => {
+  const info = '#BBX INFO proto=1 layout=5 recsize=44 capacity=2210 chip=131072 present=1 mounted=0 records=0 nextseq=1 nextidx=0 session=1 logging=0 rtc=unset uptime=7 held=0 offrec=0 offmax=300 standdown=format\n';
+  const why = 'FRAM: not available - the format could not be completed (writes did not read back). Switch the gauge off and on, then try again\r\n';
+  const s = await session(new ScriptedGauge({ answers: { i: info, l: why, r: why } }), { fake: {} });
+  await connect(s);
+  const st = await state(s.page);
+  has(st.facts, 'a format of its memory chip (FRAM) did not complete', 'what the page says');
+  has(st.facts, 'format again from a serial console (X, then Y)', 'and what to do');
+  lacks(st.facts, 'nothing on it was changed', 'not said to be untouched');
+  lacks(st.facts, 'no working memory chip', 'not called a missing chip');
+  has(st.status, 'format of the gauge\'s memory chip did not complete', 'status');
+  eq(await s.page.isDisabled('#btnGrab'), true, 'Grab is disabled');
+  eq(s.gauge.keys, 'i', 'keys sent');
+  const r = await openFile(s, 'format.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + info.replace('\n', '\r\n') + why, 'latin1'));
+  eq(r.label, 'FORMAT FAILED', 'an opened capture: the label');
+  lacks(r.verdict, 'nothing on the chip was changed', 'an opened capture: not said to be untouched');
+  // standdown=read is the read that failed at power-up, as is a status line that does not say
+  const read = await openFile(s, 'read.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + info.replace('standdown=format', 'standdown=read').replace('\n', '\r\n') + why, 'latin1'));
+  eq(read.label, 'CHIP NOT READ', 'standdown=read: the label');
+  await rules(s);
+});
+
 test('old firmware with no FRAM ("FRAM: not available"): reported, nothing grabbed', async () => {
   const s = await session(new ScriptedGauge({ answers: { i: 'FRAM: not available\r\n' } }), { fake: {} });
   await connect(s);

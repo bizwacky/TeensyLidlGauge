@@ -2512,7 +2512,7 @@ class PowerUp(SimCase):
         clean = bench.sim(*self.ASK, image=chip)[0]
         self.assertIn(b"1 impact capture(s) on the chip", clean)
         self.assertIn(b"Fuel calc restored from FRAM", clean)
-        self.assertEqual(info(clean)["mounted"], "1")
+        self.assertEqual((info(clean)["mounted"], info(clean)["standdown"]), ("1", "no"))
         transfers, reads = self.at_power_up(chip)
         self.assertGreater(transfers, 60)       # the probe, the header, two pointers, 16 capture headers, 2 + 16 slots
         for k in range(transfers):
@@ -2566,6 +2566,7 @@ class PowerUp(SimCase):
                              image=chip, save=after, boot_fail=fail)[0]
             now = info(said)
             self.assertEqual((now["present"], now["mounted"], now["logging"]), ("1", "0", "0"), fail)
+            self.assertEqual(now["standdown"], "read", fail)    # (the status line's word for it)
             self.assertIn(b"FRAM: WARNING " + why + b". No black box and no fuel memory until the gauge is switched off "
                           b"and on again", said)
             self.assertEqual(said.count(b"FRAM: not available - " + why + b". Switch the gauge off and on, then try again"),
@@ -2587,7 +2588,7 @@ class PowerUp(SimCase):
             self.assertEqual(info(bench.sim("key:i", "pump:300", image=chip, boot_fail=fail)[0]), want, fail)
         said = bench.sim("key:i", "pump:300", "key:l", "pump:300", image=chip, boot_fail="0:3")[0]
         self.assertIn(b"FRAM: no response at 0x50 - persistence and black box disabled", said)
-        self.assertEqual((info(said)["present"], info(said)["mounted"]), ("0", "0"))
+        self.assertEqual((info(said)["present"], info(said)["mounted"], info(said)["standdown"]), ("0", "0", "no"))
         self.assertIn(b"FRAM: not available\r\n", said)             # (no chip: nothing to add to that)
 
     def test_a_virgin_chip_is_formatted_whatever_fails_once(self):
@@ -2611,7 +2612,7 @@ class PowerUp(SimCase):
         self.assertIn(b"FRAM: formatting", again)
         self.assertNotIn(b"FRAM: formatted", again)
         self.assertIn(b"FRAM: WARNING the format could not be completed (writes did not read back)", again)
-        self.assertEqual(info(again)["mounted"], "0")
+        self.assertEqual((info(again)["mounted"], info(again)["standdown"]), ("0", "format"))
         self.assertEqual(read(other), blank)
 
     def test_a_format_is_read_back(self):
@@ -2635,7 +2636,7 @@ class PowerUp(SimCase):
         self.assertIn(b"FRAM: WARNING " + why, said)
         self.assertIn(b"FRAM: FORMAT FAILED - after the next power-up, send X then Y again", said)
         self.assertNotIn(b"format complete", said)
-        self.assertEqual((info(said)["present"], info(said)["mounted"]), ("1", "0"))
+        self.assertEqual((info(said)["present"], info(said)["mounted"], info(said)["standdown"]), ("1", "0", "format"))
         self.assertIn(b"FRAM: not available - " + why, said)
         later = self.path("later.bin")
         bench.sim(*(fmt + ["failwrites:3"] + tail + ["imu:0.3,-0.1", "alarm:20", "hit:12.3", "drive:8"]), image=chip, save=later)
@@ -2904,6 +2905,12 @@ class Grab(SimCase):
         gauge = bench.SimGauge(["--image", car, "--boot-fail", "0:3", "serve"])
         out, err = self.grab(gauge, expect=1)
         self.assertIn("FRAM is not available - there is no log to read", err)
+        # a format that did not complete is another matter: that chip has been written to
+        gauge = bench.SimGauge(["--image", car, "key:X", "pump:300", "key:Y", "failwrites:3", "pump:500", "serve"])
+        out, err = self.grab(gauge, expect=1)
+        self.assertIn("a format of the gauge's memory chip (FRAM) did not complete", err)
+        self.assertIn("then format again (X, then Y, on its console)", err)
+        self.assertNotIn("nothing on it was changed", err)
 
     def test_previous_firmware_without_a_chip(self):
         gauge = bench.FakeGauge({b"i": b"FRAM: not available\r\n", b"l": b"FRAM: not available\r\n"})

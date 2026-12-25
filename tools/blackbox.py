@@ -2469,6 +2469,11 @@ def converse(gauge, args, say):
             info.get("rtc")))
         if info.get("present") == "1" and info.get("mounted") == "0":
             # (a read failed at power-up, or a format did not complete: the gauge leaves such a chip alone)
+            if info.get("standdown") == "format":
+                raise Problem("a format of the gauge's memory chip (FRAM) did not complete - writes did not read back - "
+                              "and the gauge leaves the chip alone until it is switched off and on again: there is no "
+                              "log to read now. Switch the gauge off and on, then format again (X, then Y, on its "
+                              "console)")
             raise Problem("the gauge could not read its memory chip (FRAM) when it was switched on, and has left the chip "
                           "as it is: nothing on it was changed. Switch the gauge off and on, then grab again")
         if info.get("present") != "1" or info.get("mounted") != "1":

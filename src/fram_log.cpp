@@ -216,6 +216,9 @@ static const uint32_t LOG_CAPACITY = (FRAM_ADDR_EVENTS - FRAM_ADDR_LOG) / sizeof
 
 static bool     s_mounted;             // header verified, safe to write
 static const char* s_notMountedWhy;    // the chip answers and is left alone until the next power-up: why
+static const char* s_standDown = "no"; // ...and the status line's word for it: "read" (a read failed
+                                       // at power-up: nothing on the chip was changed) or "format" (a
+                                       // format did not complete: the chip is part old, part new)
 static uint32_t s_logSeq  = 1;         // seq for the NEXT log record
 static uint32_t s_logIdx;              // ring index for the NEXT log record
 static uint8_t  s_session = 1;         // this boot's run number
@@ -598,10 +601,11 @@ static bool formatChip(uint32_t formatCount)
 // The chip is there and is not to be used until the next power-up: nothing
 // reads it, nothing writes it, and the console says why. The gauge runs as
 // it does with no chip - fuel seeds from the sender, no black box.
-static void standDown(const char* why)
+static void standDown(const char* why, const char* word)
     {
     s_mounted              = false;
     s_notMountedWhy        = why;
+    s_standDown            = word;
     g_data.fram.mounted    = false;
     g_data.fram.logRecords = 0;
     g_data.fram.logging    = false;
@@ -626,7 +630,7 @@ void framLogInit()
         // (A failed read used to count as "no valid header", and that as a
         // virgin chip: one glitch on the bus at power-up formatted it - on
         // the very power-up meant to read the black box out.)
-        standDown("the chip could not be read at power-up and is left as it is");
+        standDown("the chip could not be read at power-up and is left as it is", "read");
         return;
         }
     const bool headerOk = header == FRAM_READ_GOOD
@@ -640,7 +644,7 @@ void framLogInit()
         // Virgin chip, or a layout change made the old contents unreadable.
         if (!formatChip(1))
             {
-            standDown("the format could not be completed (writes did not read back)");
+            standDown("the format could not be completed (writes did not read back)", "format");
             return;
             }
         Serial.printf("FRAM: formatted - log holds %lu records (%lu min at 1 rec/%lus)\n",
@@ -663,7 +667,7 @@ void framLogInit()
                 // now. Going by the other one alone puts the head one record
                 // back whenever this was the newer: the last record written
                 // is then missing from a dump, and the next write lands on it.
-                standDown("the log pointer could not be read at power-up; the chip is left as it is");
+                standDown("the log pointer could not be read at power-up; the chip is left as it is", "read");
                 return;
                 }
             if (got != FRAM_READ_GOOD) continue; // damaged: power went as it was written - the other slot stands
@@ -687,7 +691,7 @@ void framLogInit()
             Serial.println("FRAM: WARNING both log pointers corrupt - restarting log");
             if (!formatChip(h.formatCount + 1))
                 {
-                standDown("the format could not be completed (writes did not read back)");
+                standDown("the format could not be completed (writes did not read back)", "format");
                 return;
                 }
             }
@@ -1159,13 +1163,14 @@ static void printInfo()
         strcpy(clock, "unset");
     Serial.printf("#BBX INFO proto=%u layout=%u recsize=%u capacity=%lu chip=%lu present=%u mounted=%u "
                   "records=%lu nextseq=%lu nextidx=%lu session=%u logging=%u rtc=%s uptime=%lu "
-                  "held=%u offrec=%lu offmax=%lu\n",
+                  "held=%u offrec=%lu offmax=%lu standdown=%s\n",
                   CONSOLE_PROTO, FRAM_LAYOUT_VERSION, (unsigned)sizeof(LogRecord),
                   (unsigned long)LOG_CAPACITY, (unsigned long)FRAM_SIZE_BYTES,
                   fr.present, s_mounted,
                   (unsigned long)fr.logRecords, (unsigned long)s_logSeq, (unsigned long)s_logIdx,
                   s_session, fr.logging, clock, (unsigned long)(millis() / 1000),
-                  fr.logHeld, (unsigned long)fr.logEngineOffS, (unsigned long)LOG_ENGINE_OFF_MAX_S);
+                  fr.logHeld, (unsigned long)fr.logEngineOffS, (unsigned long)LOG_ENGINE_OFF_MAX_S,
+                  s_standDown);
     }
 
 static void printHelp()
@@ -1247,7 +1252,7 @@ static void consoleKey(char c)
                     {
                     // Half a format is not a chip to go on writing to: what
                     // the gauge now believes and what the chip holds differ.
-                    standDown("the format could not be completed (writes did not read back)");
+                    standDown("the format could not be completed (writes did not read back)", "format");
                     Serial.println("FRAM: FORMAT FAILED - after the next power-up, send X then Y again");
                     }
                 }
