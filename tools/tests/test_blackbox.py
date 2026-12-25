@@ -1535,8 +1535,8 @@ class Reading(SimCase):
                          [(8, 1, "13:00:08"), (9, 2, "13:30:01"), (10, 1, "14:00:10"), (11, 2, "13:30:03")])
         self.assertEqual([r.seq for r in blackbox.strays_among(rows)], [10])
         out, _ = self.tool("show", two)
-        self.assertIn("15 records, #1 to #16, in 2 session(s) - and 1 more that cannot belong to it", out)
-        self.assertIn("NOTE: record #10 (session 1, 14:00:10) cannot have been written where it stands: #9 before "
+        self.assertIn("15 records, #1 to #16, in 2 session(s) - and 1 more that does not fit in it", out)
+        self.assertIn("NOTE: record #10 (session 1, 14:00:10) does not fit where it stands: #9 before "
                       "it and #11 after it are from one power-up (session 2, 13:30:01 and 13:30:03), and it does "
                       "not come between them.", out)
         self.assertNotIn("NOTE: record #9", out)
@@ -1556,11 +1556,12 @@ class Reading(SimCase):
                 (11, 3, "15:00:01"), (12, 3, "15:00:02")]
         self.assertEqual(report(edge), [(10, 9, 11, "fit")])
         out, _ = self.tool("show", self.write("edge.csv", self.csv_log([r + (0, "") for r in edge]).encode()))
-        self.assertIn("5 records, #7 to #12, in 3 session(s) - and 1 more that cannot belong to it (see the NOTE)", out)
-        self.assertIn("NOTE: record #10 (session 1, 14:00:10) cannot have been written where it stands: from one "
-                      "record to the next a session number stays or goes up by one, within one power-up the clock "
+        self.assertIn("5 records, #7 to #12, in 3 session(s) - and 1 more that does not fit in it (see the NOTE)", out)
+        self.assertIn("NOTE: record #10 (session 1, 14:00:10) does not fit where it stands: from one "
+                      "record to the next a session number stays or goes up by one (by two where a power-up "
+                      "left no record), within one power-up the clock "
                       "is set or it is not, and the gauge writes one record a second at most. By that it does not "
-                      "fit between #9 (session 2, 13:30:01) and #11 (session 3, 15:00:01), which fit together "
+                      "go between #9 (session 2, 13:30:01) and #11 (session 3, 15:00:01), which fit together "
                       "without it. It is most likely an older log's record of the same number, still in its slot "
                       "because the write of the real #10 failed. It is left out of what follows. Its row:", out)
         # With no clock nothing tells the good record from the old one: the tool says so, and names both.
@@ -1573,7 +1574,7 @@ class Reading(SimCase):
                       "(session 1) and #11 (session 2), and the log does not show which of them is out of place. "
                       "At least one is most likely an older log's record of the same number, still in its slot "
                       "because a write failed. They are left out of what follows. Their rows:", out)
-        self.assertNotIn("cannot have been written", out)
+        self.assertNotIn("does not fit", out)
 
     def test_the_engine_computer_comes_back(self):
         # The computer drops off the bus with the engine turning and is back ten seconds later, engine
@@ -1748,7 +1749,7 @@ class Reading(SimCase):
         out, _ = self.tool("show", night)
         self.assertRegex(out, r"\d+ records, #1 to #\d+, in 1 session\(s\)\n")
         self.assertRegex(out, r"Session 1: \d+ records, #1 to #\d+, 23:00:01 to 12:00:\d\d \(13 h 00 min\)")
-        self.assertNotIn("cannot have been written", out)
+        self.assertNotIn("does not fit", out)
 
     def test_a_record_left_in_place_by_a_failed_write_is_named(self):
         # After a format every log starts again at slot 0 with #1. The write of #6 fails
@@ -1759,9 +1760,9 @@ class Reading(SimCase):
         self.assertEqual([r.seq for r in img.history], list(range(1, 11)))
         self.assertEqual([r.secs // 3600 for r in img.history], [16] * 5 + [10] + [16] * 4)
         out, _ = self.tool("show", new)
-        self.assertIn("9 records, #1 to #10, in 1 session(s) - and 1 more that cannot belong to it "
+        self.assertIn("9 records, #1 to #10, in 1 session(s) - and 1 more that does not fit in it "
                       "(see the NOTE)", out)
-        self.assertIn("NOTE: record #6 (session 1, 10:00:06) cannot have been written where it stands: #5 "
+        self.assertIn("NOTE: record #6 (session 1, 10:00:06) does not fit where it stands: #5 "
                       "before it and #7 after it are from one power-up (session 1, 16:00:05 and 16:00:07)", out)
         self.assertIn("\n  " + img.history[5].csv() + "\n", out)
         self.assertIn("Session 1: 9 records, #1 to #10, 16:00:01 to 16:00:10 (9 s)", out)
@@ -1773,7 +1774,7 @@ class Reading(SimCase):
         capture = self.dump(new)
         self.assertEqual(firmware_csv(capture), img.csv())
         out, _ = self.tool("show", self.write("new.txt", capture))
-        self.assertIn("NOTE: record #6 (session 1, 10:00:06) cannot have been written where it stands", out)
+        self.assertIn("NOTE: record #6 (session 1, 10:00:06) does not fit where it stands", out)
         # healthy logs have none: two outings, a full ring, no clock, a night
         for steps in (None, ["clock:09:00:00", "alarm:3300"], ["clock:unset", "drive:60", "alarm:10"],
                       ["clock:23:59:50", "alarm:30"]):
@@ -1799,7 +1800,7 @@ class Reading(SimCase):
                       "and #14 (session 1, 10:00:22) do not all fit where they stand, between #10 (session 1, "
                       "10:00:19) and #15 (session 1, 10:00:27), and the log does not show which of them is out "
                       "of place.", out)
-        self.assertNotIn("cannot have been written", out)
+        self.assertNotIn("does not fit", out)
 
         # the same in small. What a record is named with are the nearest records that are not strays.
         def strays(*times):
@@ -1896,7 +1897,8 @@ class Reading(SimCase):
         text = self.csv_log([(seq, session, when, rpm, "") for seq, session, when in recs])
         return self.tool("show", self.write(name, text.encode()))[0]
 
-    RULES = ("from one record to the next a session number stays or goes up by one, within one power-up the "
+    RULES = ("from one record to the next a session number stays or goes up by one (by two where a power-up "
+             "left no record), within one power-up the "
              "clock is set or it is not, and the gauge writes one record a second at most")
     OLD = "It is most likely an older log's record of the same number, still in its slot because the write of "
 
@@ -1910,8 +1912,8 @@ class Reading(SimCase):
         self.assertEqual([(rows[k].seq, a, c, kind) for k, a, c, kind in blackbox.stray_report(rows)],
                          [(7, 5, None, "after")])
         out = self.show_of("last.csv", recs)
-        self.assertIn("6 records, #1 to #6, in 1 session(s) - and 1 more that cannot belong to it (see the NOTE)", out)
-        self.assertIn("NOTE: record #7 (session 77, 02:17:04) cannot have been written after #6 (session 78, "
+        self.assertIn("6 records, #1 to #6, in 1 session(s) - and 1 more that does not fit in it (see the NOTE)", out)
+        self.assertIn("NOTE: record #7 (session 77, 02:17:04) does not fit after #6 (session 78, "
                       "16:54:36), the record before it, where the log ends: " + self.RULES + ". " + self.OLD +
                       "the real #7 failed. It is left out of what follows. Its row:", out)
         lines = out.split("\n")
@@ -1922,12 +1924,17 @@ class Reading(SimCase):
         # the same with the old record's clock not set, where this log's is
         self.assertEqual(self.named(self.log_of(*(recs[:6] + [(7, 78, "")]))), [(7, "after")])
         # ... with three of them (the bus gone for three seconds), which keep step with one another
-        three = recs[:4] + [(5, 9, "02:17:04"), (6, 9, "02:17:05"), (7, 9, "02:17:07")]
-        self.assertEqual(self.named(self.log_of(*three)), [(5, "after"), (6, "after"), (7, "after")])
+        three = recs[:6] + [(7, 9, "02:17:04"), (8, 9, "02:17:05"), (9, 9, "02:17:07")]
+        self.assertEqual(self.named(self.log_of(*three)), [(7, "after"), (8, "after"), (9, "after")])
+        # (after four records only, the four could as well be the old ones: nothing is left out, and the
+        # two that cannot both be this log's are named)
+        short = self.log_of(*(recs[:4] + [(5, 9, "02:17:04"), (6, 9, "02:17:05"), (7, 9, "02:17:07")]))
+        self.assertEqual(self.named(short), [])
+        self.assertEqual([(short[i].seq, short[j].seq) for i, j in blackbox.standing_faults(short)], [(4, 5)])
         # ... and where the log begins
-        first = [(1, 9, "02:17:04")] + [(n, 3, "16:54:%02d" % (30 + n)) for n in range(2, 6)]
+        first = [(1, 9, "02:17:04")] + [(n, 3, "16:54:%02d" % (30 + n)) for n in range(2, 7)]
         self.assertEqual(self.named(self.log_of(*first)), [(1, "before")])
-        self.assertIn("NOTE: record #1 (session 9, 02:17:04) cannot have been written before #2 (session 3, "
+        self.assertIn("NOTE: record #1 (session 9, 02:17:04) does not fit before #2 (session 3, "
                       "16:54:32), the record after it, where the log begins: " + self.RULES + ".",
                       self.show_of("first.csv", first))
         # An old record that carries this power-up's number, or the next one, and a later time of day
@@ -1945,20 +1952,25 @@ class Reading(SimCase):
         # pointer): 5, then 7 two records on, is no proof against either of them - the 2 between is.
         lost = day + [(5, 2, "11:11:11")] + [(n, 7, when) for n, _ses, when in eve]
         self.assertEqual(self.named(self.log_of(*lost)), [(5, "fit")])
-        self.assertIn("NOTE: record #5 (session 2, 11:11:11) cannot have been written where it stands: " + self.RULES
-                      + ". By that it does not fit between #4 (session 5, 08:00:05) and #6 (session 7, 09:30:00), "
+        self.assertIn("NOTE: record #5 (session 2, 11:11:11) does not fit where it stands: " + self.RULES
+                      + ". By that it does not go between #4 (session 5, 08:00:05) and #6 (session 7, 09:30:00), "
                       "which fit together without it. " + self.OLD + "the real #5 failed.", self.show_of("lost.csv", lost))
         # ... but 5, then 8 right after it, cannot be: one of the two is not this log's - and it is not
         # the one that keeps step with the three records before it
-        self.assertEqual(self.named(self.log_of(*(day + [(5, 8, "08:00:07"), (6, 8, "08:00:08")]))),
+        longer = [(0, 5, "08:00:00")] + day
+        self.assertEqual(self.named(self.log_of(*(longer + [(5, 9, "08:00:07"), (6, 9, "08:00:08")]))),
                          [(5, "after"), (6, "after")])
+        # (8 two records after 5 can be - with a power-up that left no record. The second goes with
+        # the first, and is not called out of place by itself.)
+        self.assertEqual(self.named(self.log_of(*(longer + [(5, 8, "08:00:07"), (6, 8, "08:00:08")]))),
+                         [(5, "after"), (6, "maybe")])
         # Two old records with a clock, in a log that has none - the gauge was flashed on the bench (which
         # sets its clock) and has no clock battery in the car. Within one power-up the clock is set or it
         # is not: a session number that fits does not save them.
         bare = [(n, 5, "") for n in range(1, 5)] + [(5, 5, "11:11:11"), (6, 5, "11:11:12")] + \
                [(n, 5, "") for n in range(7, 11)]
         self.assertEqual(self.named(self.log_of(*bare)), [(5, "between"), (6, "between")])
-        self.assertIn("NOTE: record #5 (session 5, 11:11:11) cannot have been written where it stands: #4 before it "
+        self.assertIn("NOTE: record #5 (session 5, 11:11:11) does not fit where it stands: #4 before it "
                       "and #7 after it are from one power-up (session 5 and the clock not set), and it does not come "
                       "between them.", self.show_of("bare.csv", bare))
         # ... and where one power-up ends: counting records would throw out the good #24 (one against
@@ -1980,8 +1992,8 @@ class Reading(SimCase):
                  (5, 5, "08:00:06"), (6, 5, "08:00:08"), (7, 5, "08:00:09")]
         self.assertEqual(self.named(self.log_of(*night)), [(3, "between")])
         out = self.show_of("night.csv", night)
-        self.assertIn("6 records, #1 to #7, in 1 session(s) - and 1 more that cannot belong to it (see the NOTE)", out)
-        self.assertIn("NOTE: record #3 (session 9, 11:11:11) cannot have been written where it stands: #2 before it "
+        self.assertIn("6 records, #1 to #7, in 1 session(s) - and 1 more that does not fit in it (see the NOTE)", out)
+        self.assertIn("NOTE: record #3 (session 9, 11:11:11) does not fit where it stands: #2 before it "
                       "and #4 after it are from one power-up (session 5, 08:00:02 and 08:00:05), and it does not "
                       "come between them.", out)
         # A gauge left powered for more than a day, and two records written by themselves in that time
@@ -2030,11 +2042,150 @@ class Reading(SimCase):
     def test_a_log_of_a_handful_has_nothing_to_hold_a_record_against(self):
         # Three records, the first with a session number the second cannot follow. Either the first is
         # an old one or the other two are: both are one stretch, neither is more than the other needs.
-        # What the test pointed at is named, and not for certain.
+        # Nothing is left out - there would be nothing left to show - and the two that cannot both be
+        # this log's are named as that.
         rows = self.log_of((1, 5, ""), (2, 9, ""), (3, 9, ""))
-        self.assertEqual(self.named(rows), [(1, "maybe"), (2, "maybe")])
-        # two records: naming them would leave nothing to show
-        self.assertEqual(self.named(self.log_of((1, 5, ""), (2, 9, ""))), [])
+        self.assertEqual(self.named(rows), [])
+        self.assertEqual(blackbox.standing_faults(rows), [(0, 1)])
+        # two records: the same
+        two = [(1, 5, ""), (2, 9, "")]
+        self.assertEqual(self.named(self.log_of(*two)), [])
+        self.assertEqual(blackbox.standing_faults(self.log_of(*two)), [(0, 1)])
+        out = self.show_of("two.csv", two)
+        self.assertIn("2 records, #1 to #2, in 2 session(s)", out.split("\n"))
+        self.assertIn("NOTE: records #1 (session 5) and #2 (session 9) cannot both be this log's as they stand: "
+                      + self.RULES + ". The log does not show which of them is out of place - most likely one is "
+                      "an older log's record of the same number, still in its slot because a write failed, and so "
+                      "may others near it be. Both are kept in what follows: read it with that in mind.",
+                      out.split("\n"))
+        self.assertIn("Mind the NOTE about #1 and #2, close to the end of this log: if the records after them are "
+                      "an older log's as well, the log does not end where this says.", out.split("\n"))
+        # a healthy log has no such pair
+        self.assertEqual(blackbox.standing_faults(self.log_of((1, 5, ""), (2, 5, ""), (3, 6, ""))), [])
+
+    def test_four_writes_that_fail_in_a_row_leave_the_good_records_alone(self):
+        # One outage of the bus can cost four records in a row and no more (the eighth failed transfer
+        # in a row gives the chip up, and a record is two transfers). The old log's #14 to #17, two good
+        # records, then the next power-up, whose session number the old four carry: with it they make
+        # pairs that point at the good #18 and #19. But those keep step with #13.
+        recs = ([(n, 1, "14:20:%02d" % n) for n in range(8, 14)]
+                + [(14, 2, "11:00:01"), (15, 2, "11:00:03"), (16, 2, "11:00:05"), (17, 2, "11:00:07")]
+                + [(18, 1, "14:20:18"), (19, 1, "14:20:19")]
+                + [(n, 2, "15:00:%02d" % (2 * (n - 20) + 1)) for n in range(20, 26)])
+        self.assertEqual(self.named(self.log_of(*recs)),
+                         [(14, "between"), (15, "between"), (16, "between"), (17, "between")])
+        out = self.show_of("four.csv", recs).split("\n")
+        self.assertIn("14 records, #8 to #25, in 2 session(s) - and 4 more that do not fit in it (see the NOTE)", out)
+        # what is said is the likeliest reading, and says so
+        self.assertIn("(Which record is the old one is the likeliest reading, not a proven one: it is the other way "
+                      "round if five or more writes failed in a row there, or if writes failed in two places a few "
+                      "records apart.)", out)
+        # the same four where a power-up ends and the log goes on in the next one
+        mid = ([(n, 1, "") for n in range(1, 9)] + [(n, 2, "") for n in range(9, 13)]
+               + [(n, 1, "") for n in range(13, 20)])
+        self.assertEqual(self.named(self.log_of(*mid)), [(n, "between") for n in range(9, 13)])
+
+    def test_a_log_that_ends_in_old_records(self):
+        # The last four writes fail. Nothing follows to hold the old records against, but a session
+        # number does not go from 1 to 13 between two records.
+        recs = [(n, 1, "14:20:%02d" % n) for n in range(6, 14)] + [
+            (14, 13, "11:00:03"), (15, 13, "11:00:05"), (16, 13, "11:00:07"), (17, 13, "11:00:09")]
+        for count in (1, 3, 4):
+            self.assertEqual(self.named(self.log_of(*recs[:8 + count])), [(14 + n, "after") for n in range(count)])
+        out = self.show_of("tail.csv", recs).split("\n")
+        self.assertIn("8 records, #6 to #13, in 1 session(s) - and 4 more that do not fit in it (see the NOTE)", out)
+        self.assertIn("Mind the NOTE: 4 records after #13, at the end of this log, are left out here. So the log "
+                      "does not end where this says: the gauge wrote, or tried to write, after #13.", out)
+        # Five are more than the rule sees across. Then nothing is left out, and the two records that
+        # cannot both be this log's are named as that - with a word on where the log may end.
+        five = recs + [(18, 13, "11:00:11")]
+        rows = self.log_of(*five)
+        self.assertEqual(self.named(rows), [])
+        self.assertEqual([(rows[i].seq, rows[j].seq) for i, j in blackbox.standing_faults(rows)], [(13, 14)])
+        out = self.show_of("tail5.csv", five).split("\n")
+        self.assertIn("13 records, #6 to #18, in 2 session(s)", out)
+        self.assertTrue(any(line.startswith("NOTE: records #13 (session 1, 14:20:13) and #14 (session 13, 11:00:03) "
+                                            "cannot both be this log's as they stand: ") for line in out), out)
+        self.assertIn("Mind the NOTE about #13 and #14, close to the end of this log: if the records after them "
+                      "are an older log's as well, the log does not end where this says.", out)
+
+    def test_a_power_up_that_left_no_record_uses_up_a_session_number(self):
+        # Power goes between a record and its pointer. The next power-up starts again at that record's
+        # number; its one write fails and the pointer write after it works. So session 4 has no record
+        # anywhere, the slot still holds session 3's #46 - this log's own - and #47 is session 5's: a
+        # session number two up between neighbours, and nothing out of place. The power-up after it
+        # wrote six records, which keep step with one another:
+        recs = [(n, 3, "14:20:%02d" % (n - 30)) for n in range(40, 47)]
+        more = recs + [(n, 5, "08:00:%02d" % (n - 46)) for n in range(47, 53)]
+        self.assertEqual(self.named(self.log_of(*more)), [])
+        self.assertNotIn("NOTE", self.show_of("torn.csv", more))
+        # With one record after it the log cannot show that: an older log's record looks the same, and
+        # is far the likelier. It is named - not for certain.
+        last = recs + [(47, 5, "08:00:01")]
+        self.assertEqual(self.named(self.log_of(*last)), [(47, "maybe")])
+        out = self.show_of("torn1.csv", last)
+        self.assertIn("NOTE: record #47 (session 5, 08:00:01), after #46 (session 3, 14:20:16), where the log ends, "
+                      "may not be this log's - the log does not show it for certain either way.", out)
+        self.assertNotIn("does not fit", out)
+        # three up is no power-up's doing
+        self.assertEqual(self.named(self.log_of(*(recs + [(47, 6, "08:00:01")]))), [(47, "after")])
+
+    def test_a_time_cell_that_is_no_time_proves_nothing(self):
+        # 9:59:59 for 09:59:59, spaces around it (a spreadsheet's doing): read as the time it is
+        rows = self.log_of((1, 3, "9:59:58"), (2, 3, " 9:59:59"), (3, 3, "10:00:01 "), (4, 3, "10:00:02"))
+        self.assertEqual([r.secs for r in rows], [35998, 35999, 36001, 36002])
+        self.assertEqual(self.named(rows), [])
+        # What is neither a time nor empty is not "the clock was not set": nothing is made of it.
+        odd = [(1, 3, "10:00:01"), (2, 3, "10:00:02 AM"), (3, 3, "noon"), (4, 3, "10:00:05"), (5, 3, "25:00:00"),
+               (6, 3, "10:00:08")]
+        rows = self.log_of(*odd)
+        self.assertEqual([(r.secs, r.odd_time) for r in rows], [(36001, False), (None, True), (None, True),
+                                                               (36005, False), (None, True), (36008, False)])
+        self.assertEqual(self.named(rows), [])
+        self.assertEqual(blackbox.standing_faults(rows), [])
+        self.assertNotIn("NOTE", self.show_of("odd.csv", odd))
+        # An empty cell is: and within one power-up the clock is set or it is not.
+        rows = self.log_of((1, 3, "10:00:01"), (2, 3, "10:00:02"), (3, 3, ""), (4, 3, "10:00:05"), (5, 3, "10:00:06"),
+                           (6, 3, "10:00:08"), (7, 3, "10:00:09"))
+        self.assertEqual(self.named(rows), [(3, "between")])
+
+    def test_a_record_with_no_clock_among_holes_in_the_numbering(self):
+        # (a traceback once: the clock of a record that has none was subtracted)
+        recs = [(n, 5, "10:00:%02d" % n) for n in range(1, 6)] + [(6, 9, "19:26:40"), (7, 5, "10:00:07"), (200, 133, ""),
+                                                                 (400, 5, "10:08:27"), (401, 5, "10:08:28"),
+                                                                 (402, 5, "10:08:29"), (403, 5, "10:08:30")]
+        self.assertEqual(self.named(self.log_of(*recs)), [(6, "between"), (7, "maybe"), (200, "maybe")])
+        out = self.show_of("holes.csv", recs)
+        self.assertIn("NOTE: record #200 (session 133), between #5 (session 5, 10:00:05) and #400 (session 5, "
+                      "10:08:27), may not be this log's", out)
+        # the same whatever the time of day
+        night = [(seq, ses, when and "00" + when[2:]) for seq, ses, when in recs]
+        self.assertEqual(self.named(self.log_of(*night)), [(6, "between"), (7, "maybe"), (200, "maybe")])
+
+    def test_an_empty_line_before_a_record_that_is_left_out_still_parts_the_logs(self):
+        recs = ([(n, 7, "10:00:%02d" % n) for n in range(1, 6)] + [(6, 3, "13:53:20")]
+                + [(n, 7, "10:00:%02d" % (n + 20)) for n in range(7, 13)])
+        lines = self.csv_log([(seq, session, when, 0, "") for seq, session, when in recs]).split("\n")
+        text = "\n".join(lines[:6] + [""] + lines[6:])
+        rows = blackbox.load_rows(text)
+        self.assertEqual([r.seq for r in rows if r.brk], [6])
+        self.assertEqual(self.named(rows), [(6, "before")])
+        out = self.tool("show", self.write("parted.csv", text.encode()))[0].split("\n")
+        self.assertIn("11 records, #1 to #12, in 2 session(s) - and 1 more that does not fit in it (see the NOTE)", out)
+        self.assertIn("Session 7: 5 records, #1 to #5, 10:00:01 to 10:00:05 (4 s)", out)
+        self.assertIn("Session 7: 6 records, #7 to #12, 10:00:27 to 10:00:32 (5 s)", out)
+        # the rows given are not touched by it: said twice, it is said the same
+        self.assertEqual(blackbox.summarise(rows), blackbox.summarise(rows))
+        self.assertEqual([r.seq for r in rows if r.brk], [6])
+
+    def test_a_picked_session_is_told_of_what_was_left_out_at_its_edge(self):
+        recs = ([(n, 1, "14:20:%02d" % n) for n in range(1, 15)] + [(15, 13, "11:00:05")]
+                + [(n, 2, "15:00:%02d" % (n - 15)) for n in range(16, 22)])
+        path = self.write("edge2.csv", self.csv_log([(seq, session, when, 0, "") for seq, session, when in recs]).encode())
+        for session, head in ((1, "14 records, #1 to #14, in 1 session(s)"), (2, "6 records, #16 to #21, in 1 session(s)")):
+            out = self.tool("show", path, "--session", str(session))[0]
+            self.assertIn(head + " - and 1 more that does not fit in it (see the NOTE)", out)
+            self.assertIn("NOTE: record #15 (session 13, 11:00:05) does not fit where it stands: ", out)
 
     def test_without_session_numbers_nothing_is_called_out_of_place(self):
         # A file whose session cells cannot be read (or that has no such column) says nothing about
@@ -2064,8 +2215,15 @@ class Reading(SimCase):
         apart = "\n".join(lines[:5] + [""] + lines[5:])
         self.assertEqual([r.seq for r in blackbox.load_rows(apart) if r.brk], [9])
         self.assertEqual(blackbox.stray_report(blackbox.load_rows(apart)), [])
-        # without the empty line it is one log, whose last three records cannot follow the fourth
-        self.assertEqual(self.named(blackbox.load_rows(text)), [(9, "after"), (10, "after"), (11, "after")])
+        # Without the empty line it is one log, whose last three records cannot follow the fourth - or
+        # whose first four cannot come before the fifth: seven records do not show which. Nothing is
+        # left out, and the two are named.
+        rows = blackbox.load_rows(text)
+        self.assertEqual(self.named(rows), [])
+        self.assertEqual([(rows[i].seq, rows[j].seq) for i, j in blackbox.standing_faults(rows)], [(8, 9)])
+        # ... in a longer log the records before it settle it
+        longer = [(n, 7, "08:59:%02d" % (n + 40)) for n in range(1, 5)] + recs
+        self.assertEqual(self.named(self.log_of(*longer)), [(9, "after"), (10, "after"), (11, "after")])
 
     def test_old_logs_are_written_with_an_empty_line_between_them(self):
         a = self.make("a.bin", "clock:08:00:00", "alarm:30")
