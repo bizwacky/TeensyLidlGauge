@@ -357,6 +357,110 @@ class Decoder(SimCase):
         out, _ = self.tool("decode", image)
         self.assertIn("%d records" % len(rows), out)
 
+    def hits(self):
+        """A chip with three impact captures: a hit from below, one from above while the car is braking
+        and turning, and one that the power going cut short."""
+        return self.make("hits.bin", "clock:10:00:00", "imu:0.3,-0.1", "drive:4", "hit:12.3", "drive:8",
+                         "imu:-0.6,0.9", "hit:-30:4", "alarm:8", "hit:55:20", "drive:2")
+
+    def gauge_impacts(self, image):
+        """What the gauge itself prints for e and for E: (the listing's lines, the waveform CSV)."""
+        said = bench.sim("key:e", "pump:600", "key:E", "pump:3000", image=image)[0].decode()
+        said = said.replace("\r\n", "\n").split("\n")
+        first = next(i for i, ln in enumerate(said) if ln.startswith("impact "))
+        count = next(i for i, ln in enumerate(said) if ln.startswith("impacts: ") and "slots used" in ln)
+        head, done = said.index(blackbox.IMPACT_HEADER), said.index("impacts: dump done")
+        self.assertLess(first, count)
+        self.assertLess(count, head)
+        return said[first:count], "".join(ln + "\n" for ln in said[head:done]), said[count]
+
+    def test_impact_captures_come_out_as_the_gauge_prints_them(self):
+        image = self.hits()
+        listing, waves, count = self.gauge_impacts(image)
+        self.assertEqual(count, "impacts: 3 of 8 slots used. 'E' dumps the waveforms as CSV.")
+        img = blackbox.Image(read(image))
+        self.assertEqual([c.id for c in img.captures], [1, 2, 3])
+        self.assertEqual([ln for c in img.captures for ln in c.summary()], listing)
+        self.assertEqual(img.impacts_csv(), waves)
+        # what is in them: two whole captures of 100 blocks of 12 frames, and the one the power cut short
+        self.assertEqual([(c.complete, c.blocks_written) for c in img.captures[:2]], [(True, 100), (True, 100)])
+        self.assertFalse(img.captures[2].complete)
+        self.assertIn("INCOMPLETE (power lost while recording?)", listing[6])
+        self.assertTrue(0 < img.captures[2].blocks_written < 100, listing[6])
+        rows = [ln.split(",") for ln in waves.split("\n") if ln and ln[0].isdigit()]
+        self.assertEqual(len(rows), (200 + img.captures[2].blocks_written) * 12)
+        vert = {cap: [float(r[4]) for r in rows if r[0] == cap] for cap in "123"}
+        self.assertGreater(max(vert["1"]), 12.0)
+        self.assertLess(min(vert["2"]), -25.0)                         # the hit from above: negative g
+        self.assertGreater(max(vert["3"]), 50.0)
+        self.assertIn("0.0", [r[1] for r in rows if r[0] == "1"])       # time zero is the trigger
+        two = [r for r in rows if r[0] == "2"]                         # the second: braking and turning by then,
+        self.assertGreater(float(two[0][2]), 0)                         # still speeding up a second before it,
+        at = next(r for r in two if r[1] == "0.0")
+        self.assertTrue(float(at[2]) < 0 < float(at[3]) and float(at[4]) < -25, at)
+        self.assertEqual((two[0][1], two[-1][1]), ("-1041.7", "3954.2"))   # a second before to four after
+        # the tool's own commands
+        out, _ = self.tool("decode", image, "-o", self.path("d", "log.csv"))
+        self.assertIn("impact captures: 3 of 8 slots used", out)
+        for line in listing:
+            self.assertIn("  " + line, out)
+        self.assertIn("Wrote the waveform(s) of 3 impact capture(s) to " + self.path("d", "log-impacts.csv"), out)
+        self.assertEqual(read(self.path("d", "log-impacts.csv")).decode(), waves)
+        out, _ = self.tool("decode", image, "-o", self.path("d", "log.csv"), "--impacts", self.path("d", "w.csv"))
+        self.assertEqual(read(self.path("d", "w.csv")).decode(), waves)
+        with open(self.path("d", "w.csv"), "w") as f:
+            f.write("something else\n")
+        _out, err = self.tool("decode", image, "-o", self.path("d", "log.csv"), "--impacts", self.path("d", "w.csv"),
+                              expect=1)
+        self.assertIn("is already there and holds something else", err)
+        out, _ = self.tool("show", image)
+        self.assertIn("impact captures: 3 of 8 slots used", out)
+        # a capture file: parse writes the waveforms beside the log and the image, show lists the captures
+        with open(self.path("cap.txt"), "wb") as f:
+            f.write(self.dump(image))
+        out, _ = self.tool("parse", self.path("cap.txt"), "-o", self.path("p"))
+        self.assertIn(self.path("p", "cap-impacts.csv") + "   the impact captures' waveforms, read from the chip image",
+                      out)
+        self.assertEqual(read(self.path("p", "cap-impacts.csv")).decode(), waves)
+        self.assertIn("  " + listing[0], out)
+        out, _ = self.tool("show", self.path("cap.txt"))
+        self.assertIn("impact captures: 3 of 8 slots used", out)
+        self.assertIn("  " + listing[3], out)
+
+    def test_no_impact_captures(self):
+        out, _ = self.tool("decode", self.car(), "-o", self.path("log.csv"))
+        self.assertIn("impact captures: none stored", out)
+        self.assertFalse(os.path.exists(self.path("log-impacts.csv")))
+        out, _ = self.tool("decode", self.car(), "-o", self.path("log.csv"), "--impacts", self.path("w.csv"))
+        self.assertIn("No impact captures on this chip: %s is not written" % self.path("w.csv"), out)
+        self.assertFalse(os.path.exists(self.path("w.csv")))
+        # a chip of the layout before the captures: nothing is looked for where its ring ran
+        old = blackbox.Image(read(LEGACY_IMAGE))
+        self.assertEqual((old.captures, old.impact_lines()), ([], []))
+
+    def test_a_capture_slot_with_one_header_copy_damaged(self):
+        # two copies of the header: the newest whose check passes counts, as on the gauge
+        image = self.hits()
+        data = bytearray(read(image))
+        at = blackbox.ADDR_EVENTS                                       # slot 0, copy A
+        newest = max(range(2), key=lambda copy: data[at + copy * 64 + 3])
+        data[at + newest * 64 + 20] ^= 0x01
+        with open(self.path("one.bin"), "wb") as f:
+            f.write(data)
+        listing, waves, _count = self.gauge_impacts(self.path("one.bin"))
+        img = blackbox.Image(bytes(data))
+        self.assertEqual([ln for c in img.captures for ln in c.summary()], listing)
+        self.assertEqual(img.impacts_csv(), waves)
+        data[at + (1 - newest) * 64 + 20] ^= 0x01                       # both gone: the slot holds no capture
+        with open(self.path("none.bin"), "wb") as f:
+            f.write(data)
+        listing, waves, count = self.gauge_impacts(self.path("none.bin"))
+        img = blackbox.Image(bytes(data))
+        self.assertEqual(count, "impacts: 2 of 8 slots used. 'E' dumps the waveforms as CSV.")
+        self.assertEqual(([c.id for c in img.captures], [ln for c in img.captures for ln in c.summary()]),
+                         ([2, 3], listing))
+        self.assertEqual(img.impacts_csv(), waves)
+
     def test_a_chip_of_the_layout_before(self):
         # 40-byte records, written by firmware from before the IMU. This firmware does not read them:
         # it formats such a chip at power-up, and its own dump is empty from then on.
@@ -2200,6 +2304,23 @@ class Grab(SimCase):
     def serve(self, image, *steps):
         self.after = self.path("after.bin")
         return bench.SimGauge(["--image", image, "--save", self.after, "clock:16:30:00"] + list(steps) + ["serve"])
+
+    def test_grab_saves_the_impact_captures(self):
+        image = self.make("hit.bin", "clock:10:00:00", "imu:0.3,-0.1", "drive:4", "hit:12.3", "drive:8")
+        out, _err = self.grab(self.serve(image))
+        img = blackbox.Image(self.saved("bin"))
+        self.assertEqual([c.id for c in img.captures], [1])
+        self.assertEqual(read(self.path("grab/t-impacts.csv")).decode(), img.impacts_csv())
+        self.assertIn(self.path("grab/t-impacts.csv"), out.split("Saved: ")[1].split("\n")[0])
+        self.assertIn("impact captures: 1 of 8 slots used", out)
+        self.assertIn("  impact 1 (slot 0): complete, 100/100 blocks, session 1 at 10:00:0", out)
+        # a second grab into the same folder takes another name for all four files
+        os.rename(self.path("grab/t.txt"), self.path("grab/moved.txt"))
+        os.rename(self.path("grab/t.csv"), self.path("grab/moved.csv"))
+        os.rename(self.path("grab/t.bin"), self.path("grab/moved.bin"))
+        self.grab(self.serve(image))
+        self.assertTrue(os.path.exists(self.path("grab/t-2-impacts.csv")))
+        self.assertFalse(os.path.exists(self.path("grab/t.txt")))
 
     def test_grab_says_when_the_gauge_has_stopped_recording_by_itself(self):
         # A parked car with an alarm up, on for longer than the engine-off allowance: the recorder has stopped.

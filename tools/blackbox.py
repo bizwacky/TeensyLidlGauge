@@ -768,6 +768,14 @@ class Image:
         self.next_seq, self.next_idx, self.ptr_session = best
         self._sort()
 
+        # The impact captures, in slot order. Each vouches for itself (magic, CRC), so they
+        # are read whatever state the rest of the chip is in - but not from a chip of the
+        # layout before them, whose ring ran through that part of the chip.
+        self.captures = []
+        if self.lay.version >= 5:
+            self.captures = [c for c in (Capture.read(data, slot) for slot in range(EVENT_SLOTS))
+                             if c is not None]
+
         self.fuel = None            # the newest valid fuel record: (seq, remaining, burned)
         for slot in range(FUEL_SLOTS):
             raw = data[ADDR_FUEL + slot * 32:ADDR_FUEL + (slot + 1) * 32]
@@ -1008,7 +1016,126 @@ class Image:
         if self.fuel is not None:
             out.append("fuel record: %.3f gal remaining, %.3f gal burned in all (save #%d)"
                        % (self.fuel[1], self.fuel[2], self.fuel[0]))
+        return out + self.impact_lines()
+
+    def impact_lines(self):
+        """The impact captures on the chip, each as the gauge's 'e' lists it."""
+        if self.lay.version < 5:
+            return []
+        if not self.captures:
+            return ["impact captures: none stored"]
+        out = ["impact captures: %d of %d slots used" % (len(self.captures), EVENT_SLOTS)]
+        for cap in self.captures:
+            out += cap.summary("  ")
         return out
+
+    def impacts_csv(self):
+        return impacts_csv(self.captures)
+
+
+# --- the impact captures (src/fram_events.cpp) -------------------------------------
+# Eight slots of 4096 B at the top of the chip: two copies of a 64-byte header, then
+# 100 blocks of 39 B - 12 frames of (lon, lat, vert) as one companded byte each, and the
+# attitude at the block's end. What is printed below is what the gauge's own console
+# prints for 'e' (the summaries) and 'E' (the waveforms), character for character.
+
+EVENT_SLOTS, EVENT_SLOT_BYTES = 8, 4096
+EVENT_MAGIC, EVENT_COMPLETE = 0xE30E, 2
+EVENT_FMT = "<HBBII4B4BHBBBBHHHHhhhHHhhhH10sH"
+EVENT_BLOCKS_AT, EVENT_BLOCK_BYTES = 128, 39
+EVENT_FIELDS = ("magic state rev id log_seq session hh mm ss blocks_written blocks_total pre_blocks "
+                "trigger_frame rate decim block_frames flags tps rpm full_scale trig100 peak100 "
+                "peak_lon100 peak_lat100 peak_vert100 peak_frame over_ms dv_lon100 dv_lat100 "
+                "dv_vert100 air_ms pad crc").split()
+assert struct.calcsize(EVENT_FMT) == 64 and ADDR_EVENTS + EVENT_SLOTS * EVENT_SLOT_BYTES == CHIP_SIZE
+IMPACT_HEADER = "impact_id,t_ms,lon_g,lat_g,vert_g,roll_deg,pitch_deg,yaw_dps"
+
+
+class Capture:
+    """One impact capture off a chip image."""
+
+    def __init__(self, slot, raw, data):
+        self.slot, self.data = slot, data
+        for name, value in zip(EVENT_FIELDS, struct.unpack(EVENT_FMT, raw)):
+            setattr(self, name, value)
+
+    @classmethod
+    def read(cls, data, slot):
+        """The slot's header as the firmware picks it (readHeader()): of the two copies,
+        the newest whose magic and CRC are right. None: the slot holds no capture."""
+        best = None
+        for copy in range(2):
+            at = ADDR_EVENTS + slot * EVENT_SLOT_BYTES + copy * 64
+            raw = data[at:at + 64]
+            magic, _state, rev, ident = struct.unpack_from("<HBBI", raw)
+            if magic != EVENT_MAGIC or ident == 0 or crc16(raw[:-2]) != struct.unpack_from("<H", raw, 62)[0]:
+                continue
+            if best is None or ident > best.id or (ident == best.id and rev > best.rev):
+                best = cls(slot, raw, data)
+        return best
+
+    @property
+    def complete(self):
+        return self.state == EVENT_COMPLETE
+
+    def summary(self, lead=""):
+        """printSummary(): three lines."""
+        clock = "--:--:--" if self.hh == 0xFF else "%02u:%02u:%02u" % (self.hh, self.mm, self.ss)
+        g = lambda hundredths: _f32(hundredths / 100.0)
+        return [
+            "%simpact %d (slot %d): %s, %d/%d blocks, session %d at %s, black-box seq %d" % (
+                lead, self.id, self.slot,
+                "complete" if self.complete else "INCOMPLETE (power lost while recording?)",
+                self.blocks_written, self.blocks_total, self.session, clock, self.log_seq),
+            "%s  peak %.2f g (lon %+.2f, lat %+.2f, vert %+.2f), dv lon %+.2f lat %+.2f vert %+.2f m/s, "
+            "%d ms over %.1f g, air %d ms" % (
+                lead, g(self.peak100), g(self.peak_lon100), g(self.peak_lat100), g(self.peak_vert100),
+                g(self.dv_lon100), g(self.dv_lat100), g(self.dv_vert100), self.over_ms, g(self.trig100),
+                self.air_ms),
+            "%s  rpm %d, tps %d%%, flags:%s%s%s%s" % (
+                lead, self.rpm, self.tps,
+                " level-set" if self.flags & 0x01 else " NOT-level-set",
+                "" if self.flags & 0x02 else " trim-unsettled",
+                " SAMPLES-LOST" if self.flags & 0x04 else "",
+                " SENSOR-CLIPPED" if self.flags & 0x08 else "")]
+
+    def rows(self):
+        """The waveform, one row per frame (framEventsDumpPump()): time zero is the trigger,
+        and a block's attitude, taken at its end, stands on each of its rows. The gauge works
+        in single precision; so does this."""
+        frames = self.block_frames
+        if frames == 0 or frames * 3 + 3 > EVENT_BLOCK_BYTES:
+            return []
+        frame_ms = _f32(_f32(1000.0 * self.decim) / (self.rate or 1))
+        trigger = self.pre_blocks * frames + self.trigger_frame
+        scale = float(self.full_scale)
+
+        def g(code):                            # imuExpand(): g = full scale x (code / 127) squared, signed
+            u = _f32(code / 127.0)
+            square = _f32(u * u)
+            return _f32((-square if code < 0 else square) * scale)
+
+        out = []
+        room = (EVENT_SLOT_BYTES - EVENT_BLOCKS_AT) // EVENT_BLOCK_BYTES     # no further than the slot goes
+        for block in range(min(self.blocks_written, room)):
+            at = ADDR_EVENTS + self.slot * EVENT_SLOT_BYTES + EVENT_BLOCKS_AT + block * EVENT_BLOCK_BYTES
+            blk = struct.unpack_from("%db" % (frames * 3 + 3), self.data, at)
+            roll, pitch, yaw = blk[frames * 3] * 2, blk[frames * 3 + 1], blk[frames * 3 + 2] * 4
+            for f in range(frames):
+                n = block * frames + f
+                out.append("%d,%.1f,%.2f,%.2f,%.2f,%d,%d,%d" % (
+                    self.id, _f32((n - trigger) * frame_ms), g(blk[f * 3]), g(blk[f * 3 + 1]),
+                    g(blk[f * 3 + 2]), roll, pitch, yaw))
+        return out
+
+
+def impacts_csv(captures):
+    """The waveforms of all captures as the gauge's 'E' prints them: oldest first, each
+    under its summary as three note lines that start with '# '."""
+    lines = [IMPACT_HEADER]
+    for cap in sorted(captures, key=lambda c: c.id):
+        lines += cap.summary("# ") + cap.rows()
+    return "".join(line + "\n" for line in lines)
 
 
 def _at(rec):
@@ -2179,7 +2306,8 @@ def clock_offset(info, at):
 def fresh_name(directory, stem):
     """A file stem no earlier grab is using."""
     name, n = stem, 1
-    while any(os.path.exists(os.path.join(directory, name + ext)) for ext in (".txt", ".csv", ".bin")):
+    while any(os.path.exists(os.path.join(directory, name + ext))
+              for ext in (".txt", ".csv", ".bin", "-impacts.csv")):
         n += 1
         name = "%s-%d" % (stem, n)
     return os.path.join(directory, name)
@@ -2302,6 +2430,9 @@ def cmd_grab(args):
         saved.append(write_file(stem + ".csv", rows_text.encode("ascii", "replace")))
     if image is not None:
         saved.append(write_file(stem + ".bin", image))
+    if img is not None and img.captures:        # the impact captures' waveforms, out of the image
+        saved.append(write_file(stem + "-impacts.csv", img.impacts_csv().encode("ascii")))
+        remarks = remarks + img.impact_lines()
 
     # -- report ------------------------------------------------------------------------
     if failure:
@@ -2436,10 +2567,10 @@ def rows_from_file(path):
     parser.facts_of(blk)
     image, how = parser.best_image()
     notes = capture_notes(parser, blk, how)
-    text, _img, remarks = fullest(blk, image, "IMAGE.bin", image_came_first(parser, blk))
+    text, img, remarks = fullest(blk, image, "IMAGE.bin", image_came_first(parser, blk))
     if text is None:
         raise Problem("no intact log in %s%s" % (path, _why_not(parser)))
-    return text, notes + remarks
+    return text, notes + remarks + (img.impact_lines() if img is not None and img.captures else [])
 
 
 def _why_not(parser):
@@ -2470,11 +2601,18 @@ def cmd_decode(args):
     if args.leftovers and same(args.leftovers, out):
         raise Problem("--leftovers names the file the log itself goes to (%s) - give it a name of "
                       "its own" % out)
-    for path, flag in ((args.out, "-o"), (args.leftovers, "--leftovers")):
+    # The impact captures' waveforms go to a file of their own, beside the log.
+    hits = img.impacts_csv().encode("ascii") if img.captures else None
+    hits_to = args.impacts or os.path.splitext(out)[0] + "-impacts.csv"
+    if args.impacts and (same(args.impacts, out) or (args.leftovers and same(args.impacts, args.leftovers))):
+        raise Problem("--impacts names a file another part of this goes to (%s) - give it a name of "
+                      "its own" % args.impacts)
+    for path, flag in ((args.out, "-o"), (args.leftovers, "--leftovers"), (args.impacts, "--impacts")):
         if path and same(path, args.image):
             raise Problem("%s names the chip image itself (%s) - give it another name" % (flag, path))
     # A recovery is not to be lost to a second run with the same file names.
-    for path, data, flag in ((args.out, text, "-o"), (args.leftovers, old, "--leftovers")):
+    for path, data, flag in ((args.out, text, "-o"), (args.leftovers, old, "--leftovers"),
+                             (args.impacts if hits is not None else None, hits, "--impacts")):
         if path and taken(path, data):
             raise Problem("%s is already there and holds something else - give %s another name, or "
                           "move that file away first" % (path, flag))
@@ -2494,6 +2632,15 @@ def cmd_decode(args):
         write_file(args.leftovers, old)
         print("Wrote %d leftover record(s) to %s, in the order of their old numbers"
               % (len(img.leftovers), args.leftovers))
+    if hits is None:
+        if args.impacts:
+            print("No impact captures on this chip: %s is not written" % args.impacts)
+    elif taken(hits_to, hits):
+        print("%s is already there and holds something else: left alone (--impacts names another "
+              "file for the impact captures)" % hits_to)
+    else:
+        write_file(hits_to, hits)
+        print("Wrote the waveform(s) of %d impact capture(s) to %s" % (len(img.captures), hits_to))
     return 0
 
 
@@ -2511,11 +2658,12 @@ def cmd_parse(args):
     blk = parser.best_csv()
     parser.facts_of(blk)
     image, how = parser.best_image()
-    text, _img, remarks = fullest(blk, image, stem + ".bin", image_came_first(parser, blk))
+    text, img, remarks = fullest(blk, image, stem + ".bin", image_came_first(parser, blk))
+    hits = img.impacts_csv().encode("ascii") if img is not None and img.captures else None
     # Nothing is written over a file that holds something else - and nothing at all
-    # is written if one of the two would be.
+    # is written if one of them would be.
     files = [(stem + ".csv", text.encode("ascii", "replace") if text is not None else None),
-             (stem + ".bin", image)]
+             (stem + ".bin", image), (stem + "-impacts.csv", hits)]
     for path, data in files:
         if data is not None and os.path.exists(path) and read_file(path) != data:
             raise Problem("%s is already there and holds something else - move that file away "
@@ -2529,10 +2677,13 @@ def cmd_parse(args):
         print("  -> %s%s" % (write_file(*files[1]),
                              "" if how == "verified" else "   " + IMAGE_HOW[how]))
         wrote += 1
+    if hits is not None:
+        print("  -> %s   the impact captures' waveforms, read from the chip image"
+              % write_file(*files[2]))
     for remark in (clock_note(parser) + not_the_last(parser.csv_blocks, blk, "log dump")
                    + (not_the_last(parser.raw_blocks, parser.image_block, "chip image dump")
                       if image is not None else [])
-                   + remarks):
+                   + remarks + (img.impact_lines() if hits is not None else [])):
         print(remark)
     if image is None and parser.image_in_pieces():
         print("No chip image: the dumps in this file deliver every line between them, but of "
@@ -2622,6 +2773,8 @@ def main(argv=None):
     p.add_argument("-o", "--out", help="CSV to write (default: next to the image)")
     p.add_argument("--strict", action="store_true", help="only what the gauge's own dump shows")
     p.add_argument("--leftovers", metavar="FILE", help="also write pre-format leftovers to FILE")
+    p.add_argument("--impacts", metavar="FILE",
+                   help="where the impact captures' waveforms go (default: the CSV's name with -impacts)")
     p.set_defaults(fn=cmd_decode)
 
     p = sub.add_parser("parse", help="a terminal's session log -> .csv and .bin")
