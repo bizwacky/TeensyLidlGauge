@@ -22,6 +22,7 @@
 // ---------------------------------------------------------------------------
 
 #include <Arduino.h>
+#include <string.h>
 #include <i2c_driver.h>
 #include <imx_rt1060/imx_rt1060_i2c_driver.h>
 
@@ -91,9 +92,11 @@ bool framInit()
     g_data.fram.present = true; // provisional - framRead() below checks it
 
     // Probe: read one byte from address 0. Any ACKing FM24V10 will serve it;
-    // a missing/miswired chip NACKs its slave address and framRead fails.
+    // a missing/miswired chip NACKs its slave address and framRead fails -
+    // every time, where a glitch on the bus fails it once (and would cost
+    // this whole power-up its black box and its fuel memory).
     uint8_t probe;
-    if (!framRead(0x0000, &probe, 1))
+    if (!framReadSure(0x0000, &probe, 1))
         {
         g_data.fram.present = false;
         Serial.println("FRAM: no response at 0x50 - persistence and black box disabled");
@@ -218,6 +221,43 @@ bool framRead(uint32_t addr, void* dst, size_t len)
     return true;
     }
 
+bool framReadSure(uint32_t addr, void* dst, size_t len)
+    {
+    for (uint8_t attempt = 0; attempt < FRAM_READ_TRIES; attempt++)
+        {
+        if (attempt) delay(FRAM_RETRY_PAUSE_MS);
+        if (framRead(addr, dst, len))
+            return true;
+        }
+    return false;
+    }
+
+FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len)
+    {
+    uint8_t before[FRAM_MAX_WRITE];
+    bool    haveBefore = false;
+    if (len < 3 || len > sizeof(before))
+        return FRAM_READ_FAILED;
+    for (uint8_t attempt = 0; attempt < FRAM_READ_TRIES; attempt++)
+        {
+        if (attempt) delay(FRAM_RETRY_PAUSE_MS);
+        if (!framRead(addr, dst, len))
+            continue; // the transfer failed: nothing was learned
+        uint16_t stored;
+        memcpy(&stored, (const uint8_t*)dst + len - sizeof(stored), sizeof(stored));
+        if (framCrc16(dst, len - sizeof(stored)) == stored)
+            return FRAM_READ_GOOD;
+        // The bytes came, and they do not add up. I2C has no check on its
+        // data bytes, so one bit flipped on the wire looks exactly like this:
+        // it is believed only when the chip says the same thing twice.
+        if (haveBefore && memcmp(before, dst, len) == 0)
+            return FRAM_READ_DAMAGED;
+        memcpy(before, dst, len);
+        haveBefore = true;
+        }
+    return FRAM_READ_FAILED;
+    }
+
 bool framIdle()
     {
     return s_qCount == 0 && !s_inFlight;
@@ -239,6 +279,22 @@ bool framWriteSync(uint32_t addr, const void* src, uint8_t len)
         if (guard > 50) return false;
         }
     return true;
+    }
+
+bool framWriteChecked(uint32_t addr, const void* src, uint8_t len)
+    {
+    uint8_t back[FRAM_MAX_WRITE];
+    if (len > sizeof(back))
+        return false;
+    for (uint8_t attempt = 0; attempt < FRAM_WRITE_TRIES; attempt++)
+        {
+        if (attempt) delay(FRAM_RETRY_PAUSE_MS);
+        if (!framWriteSync(addr, src, len))
+            continue;
+        if (framReadSure(addr, back, len) && memcmp(back, src, len) == 0)
+            return true;
+        }
+    return false;
     }
 
 uint16_t framCrc16(const void* data, size_t len)

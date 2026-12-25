@@ -50,13 +50,19 @@ def build_sim():
     return None
 
 
-def sim(*steps, image=None, save=None, debug=False):
-    """One power cycle of the virtual gauge. Returns (what the host received, the sim's notes)."""
+def sim(*steps, image=None, save=None, debug=False, boot_fail=None, boot_flip=None):
+    """One power cycle of the virtual gauge. Returns (what the host received, the sim's notes).
+    boot_fail "SKIP:N": at power-up, N transfers on the chip's bus fail after the first SKIP.
+    boot_flip N: the Nth read at power-up arrives with one bit flipped."""
     cmd = [SIM]
     if image:
         cmd += ["--image", image]
     if save:
         cmd += ["--save", save]
+    if boot_fail:
+        cmd += ["--boot-fail", boot_fail]
+    if boot_flip:
+        cmd += ["--boot-flip", str(boot_flip)]
     if not debug:
         cmd.append("--no-debug")
     done = subprocess.run(cmd + list(steps), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)

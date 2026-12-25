@@ -2458,6 +2458,10 @@ def converse(gauge, args, say):
         say("firmware speaks dump format %s, record layout %s: %s of %s records, clock %s" % (
             info.get("proto"), info.get("layout"), info.get("records"), info.get("capacity"),
             info.get("rtc")))
+        if info.get("present") == "1" and info.get("mounted") == "0":
+            # (a read failed at power-up, or a format did not complete: the gauge leaves such a chip alone)
+            raise Problem("the gauge could not read its memory chip (FRAM) when it was switched on, and has left the chip "
+                          "as it is: nothing on it was changed. Switch the gauge off and on, then grab again")
         if info.get("present") != "1" or info.get("mounted") != "1":
             raise Problem("the gauge says its FRAM is not available - there is no log to read")
         state = recorder_state(info)

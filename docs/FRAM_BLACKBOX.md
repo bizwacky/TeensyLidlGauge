@@ -76,6 +76,27 @@ If the chip stops answering (failed, wiring shook loose), the driver counts
 consecutive errors, announces once, and stands down: the gauge runs exactly
 as it did before FRAM existed - fuel seeds from the sender, no black box.
 
+**At power-up, a read that fails is not taken for an empty chip.** What the
+gauge does next with the chip depends on what it reads there - the header,
+the two log pointers, the fuel slots, the level calibration, the capture
+headers - so each of those reads is tried up to three times
+(`FRAM_READ_TRIES`), and a record whose checksum fails is read again and
+believed only if the chip gives the same bytes twice (I2C has no check on
+its data bytes: one bit flipped on the wire looks like a damaged record).
+If the header or a log pointer still cannot be read, the gauge **leaves
+the chip alone until it is switched off and on again**: nothing is
+formatted, nothing is written, the console answers `l` and `r` with
+`FRAM: not available - ...` and the reason, and `i` shows `present=1
+mounted=0`. Everything on the chip is as it was; that one power-up runs
+without the black box and without the fuel memory, like a gauge with no
+chip. (Before this, one failed read of the header at power-up formatted the
+chip, and one failed read of the newer log pointer put the log back by a
+record, which the next record then overwrote - on the very power-up meant
+to read the log out.) A format is checked the same way: every write of it
+is read back and sent again if it did not take (`FRAM_WRITE_TRIES`), and a
+format that still did not complete says `FRAM: FORMAT FAILED` in place of
+`FRAM: format complete` and leaves the chip alone until the next power-up.
+
 ## Memory map
 
 ```
@@ -666,8 +687,8 @@ One-character commands.
 | `e` | the impact captures, one summary each (see "Impact captures") |
 | `E` | their waveforms as CSV: plain text for a terminal's log file, with no frame and no checksum |
 | any key during a dump | abort it (`q` by convention; `q` with nothing running does nothing) |
-| `C`, then `Y` within 5 s | clear the impact captures, and nothing else |
-| `X`, then `Y` within 5 s | **format**: erases the fuel record, the IMU level calibration and the impact captures, and restarts the log numbering (the old records stay on the ring until new ones overwrite them). Any other byte in between - a key, or noise - calls it off; CR and LF do not (`X`, Enter, `Y` formats). For bench use; a layout-version bump formats automatically |
+| `C`, then `Y` within 5 s | clear the impact captures, and nothing else. `impacts: CLEAR FAILED` if a slot did not read back blank: send them again |
+| `X`, then `Y` within 5 s | **format**: erases the fuel record, the IMU level calibration and the impact captures, and restarts the log numbering (the old records stay on the ring until new ones overwrite them). Every write of it is read back: `FRAM: format complete` means the chip holds it, `FRAM: FORMAT FAILED` that it does not - the gauge then leaves the chip alone until the next power-up, after which the format can be sent again. Any other byte in between - a key, or noise - calls it off; CR and LF do not (`X`, Enter, `Y` formats). For bench use; a layout-version bump formats automatically |
 | anything else | help |
 
 `e`, `E` and `C` are these letters exactly; the others answer to either
@@ -751,7 +772,11 @@ r   ->  raw: the whole chip as hex, 4096 lines (send 'q' to abort)
   since the engine last turned, and `held=1` says that all of them are:
   nothing is recorded, whatever alarm is up, until the engine turns or the
   gauge is powered up again. Firmware from before the limit sends none of
-  the three; a program must not expect them. Firmware older than this format answers `i` with its help text
+  the three; a program must not expect them. `present=0`: no chip answers.
+  `present=1 mounted=0`: the chip answers, and the gauge has left it alone
+  since power-up because it could not be read then, or because a format did
+  not complete - there is nothing to dump, nothing on the chip was changed,
+  and it is back after the next power-up (both tools say so). Firmware older than this format answers `i` with its help text
   (`FRAM console: ...`).
 * `status` is `ok`, `aborted` (a key was pressed), `read-error` (the chip
   did not answer, or a record no longer read as it had a moment before
@@ -910,6 +935,9 @@ stand-ins (see `IMU_SETUP.md`).
 
 1. Flash, open the monitor. Boot should print `FRAM: FM24V10 online`, then
    `FRAM: formatted` (first boot) or `FRAM: mounted - log resumes at ...`.
+   `FRAM: WARNING ... could not be read at power-up` means the chip answered
+   and then failed to read three times running: nothing on it was touched,
+   and a bus that does that on the bench wants looking at before the car.
 2. `f` should show empty slots; once CAN data arrives (or the sender seeds)
    watch `fuelSaves` climb, then `f` again - slots filling in rotation.
 3. Kill power mid-run, reboot: boot prints

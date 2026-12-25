@@ -95,6 +95,7 @@ struct __attribute__((packed)) EventHeader           // 64 B, two copies per slo
     };
 static_assert(sizeof(EventHeader) == 64, "capture header must be exactly 64 bytes");
 static_assert(sizeof(EventHeader) <= FRAM_MAX_WRITE, "the FRAM write queue must hold a capture header");
+static_assert(offsetof(EventHeader, crc) == sizeof(EventHeader) - 2, "framReadRecord() takes the last two bytes of a record for its CRC");
 static_assert(MOTION_BLOCK_BYTES <= FRAM_MAX_WRITE, "the FRAM write queue must hold a capture block");
 
 static const uint32_t SLOT_OFFSET_BLOCKS = 2 * sizeof(EventHeader);
@@ -159,9 +160,11 @@ static bool readHeader(uint8_t slot, EventHeader& out)
     for (uint8_t copy = 0; copy < 2; copy++)
         {
         EventHeader h;
-        if (!framRead(headerAddr(slot, copy), &h, sizeof(h))) continue;
+        // (read again if it fails: a capture whose header did not read at
+        // power-up would count as an empty slot - first in line to be
+        // written over - and its number could be given out again)
+        if (framReadRecord(headerAddr(slot, copy), &h, sizeof(h)) != FRAM_READ_GOOD) continue;
         if (h.magic != EVENT_MAGIC || h.id == 0) continue;
-        if (framCrc16(&h, sizeof(h) - 2) != h.crc) continue;
         if (!found || h.id > out.id || (h.id == out.id && h.rev > out.rev))
             {
             out   = h;
@@ -305,17 +308,26 @@ void framEventsMount()
                       FRAM_EVENT_SLOTS, IMU_EVENT_TRIGGER_G);
     }
 
-void framEventsFormat()
+bool framEventsFormat()
     {
     if (!g_data.fram.present)
-        return;
+        return false;
+    bool ok = true;
     const uint8_t zeros[sizeof(EventHeader)] = {};
     for (uint8_t i = 0; i < FRAM_EVENT_SLOTS; i++)
         {
-        framWriteSync(headerAddr(i, 0), zeros, sizeof(zeros));
-        framWriteSync(headerAddr(i, 1), zeros, sizeof(zeros));
+        ok &= framWriteChecked(headerAddr(i, 0), zeros, sizeof(zeros));
+        ok &= framWriteChecked(headerAddr(i, 1), zeros, sizeof(zeros));
         s_slot[i] = {};
         }
+    s_recOpen = false;
+    motionEventStoreBusy(false);
+    return ok;
+    }
+
+void framEventsStandDown()
+    {
+    s_mounted = false;
     s_recOpen = false;
     motionEventStoreBusy(false);
     }
@@ -567,8 +579,11 @@ bool framEventsConfirmClear()
         Serial.println("impacts: busy recording one - try again in a few seconds");
     else
         {
-        framEventsFormat();
-        Serial.println("impacts: all captures cleared");
+        if (framEventsFormat())
+            Serial.println("impacts: all captures cleared");
+        else
+            Serial.println("impacts: CLEAR FAILED - a write did not read back: captures may still be on the chip, "
+                           "and show again after the next power-up. Send C then Y again");
         }
     return true;
     }

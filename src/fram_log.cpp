@@ -57,6 +57,8 @@
 
 #include <Arduino.h>
 #include <math.h>
+#include <stddef.h>
+#include <string.h>
 
 #include "fram_log.h"
 #include "fram.h"
@@ -200,6 +202,9 @@ struct __attribute__((packed)) LogRecord           // 44 B, the black box entry
     };
 static_assert(sizeof(LogRecord) == 44, "log record must be exactly 44 bytes");
 static_assert(sizeof(LogRecord) <= FRAM_MAX_WRITE, "the FRAM write queue must hold a whole log record");
+static_assert(offsetof(FramHeader, crc) == sizeof(FramHeader) - 2 && offsetof(FuelRecord, crc) == sizeof(FuelRecord) - 2
+              && offsetof(LogPtrRecord, crc) == sizeof(LogPtrRecord) - 2 && offsetof(ImuCalRecord, crc) == sizeof(ImuCalRecord) - 2,
+              "framReadRecord() takes the last two bytes of a record for its CRC");
 static_assert(ALARM_COUNT <= LOG_ALARM_BYTES * 8, "alarmBits holds one bit per alarm - widen it before adding more");
 static_assert(PDM_COUNT == 2 && PDM_MAX_OUTPUTS <= 16, "pdmEvent packs the box into 1 bit and the output into 4");
 
@@ -210,6 +215,7 @@ static const uint32_t LOG_CAPACITY = (FRAM_ADDR_EVENTS - FRAM_ADDR_LOG) / sizeof
 // --- module state -----------------------------------------------------------------
 
 static bool     s_mounted;             // header verified, safe to write
+static const char* s_notMountedWhy;    // the chip answers and is left alone until the next power-up: why
 static uint32_t s_logSeq  = 1;         // seq for the NEXT log record
 static uint32_t s_logIdx;              // ring index for the NEXT log record
 static uint8_t  s_session = 1;         // this boot's run number
@@ -235,11 +241,12 @@ static uint32_t fuelSlotAddr(uint32_t seq) { return FRAM_ADDR_FUEL + (seq % FRAM
 static uint32_t ptrSlotAddr(uint32_t seq)  { return FRAM_ADDR_LOGPTR + (seq % 2) * sizeof(LogPtrRecord); }
 static uint32_t calSlotAddr(uint32_t seq)  { return FRAM_ADDR_IMUCAL + (seq % 2) * sizeof(ImuCalRecord); }
 
-// Enqueue + pump until it's on the chip. Boot/console use only - the 1 s
-// tick never calls this (it fires and forgets via framWriteAsync).
+// Enqueue + pump until it's on the chip, then read it back: true only if the
+// chip now holds these bytes. Boot/console use only - the 1 s tick never
+// calls this (it fires and forgets via framWriteAsync).
 static bool writeSync(uint32_t addr, const void* src, uint8_t len)
     {
-    return framWriteSync(addr, src, len);
+    return framWriteChecked(addr, src, len);
     }
 
 // Scaled-integer encoders. Everything clamps: a sensor spiking outside its
@@ -288,9 +295,10 @@ bool framFuelLoad(double& remainingGal, double& burnedTotalGal)
     for (uint8_t slot = 0; slot < FRAM_FUEL_SLOTS; slot++)
         {
         FuelRecord rec;
-        if (!framRead(FRAM_ADDR_FUEL + slot * sizeof(FuelRecord), &rec, sizeof(rec)))
+        // (read again if it fails: a newest slot that did not read would hand
+        // the gauge an older fuel state, and the next save would land on it)
+        if (framReadRecord(FRAM_ADDR_FUEL + slot * sizeof(FuelRecord), &rec, sizeof(rec)) != FRAM_READ_GOOD)
             continue;
-        if (framCrc16(&rec, sizeof(rec) - 2) != rec.crc) continue;
         if (!(rec.flags & 0x01)) continue;
         if (!isfinite(rec.remainingGal) || rec.remainingGal < 0.0
             || rec.remainingGal > FUEL_TANK_GAL * 1.25) continue;
@@ -355,9 +363,9 @@ bool framImuCalLoad(float up[3])
     for (uint8_t slot = 0; slot < 2; slot++)
         {
         ImuCalRecord rec;
-        if (!framRead(FRAM_ADDR_IMUCAL + slot * sizeof(ImuCalRecord), &rec, sizeof(rec)))
+        if (framReadRecord(FRAM_ADDR_IMUCAL + slot * sizeof(ImuCalRecord), &rec, sizeof(rec)) != FRAM_READ_GOOD)
             continue;
-        if (rec.seq == 0 || framCrc16(&rec, sizeof(rec) - 2) != rec.crc) continue;
+        if (rec.seq == 0) continue;
         // A direction, so its length must be 1 - anything else is not ours.
         const float len2 = rec.up[0] * rec.up[0] + rec.up[1] * rec.up[1] + rec.up[2] * rec.up[2];
         if (!isfinite(len2) || len2 < 0.9f || len2 > 1.1f) continue;
@@ -533,9 +541,14 @@ static void blackBoxTick()
 
 // --- mount / format ---------------------------------------------------------------
 
-static void formatChip(uint32_t formatCount)
+// True only if every write of it was read back from the chip as written. A
+// format that only half happened is worse than none: an old log pointer that
+// stayed brings the old log back at the next power-up, and an old fuel slot
+// that stayed outranks every fuel record written after it.
+static bool formatChip(uint32_t formatCount)
     {
     Serial.println("FRAM: formatting (header, fuel slots, log pointer, IMU level calibration, impact captures)...");
+    bool ok = true;
 
     FramHeader h  = {};
     h.magic        = FRAM_MAGIC;
@@ -544,7 +557,7 @@ static void formatChip(uint32_t formatCount)
     h.logCapacity  = LOG_CAPACITY;
     h.formatCount  = formatCount;
     h.crc          = framCrc16(&h, sizeof(h) - 2);
-    writeSync(FRAM_ADDR_HEADER, &h, sizeof(h));
+    ok &= writeSync(FRAM_ADDR_HEADER, &h, sizeof(h));
 
     // Blank the fuel slots so stale records can't win the seq race. The log
     // ring itself is NOT wiped (127 KB): resetting the head pointer makes
@@ -552,22 +565,22 @@ static void formatChip(uint32_t formatCount)
     // from the head, and the fresh sequence numbering never matches them.
     uint8_t zeros[sizeof(FuelRecord)] = {};
     for (uint8_t slot = 0; slot < FRAM_FUEL_SLOTS; slot++)
-        writeSync(FRAM_ADDR_FUEL + slot * sizeof(FuelRecord), zeros, sizeof(zeros));
+        ok &= writeSync(FRAM_ADDR_FUEL + slot * sizeof(FuelRecord), zeros, sizeof(zeros));
 
     LogPtrRecord ptr = {};
     ptr.nextSeq = 1;
     ptr.nextIdx = 0;
     ptr.session = 0; // the first run to log will call itself session 1
     ptr.crc     = framCrc16(&ptr, sizeof(ptr) - 2);
-    writeSync(ptrSlotAddr(0), &ptr, sizeof(ptr)); // seq 0 -> slot 0
-    writeSync(ptrSlotAddr(1), &ptr, sizeof(ptr)); // both slots start valid
+    ok &= writeSync(ptrSlotAddr(0), &ptr, sizeof(ptr)); // seq 0 -> slot 0
+    ok &= writeSync(ptrSlotAddr(1), &ptr, sizeof(ptr)); // both slots start valid
 
     // The IMU's level calibration and the impact captures go with the rest:
     // after a format the chip holds nothing from before.
     const uint8_t noCal[sizeof(ImuCalRecord)] = {};
     for (uint8_t slot = 0; slot < 2; slot++)
-        writeSync(FRAM_ADDR_IMUCAL + slot * sizeof(ImuCalRecord), noCal, sizeof(noCal));
-    framEventsFormat();
+        ok &= writeSync(FRAM_ADDR_IMUCAL + slot * sizeof(ImuCalRecord), noCal, sizeof(noCal));
+    ok &= framEventsFormat();
 
     s_logSeq  = 1;
     s_logIdx  = 0;
@@ -579,6 +592,22 @@ static void formatChip(uint32_t formatCount)
     g_data.fram.logRecords = 0;
     g_data.fram.logSeq     = 1;
     g_data.fram.session    = 1;
+    return ok;
+    }
+
+// The chip is there and is not to be used until the next power-up: nothing
+// reads it, nothing writes it, and the console says why. The gauge runs as
+// it does with no chip - fuel seeds from the sender, no black box.
+static void standDown(const char* why)
+    {
+    s_mounted              = false;
+    s_notMountedWhy        = why;
+    g_data.fram.mounted    = false;
+    g_data.fram.logRecords = 0;
+    g_data.fram.logging    = false;
+    g_data.fram.logHeld    = false;
+    framEventsStandDown(); // the impact captures live on the same chip
+    Serial.printf("FRAM: WARNING %s. No black box and no fuel memory until the gauge is switched off and on again\n", why);
     }
 
 void framLogInit()
@@ -588,8 +617,19 @@ void framLogInit()
         return; // framInit already announced the bad news
 
     FramHeader h;
-    const bool headerOk = framRead(FRAM_ADDR_HEADER, &h, sizeof(h))
-                       && framCrc16(&h, sizeof(h) - 2) == h.crc
+    const FramRead header = framReadRecord(FRAM_ADDR_HEADER, &h, sizeof(h));
+    if (header == FRAM_READ_FAILED)
+        {
+        // The chip answered the probe a moment ago and now cannot be read,
+        // try after try. That says nothing about what it holds - and the one
+        // thing not to do with a chip that cannot be read is to write to it.
+        // (A failed read used to count as "no valid header", and that as a
+        // virgin chip: one glitch on the bus at power-up formatted it - on
+        // the very power-up meant to read the black box out.)
+        standDown("the chip could not be read at power-up and is left as it is");
+        return;
+        }
+    const bool headerOk = header == FRAM_READ_GOOD
                        && h.magic == FRAM_MAGIC
                        && h.version == FRAM_LAYOUT_VERSION
                        && h.logRecSize == sizeof(LogRecord)
@@ -598,7 +638,11 @@ void framLogInit()
     if (!headerOk)
         {
         // Virgin chip, or a layout change made the old contents unreadable.
-        formatChip(1);
+        if (!formatChip(1))
+            {
+            standDown("the format could not be completed (writes did not read back)");
+            return;
+            }
         Serial.printf("FRAM: formatted - log holds %lu records (%lu min at 1 rec/%lus)\n",
                       (unsigned long)LOG_CAPACITY,
                       (unsigned long)(LOG_CAPACITY * LOG_NOMINAL_EVERY_S / 60),
@@ -612,9 +656,17 @@ void framLogInit()
         for (uint8_t slot = 0; slot < 2; slot++)
             {
             LogPtrRecord p;
-            if (!framRead(FRAM_ADDR_LOGPTR + slot * sizeof(LogPtrRecord), &p, sizeof(p)))
-                continue;
-            if (framCrc16(&p, sizeof(p) - 2) != p.crc) continue;
+            const FramRead got = framReadRecord(FRAM_ADDR_LOGPTR + slot * sizeof(LogPtrRecord), &p, sizeof(p));
+            if (got == FRAM_READ_FAILED)
+                {
+                // Which slot is the newer one is exactly what cannot be told
+                // now. Going by the other one alone puts the head one record
+                // back whenever this was the newer: the last record written
+                // is then missing from a dump, and the next write lands on it.
+                standDown("the log pointer could not be read at power-up; the chip is left as it is");
+                return;
+                }
+            if (got != FRAM_READ_GOOD) continue; // damaged: power went as it was written - the other slot stands
             if (p.nextIdx >= LOG_CAPACITY || p.nextSeq == 0) continue;
             if (!found || p.nextSeq > best.nextSeq) { best = p; found = true; }
             }
@@ -633,7 +685,11 @@ void framLogInit()
             // slots and is CRC-checked). Restart the numbering; old records
             // become unreachable but the chip stays usable.
             Serial.println("FRAM: WARNING both log pointers corrupt - restarting log");
-            formatChip(h.formatCount + 1);
+            if (!formatChip(h.formatCount + 1))
+                {
+                standDown("the format could not be completed (writes did not read back)");
+                return;
+                }
             }
         g_data.fram.logSeq  = s_logSeq;
         g_data.fram.session = s_session;
@@ -1152,7 +1208,10 @@ static void consoleKey(char c)
         }
     if (!g_data.fram.present || !s_mounted)
         {
-        Serial.println("FRAM: not available");
+        if (g_data.fram.present && s_notMountedWhy)
+            Serial.printf("FRAM: not available - %s. Switch the gauge off and on, then try again\n", s_notMountedWhy);
+        else
+            Serial.println("FRAM: not available");
         return;
         }
 
@@ -1180,11 +1239,17 @@ static void consoleKey(char c)
                 {
                 FramHeader h;
                 uint32_t   count = 1;
-                if (framRead(FRAM_ADDR_HEADER, &h, sizeof(h))
-                    && framCrc16(&h, sizeof(h) - 2) == h.crc && h.magic == FRAM_MAGIC)
+                if (framReadRecord(FRAM_ADDR_HEADER, &h, sizeof(h)) == FRAM_READ_GOOD && h.magic == FRAM_MAGIC)
                     count = h.formatCount + 1;
-                formatChip(count);
-                Serial.println("FRAM: format complete");
+                if (formatChip(count))
+                    Serial.println("FRAM: format complete");
+                else
+                    {
+                    // Half a format is not a chip to go on writing to: what
+                    // the gauge now believes and what the chip holds differ.
+                    standDown("the format could not be completed (writes did not read back)");
+                    Serial.println("FRAM: FORMAT FAILED - after the next power-up, send X then Y again");
+                    }
                 }
             else Serial.println("format not armed (send 'X' first)");
             break;

@@ -2205,6 +2205,10 @@ function judge(m) {
       v.level = 'warn';
       v.label = 'EMPTY LOG';
       v.lines.push('The gauge says its log is empty: nothing has been recorded.');
+    } else if (chipLeftAlone(m.info)) {
+      v.label = 'CHIP NOT READ';
+      v.lines.push('The gauge answers, but it could not read its memory chip (FRAM) when it was switched on, and has left the chip as it is. '
+        + 'So there is no log in this capture - and nothing on the chip was changed. Switch the gauge off and on, then grab again.');
     } else if (p.flags.notAvailable || (m.info && (m.info.present === '0' || m.info.mounted === '0'))) {
       v.label = 'NO MEMORY CHIP';
       v.lines.push('The gauge answers, but it reports no working memory chip (FRAM). There is no log to read.');
@@ -2356,6 +2360,13 @@ function judge(m) {
   if (v.level === 'good') v.label = 'VERIFIED';
   else if (v.level === 'warn' && v.csv === 'verified') v.label = 'VERIFIED, WITH A WARNING';
   return v;
+}
+
+// The chip answers, and the gauge has left it alone since power-up: a read failed then (or a format did not
+// complete), and a chip that cannot be read is not written to either. Nothing on it is lost, and it is back at
+// the next power-up - which is not what "no memory chip" would tell the reader.
+function chipLeftAlone(info) {
+  return !!info && info.present === '1' && info.mounted === '0';
 }
 
 // The log as a .csv file. For a verified dump these are the very bytes the checksum covers - plus, where the chip
@@ -2769,7 +2780,8 @@ async function connect(given) {
     app.noFram = who.proto === 'old' ? !!who.noFram : (who.info.present === '0' || who.info.mounted === '0');
     setState('connected');
     gaugeFacts(who);
-    say(app.noFram ? 'Connected, but the gauge reports no memory chip.' : 'Connected. Press "Grab the log".');
+    say(who.proto !== 'old' && chipLeftAlone(who.info) ? 'Connected, but the gauge could not read its memory chip when it was switched on. Switch it off and on, then connect again.'
+      : app.noFram ? 'Connected, but the gauge reports no memory chip.' : 'Connected. Press "Grab the log".');
   } catch (e) {
     if (e instanceof GaugeGone) return;    // linkLost() has already said so
     app.link = null;
@@ -2874,7 +2886,7 @@ async function oneDump(link, p, key, list, opening, reading, count) {
 // Current firmware: the log as CSV ('l'), then the whole chip ('r'), each checked and asked for again if it fails.
 async function grabChecked(link, cap) {
   const p = cap.parser, info = p.infos[0];
-  if (info.present === '0' || info.mounted === '0') { cap.result = 'no-fram'; return; }
+  if (info.present === '0' || info.mounted === '0') { cap.result = chipLeftAlone(info) ? 'chip-unread' : 'no-fram'; return; }
 
   let ok = false;
   for (let n = 1; n <= TRIES && !ok; n++) {
@@ -2971,6 +2983,7 @@ async function finishGrab(cap, link) {
   else if (cap.result === 'stopped') say('Stopped.');
   else if (cap.result === 'silent') { say('The gauge stopped answering.'); advise('silent'); }
   else if (cap.result === 'no-fram') say('The gauge reports no memory chip: there is no log to read.');
+  else if (cap.result === 'chip-unread') say('The gauge could not read its memory chip when it was switched on. Switch it off and on, then connect again.');
   else if (!v) say('Something went wrong reading the log.');
   else if (v.level === 'good') say('Done: the log is read and verified. Save it below.');
   else if (v.level === 'warn') say('Done, with a warning. Read the note below, then save.');
@@ -3291,7 +3304,11 @@ function gaugeFacts(who) {
       : ' It can send its log, but without a checksum, so the copy cannot be proven complete. This firmware cannot send a chip image.'));
   } else {
     const f = who.info;
-    if (f.present === '0' || f.mounted === '0') {
+    if (chipLeftAlone(f)) {
+      box.className = 'note bad';
+      kids.push(h('p', null, h('b', null, 'Gauge found, but it could not read its memory chip (FRAM) when it was switched on.'),
+        ' It has left the chip as it is: nothing on it was changed, and nothing is recorded until the gauge is switched off and on again. Do that, then connect again.'));
+    } else if (f.present === '0' || f.mounted === '0') {
       box.className = 'note bad';
       kids.push(h('p', null, h('b', null, 'Gauge found, but it reports no working memory chip (FRAM).'), ' There is no log to read.'));
     } else {

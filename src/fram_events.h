@@ -27,7 +27,12 @@
 void framEventsMount();
 
 // Blank every slot. Called by the chip format; blocking, console/boot only.
-void framEventsFormat();
+// True only if every slot was read back blank.
+bool framEventsFormat();
+
+// The chip is not to be used any more until the next power-up (a format that
+// did not complete): no capture is stored, listed or dumped from here on.
+void framEventsStandDown();
 
 // The 20 ms tick: move the capture in progress from motion.cpp's ring to
 // the chip, a few writes at a time. Call after motionUpdate().

@@ -57,6 +57,24 @@ bool    framWriteSync(uint32_t addr, const void* src, uint8_t len)
     return true;
     }
 
+// The checked reads and writes of fram.cpp, over a chip that never fails: one
+// try is all it takes here. (What they do when the bus fails is tested
+// against the real driver, in tools/tests.)
+bool framReadSure(uint32_t addr, void* dst, size_t len) { return framRead(addr, dst, len); }
+
+FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len)
+    {
+    if (len < 3 || !framRead(addr, dst, len)) return FRAM_READ_FAILED;
+    uint16_t stored;
+    memcpy(&stored, (const uint8_t*)dst + len - sizeof(stored), sizeof(stored));
+    return framCrc16(dst, len - sizeof(stored)) == stored ? FRAM_READ_GOOD : FRAM_READ_DAMAGED;
+    }
+
+bool framWriteChecked(uint32_t addr, const void* src, uint8_t len)
+    {
+    return framWriteSync(addr, src, len) && memcmp(&g_framMem[addr], src, len) == 0;
+    }
+
 // identical to fram.cpp
 uint16_t framCrc16(const void* data, size_t len)
     {

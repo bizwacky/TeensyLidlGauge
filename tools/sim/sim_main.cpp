@@ -21,7 +21,15 @@
 // (fake/Arduino.h), the "sensor values" are fixed formulas of it, and
 // nothing reads the wall clock.
 //
-//   sim [--image in.bin] [--save out.bin] [--no-debug] step...
+//   sim [--image in.bin] [--save out.bin] [--no-debug] [--boot-fail SKIP:N] [--boot-flip N] step...
+//
+//   --boot-fail SKIP:N   at power-up, N I2C transfers fail after the first
+//             SKIP have gone through. A read is two transfers (the address,
+//             then the data), and power-up reads in this order: the probe,
+//             the header, log pointer slot 0, log pointer slot 1 - so 2:1
+//             fails the header read once, and 6:1 the read of pointer slot 1
+//   --boot-flip N   the Nth read at power-up arrives with one bit flipped
+//             (1 is the probe, 2 the header, 3 and 4 the log pointer slots)
 //
 //   clock:HH:MM:SS  set the RTC          clock:unset   RTC never set
 //   idle:N    N seconds powered, ECU talking, engine stopped, no alarms
@@ -50,6 +58,10 @@
 //   txbuf:N   size of the modelled USB transmit buffer (0 = unlimited)
 //   txexact   report transmit room to the byte (stricter than the Teensy)
 //   fail:N    the next N I2C transfers fail
+//   failafter:SKIP:N   ...the N after the next SKIP (to pick one transfer out
+//             of a format)
+//   failwrites:N  the next N writes to the chip fail, while reads work
+//   flipread:N    the Nth read from now arrives with one bit flipped
 //   tear:N    the next log record write stops after N bytes and the power is
 //             gone: nothing later reaches the chip (44, the size of a record =
 //             it lands whole and its pointer update is what is lost)
@@ -495,6 +507,15 @@ int main(int argc, char** argv)
         if (a == "--image" && i + 1 < argc)      imageIn = argv[++i];
         else if (a == "--save" && i + 1 < argc)  imageOut = argv[++i];
         else if (a == "--no-debug")              s_debugPrint = false;
+        else if (a == "--boot-flip" && i + 1 < argc) Master.flipRead = (uint32_t)strtoul(argv[++i], nullptr, 10);
+        else if (a == "--boot-fail" && i + 1 < argc)
+            {
+            unsigned skip, count;
+            if (sscanf(argv[++i], "%u:%u", &skip, &count) != 2)
+                { fprintf(stderr, "sim: bad --boot-fail '%s' (SKIP:N)\n", argv[i]); return 2; }
+            Master.failSkip = skip;
+            Master.failNext = count;
+            }
         else                                     steps.push_back(a);
         }
 
@@ -549,7 +570,17 @@ int main(int argc, char** argv)
         else if (verb == "host")  { s_hostRate = arg.empty() ? (size_t)-1 : (size_t)num; }
         else if (verb == "txbuf") { Serial.txLimit = num; }
         else if (verb == "txexact") { Serial.txExact = true; }
-        else if (verb == "fail")  { Master.failNext = num; }
+        else if (verb == "fail")  { Master.failSkip = 0; Master.failNext = num; }
+        else if (verb == "failwrites") { Master.failWrites = num; }
+        else if (verb == "flipread")   { Master.flipRead = num; }
+        else if (verb == "failafter")
+            {
+            unsigned skip, count;
+            if (sscanf(arg.c_str(), "%u:%u", &skip, &count) != 2)
+                { fprintf(stderr, "sim: bad failafter '%s' (SKIP:N)\n", arg.c_str()); return 2; }
+            Master.failSkip = skip;
+            Master.failNext = count;
+            }
         else if (verb == "tear" || verb == "tearptr" || verb == "tearfuel")
             {
             // Which write dies is chosen by where it lands (the memory map in config.h).

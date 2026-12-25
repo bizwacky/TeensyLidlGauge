@@ -888,6 +888,26 @@ test('no FRAM: present=0 / mounted=0 is reported as "no memory chip", and Grab i
   await rules(s);
 });
 
+test('a chip the gauge could not read at power-up (present=1 / mounted=0): said as that, with what to do, and Grab is not offered', async () => {
+  const info = '#BBX INFO proto=1 layout=5 recsize=44 capacity=2210 chip=131072 present=1 mounted=0 records=0 nextseq=1 nextidx=0 session=1 logging=0 rtc=unset uptime=7 held=0 offrec=0 offmax=300\n';
+  const why = 'FRAM: not available - the chip could not be read at power-up and is left as it is. Switch the gauge off and on, then try again\r\n';
+  const s = await session(new ScriptedGauge({ answers: { i: info, l: why, r: why } }), { fake: {} });
+  await connect(s);
+  const st = await state(s.page);
+  has(st.facts, 'it could not read its memory chip (FRAM) when it was switched on', 'what the page says');
+  has(st.facts, 'nothing on it was changed', 'and that nothing is lost');
+  has(st.facts, 'switched off and on again', 'and what to do');
+  lacks(st.facts, 'no working memory chip', 'not called a missing chip');
+  has(st.status, 'Switch it off and on', 'status');
+  eq(await s.page.isDisabled('#btnGrab'), true, 'Grab is disabled');
+  eq(s.gauge.keys, 'i', 'keys sent');
+  // a capture saved from such a gauge says the same when it is opened
+  const r = await openFile(s, 'unread.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + info.replace('\n', '\r\n') + why, 'latin1'));
+  eq(r.label, 'CHIP NOT READ', 'an opened capture: the label');
+  has(r.verdict, 'nothing on the chip was changed', 'an opened capture: the words');
+  await rules(s);
+});
+
 test('old firmware with no FRAM ("FRAM: not available"): reported, nothing grabbed', async () => {
   const s = await session(new ScriptedGauge({ answers: { i: 'FRAM: not available\r\n' } }), { fake: {} });
   await connect(s);

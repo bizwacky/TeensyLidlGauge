@@ -197,7 +197,8 @@ given in each footprint's 3D model settings (most are under `Parts/`).
   `config.h`. Seeds from the FRAM fuel record at boot (sender fallback).
 - `src/fram.h/.cpp` - FM24V10 F-RAM driver: non-blocking I2C write queue
   (interrupt-driven via teensy4_i2c - the superloop never waits on the
-  bus), blocking reads for boot/console, shared CRC-16.
+  bus), blocking reads for boot/console (retried at power-up: a read that
+  fails then is never taken for an empty chip), shared CRC-16.
 - `src/fram_log.h/.cpp` - what the FRAM stores: the persistent fuel record
   (16 rotating CRC'd slots - kill-switch-proof) and the black-box flight
   recorder (~74 min circular log of every gauge field, PDM temperatures and
