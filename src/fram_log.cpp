@@ -208,7 +208,8 @@ struct __attribute__((packed)) LogRecord           // 44 B, the black box entry
 static_assert(sizeof(LogRecord) == 44, "log record must be exactly 44 bytes");
 static_assert(sizeof(LogRecord) <= FRAM_MAX_WRITE, "the FRAM write queue must hold a whole log record");
 static_assert(offsetof(FramHeader, crc) == sizeof(FramHeader) - 2 && offsetof(FuelRecord, crc) == sizeof(FuelRecord) - 2
-              && offsetof(LogPtrRecord, crc) == sizeof(LogPtrRecord) - 2 && offsetof(ImuCalRecord, crc) == sizeof(ImuCalRecord) - 2,
+              && offsetof(LogPtrRecord, crc) == sizeof(LogPtrRecord) - 2 && offsetof(ImuCalRecord, crc) == sizeof(ImuCalRecord) - 2
+              && offsetof(LogRecord, crc) == sizeof(LogRecord) - 2,
               "framReadRecord() takes the last two bytes of a record for its CRC");
 static_assert(ALARM_COUNT <= LOG_ALARM_BYTES * 8, "alarmBits holds one bit per alarm - widen it before adding more");
 static_assert(PDM_COUNT == 2 && PDM_MAX_OUTPUTS <= 16, "pdmEvent packs the box into 1 bit and the output into 4");
@@ -945,9 +946,13 @@ static CountStep dumpCountStep()
     const uint32_t idx      = (s_logIdx + LOG_CAPACITY - 1 - s_dumpStep) % LOG_CAPACITY;
     const uint32_t expected = s_logSeq - 1 - s_dumpStep;
     LogRecord      rec;
-    if (!framRead(logSlotAddr(idx), &rec, sizeof(rec)))
+    // Tried again if the transfer fails, and looked at twice if the bytes do
+    // not add up: one bad transfer must not end the dump, and one flipped
+    // bit must not pass for the place where history starts.
+    const FramRead got = framReadRecord(logSlotAddr(idx), &rec, sizeof(rec));
+    if (got == FRAM_READ_FAILED)
         return COUNT_READ_ERROR;
-    if (framCrc16(&rec, sizeof(rec) - 2) != rec.crc || rec.seq != expected)
+    if (got != FRAM_READ_GOOD || rec.seq != expected)
         return COUNT_DONE;
 
     s_dumpStep++;
@@ -1067,8 +1072,8 @@ static void csvStep()
     // and nothing has written to the log since: the recorder waits while a
     // dump runs. If it reads differently now, the bus handed over a bad byte,
     // and a row built from that would go out under a checksum that says "ok".
-    if (!framRead(logSlotAddr(idx), &r, sizeof(r))
-        || framCrc16(&r, sizeof(r) - 2) != r.crc
+    // So it is read again, up to three tries, before the dump is given up.
+    if (framReadRecord(logSlotAddr(idx), &r, sizeof(r)) != FRAM_READ_GOOD
         || r.seq != s_logSeq - s_dumpCount + s_dumpStep)
         {
         dumpStop("read-error", "ABORTED (read error)");
@@ -1110,7 +1115,7 @@ static void rawStep()
     raw[0] = (uint8_t)(addr >> 16);
     raw[1] = (uint8_t)(addr >> 8);
     raw[2] = (uint8_t)addr;
-    if (!framRead(addr, &raw[3], RAW_LINE_BYTES))
+    if (!framReadSure(addr, &raw[3], RAW_LINE_BYTES)) // (three tries: one bad transfer in 4096 must not cost the image)
         {
         dumpStop("read-error", "ABORTED (read error)");
         return;
@@ -1180,7 +1185,7 @@ static void printFuelSlots()
     for (uint8_t slot = 0; slot < FRAM_FUEL_SLOTS; slot++)
         {
         FuelRecord rec;
-        if (!framRead(FRAM_ADDR_FUEL + slot * sizeof(FuelRecord), &rec, sizeof(rec)))
+        if (!framReadSure(FRAM_ADDR_FUEL + slot * sizeof(FuelRecord), &rec, sizeof(rec)))
             { Serial.printf("  %2u: read error\n", slot); continue; }
         if (framCrc16(&rec, sizeof(rec) - 2) != rec.crc)
             { Serial.printf("  %2u: empty/invalid\n", slot); continue; }

@@ -2675,13 +2675,31 @@ class PowerUp(SimCase):
         self.assertEqual((info(said)["present"], info(said)["mounted"], info(said)["standdown"]), ("1", "0", "read"))
         self.assertNotIn(b"formatt", said)
         self.assertEqual(read(after), before)
-        # In a dump such a read ends the dump: the raw one used to go out whole and "ok" with a byte in it
-        # that was never read.
-        said = bench.sim("key:r", "shortread:5:1", "pump:20000", image=chip)[0]
+
+    def test_a_dump_asks_again_for_a_read_that_fails(self):
+        # One transfer in the thousands of a dump that fails, hangs or comes short used to end the dump - or
+        # worse: the raw dump went out whole and "ok" with a byte in it that was never read, and a bit flipped
+        # while the log dump looked for where history starts passed for that place (a short log, checksum good).
+        chip = self.chip()
+        raw = bench.sim("key:r", "pump:20000", image=chip)[0]
+        self.assertIn(b"crc32=%08X status=ok" % (zlib.crc32(read(chip)) & 0xFFFFFFFF), raw)
+        for step in ("shortread:5:1", "shortread:700:2", "failafter:11:1", "failafter:2001:2", "failafter:300:1:hang"):
+            self.assertEqual(bench.sim("key:r", step, "pump:20000", image=chip)[0], raw, step)
+        log = bench.sim("key:l", "pump:8000", image=chip)[0]
+        self.assertIn(b"#BBX CSV BEGIN rows=36", log)
+        for step in ("shortread:3:1", "shortread:40:2", "failafter:7:1", "failafter:90:2", "failafter:21:1:hang",
+                     "flipread:5", "flipread:50"):     # (37 reads look for where history starts, 36 send it)
+            self.assertEqual(bench.sim("key:l", step, "pump:8000", image=chip)[0], log, step)
+        hits = bench.sim("key:E", "pump:8000", image=chip)[0]
+        self.assertIn(b"impacts: dump done", hits)
+        for step in ("shortread:3:1", "failafter:9:2", "failafter:30:1:hang"):
+            self.assertEqual(bench.sim("key:E", step, "pump:8000", image=chip)[0], hits, step)
+        # three tries, and then it does end: a chip that will not be read is said to be that
+        said = bench.sim("key:r", "shortread:5:3", "pump:20000", image=chip)[0]
         self.assertIn(b"#BBX RAW END lines=5 ", said)
         self.assertIn(b"status=read-error", said)
         self.assertIn(b"raw: dump ABORTED (read error)", said)
-        said = bench.sim("key:l", "shortread:40:1", "pump:8000", image=chip)[0]
+        said = bench.sim("key:l", "shortread:40:3", "pump:8000", image=chip)[0]
         self.assertIn(b"ABORTED (read error)", said)
         self.assertNotIn(b"status=ok", said)
 

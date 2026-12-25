@@ -89,9 +89,12 @@ record). A try fails if the transfer ends in an error, if it never ends
 (a read is given up after 2 to 3 ms, a queued write after
 `FRAM_XFER_TIMEOUT_MS`, 5 ms; the bus is then reset), or if the bus driver
 hands back fewer bytes than were asked for without calling it an error -
-which, going by its source, it can (one byte short when its interrupt is
-served late); how often a real bus does any of these has not been
-measured.
+which, going by its source, it can: when its interrupt is served a few
+microseconds late at the end of a read (another interrupt - CAN, USB - in
+the way), the last byte or bytes are dropped. How often a real bus does
+any of these has not been measured. The dumps read the same way: a
+record or a line of chip that fails is asked for again, up to three tries,
+before a dump ends with `status=read-error`.
 That second look costs a power-up one more read for each slot that is
 empty - about 20 ms on a newly formatted chip, by the bus speed and not
 measured on the gauge - and no waiting: the 5 ms pause between tries
@@ -906,7 +909,7 @@ r   ->  raw: the whole chip as hex, 4096 lines (send 'q' to abort)
   (`FRAM console: ...`).
 * `status` is `ok`, `aborted` (a key was pressed), `read-error` (the chip
   did not answer, or a record no longer read as it had a moment before
-  when the dump counted it) or `stalled` (the reader took nothing for 5 s; this END
+  when the dump counted it - in three tries) or `stalled` (the reader took nothing for 5 s; this END
   line arrives when it starts reading again). **A capture is good only if
   status is `ok`, the count matches BEGIN and the CRC matches.** Otherwise
   throw it away and ask again.

@@ -563,7 +563,7 @@ void framEventsDumpPump()
         }
 
     uint8_t blk[MOTION_BLOCK_BYTES];
-    if (!framRead(blockAddr(slot, s_dumpBlock), blk, (size_t)frames * 3u + 3u))
+    if (!framReadSure(blockAddr(slot, s_dumpBlock), blk, (size_t)frames * 3u + 3u))
         {
         framEventsDumpAbort("ABORTED (read error)");
         return;
