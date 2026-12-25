@@ -3104,6 +3104,7 @@ class Grab(SimCase):
         out, err = self.grab(gauge, expect=1)
         self.assertIn("could not read its memory chip (FRAM) when it was switched on", err)
         self.assertIn("nothing on it was changed. Switch the gauge off and on, then grab again", err)
+        self.assertIn("the fuel figure on the chip is not kept up", err)     # what such a power-up costs besides
         self.assertNotIn("there is no log to read", err)
         self.assertEqual({k for _t, k in self.bench.keys()}, {b"i"})
         self.assertEqual(read(self.path("after.bin")), read(car))
@@ -3115,8 +3116,34 @@ class Grab(SimCase):
         gauge = bench.SimGauge(["--image", car, "key:X", "pump:300", "key:Y", "failwrites:3", "pump:500", "serve"])
         out, err = self.grab(gauge, expect=1)
         self.assertIn("a format of the gauge's memory chip (FRAM) did not complete", err)
-        self.assertIn("then format again (X, then Y, on its console)", err)
+        self.assertIn("it then formats the chip again by itself. If it does not - the old log is back - format again "
+                      "(X, then Y, on its console)", err)
         self.assertNotIn("nothing on it was changed", err)
+        self.assertNotIn("stopped answering", err)
+        # ... mostly because the bus went away, and then the gauge has given up on the chip as well (present=0):
+        # still a format that failed, not a gauge without a chip
+        gauge = bench.SimGauge(["--image", car, "key:X", "pump:300", "key:Y", "failafter:20:400", "pump:500", "serve"])
+        out, err = self.grab(gauge, expect=1)
+        self.assertIn("a format of the gauge's memory chip (FRAM) did not complete", err)
+        self.assertIn("and the chip has stopped answering since", err)
+        self.assertNotIn("FRAM is not available", err)
+        # A status line that does not say which it was (the firmware of a few commits only): neither is claimed.
+        said = bench.sim("key:i", "pump:300", image=car, boot_fail="2:3")[0]
+        line = [x for x in said.split(b"\n") if x.startswith(b"#BBX INFO")][-1].replace(b" standdown=read", b"")
+        self.assertNotIn(b"standdown", line)
+        gauge = bench.FakeGauge({b"i": line + b"\n", b"l": b"FRAM: not available\r\n"})
+        out, err = self.grab(gauge, expect=1)
+        self.assertIn("has left its memory chip (FRAM) alone since it was switched on: a read of it failed then, or a "
+                      "format did not complete - this firmware does not say which", err)
+        self.assertNotIn("nothing on it was changed", err)
+        # A terminal log of such a gauge has no dump in it - and has the gauge's own words for why.
+        log = self.path("console.txt")
+        with open(log, "wb") as f:
+            f.write(bench.sim("key:i", "pump:300", "key:X", "pump:300", "key:Y", "failwrites:3", "pump:500", "key:l",
+                              "pump:300", image=car)[0])
+        _out, err = self.tool("show", log, expect=1)
+        self.assertIn("nothing in it looks like a dump. The gauge's own words in it: \"FRAM: not available - the format "
+                      "could not be completed (writes did not read back). Switch the gauge off and on, then try again\"", err)
 
     def test_previous_firmware_without_a_chip(self):
         gauge = bench.FakeGauge({b"i": b"FRAM: not available\r\n", b"l": b"FRAM: not available\r\n"})

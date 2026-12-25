@@ -294,6 +294,7 @@ class CaptureParser:
         self._host_open = False
         self.saw_help = False       # the console's help text: firmware that knows no 'i'
         self.saw_unavailable = False
+        self.chip_words = None      # the gauge's last line about a chip it is not using, as it said it
         self.csv_blocks = []
         self.raw_blocks = []
         self.acks = 0               # "log: scanning ring" / "log: empty": the answer to 'l', at once
@@ -380,6 +381,9 @@ class CaptureParser:
             self.saw_help = True
         elif b"FRAM: not available" in line:
             self.saw_unavailable = True
+        if b"FRAM: not available - " in line or b"FRAM: WARNING " in line or b"FRAM: FORMAT FAILED" in line:
+            said = line.decode("ascii", "replace")
+            self.chip_words = said[said.index("FRAM: "):].strip()
         m = LEGACY_COUNT_RE.search(line)
         if m:
             self._legacy_announced = int(m.group(1))
@@ -2467,15 +2471,26 @@ def converse(gauge, args, say):
         say("firmware speaks dump format %s, record layout %s: %s of %s records, clock %s" % (
             info.get("proto"), info.get("layout"), info.get("records"), info.get("capacity"),
             info.get("rtc")))
+        # A read failed at power-up, or a format did not complete: the gauge leaves such a chip alone until its
+        # next power-up, and its status line says which (standdown=). A format mostly fails because the chip stops
+        # answering, and then the gauge has given up on it as well (present=0): still a failed format.
+        if info.get("mounted") != "1" and info.get("standdown") == "format":
+            raise Problem("a format of the gauge's memory chip (FRAM) did not complete - writes did not read back - "
+                          "and the gauge leaves the chip alone until it is switched off and on again%s: there is no "
+                          "log to read now. Switch the gauge off and on: it then formats the chip again by itself. If "
+                          "it does not - the old log is back - format again (X, then Y, on its console)"
+                          % ("" if info.get("present") == "1" else ", and the chip has stopped answering since"))
         if info.get("present") == "1" and info.get("mounted") == "0":
-            # (a read failed at power-up, or a format did not complete: the gauge leaves such a chip alone)
-            if info.get("standdown") == "format":
-                raise Problem("a format of the gauge's memory chip (FRAM) did not complete - writes did not read back - "
-                              "and the gauge leaves the chip alone until it is switched off and on again: there is no "
-                              "log to read now. Switch the gauge off and on, then format again (X, then Y, on its "
-                              "console)")
-            raise Problem("the gauge could not read its memory chip (FRAM) when it was switched on, and has left the chip "
-                          "as it is: nothing on it was changed. Switch the gauge off and on, then grab again")
+            if info.get("standdown") == "read":
+                raise Problem("the gauge could not read its memory chip (FRAM) when it was switched on, and has left the "
+                              "chip as it is: nothing on it was changed. Switch the gauge off and on, then grab again. "
+                              "(While it runs like this nothing is recorded, and the fuel figure on the chip is not kept "
+                              "up: after the next power-up the gauge's calculated fuel is the one from before this one, "
+                              "until the tank is next set full)")
+            # (only the firmware of a few commits, 63d1ebc to 829b1ce, sends this line without the field)
+            raise Problem("the gauge has left its memory chip (FRAM) alone since it was switched on: a read of it failed "
+                          "then, or a format did not complete - this firmware does not say which. Switch the gauge off "
+                          "and on, then grab again")
         if info.get("present") != "1" or info.get("mounted") != "1":
             raise Problem("the gauge says its FRAM is not available - there is no log to read")
         state = recorder_state(info)
@@ -2721,7 +2736,8 @@ def rows_from_file(path):
 def _why_not(parser):
     reasons = ["log dump: " + b.verdict()[1] for b in parser.csv_blocks]
     reasons += ["chip image dump: " + b.verdict()[1] for b in parser.raw_blocks]
-    return ": " + "; ".join(reasons) if reasons else " - nothing in it looks like a dump"
+    said = ". The gauge's own words in it: \"%s\"" % parser.chip_words if parser.chip_words else ""
+    return (": " + "; ".join(reasons) if reasons else " - nothing in it looks like a dump") + said
 
 
 def cmd_show(args):

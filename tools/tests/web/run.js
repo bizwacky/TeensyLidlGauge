@@ -888,8 +888,8 @@ test('no FRAM: present=0 / mounted=0 is reported as "no memory chip", and Grab i
   await rules(s);
 });
 
-test('a chip the gauge could not read at power-up (present=1 / mounted=0): said as that, with what to do, and Grab is not offered', async () => {
-  const info = '#BBX INFO proto=1 layout=5 recsize=44 capacity=2210 chip=131072 present=1 mounted=0 records=0 nextseq=1 nextidx=0 session=1 logging=0 rtc=unset uptime=7 held=0 offrec=0 offmax=300\n';
+test('a chip the gauge could not read at power-up (standdown=read): said as that, with what to do, and Grab is not offered', async () => {
+  const info = '#BBX INFO proto=1 layout=5 recsize=44 capacity=2210 chip=131072 present=1 mounted=0 records=0 nextseq=1 nextidx=0 session=1 logging=0 rtc=unset uptime=7 held=0 offrec=0 offmax=300 standdown=read\n';
   const why = 'FRAM: not available - the chip could not be read at power-up and is left as it is. Switch the gauge off and on, then try again\r\n';
   const s = await session(new ScriptedGauge({ answers: { i: info, l: why, r: why } }), { fake: {} });
   await connect(s);
@@ -897,6 +897,7 @@ test('a chip the gauge could not read at power-up (present=1 / mounted=0): said 
   has(st.facts, 'it could not read its memory chip (FRAM) when it was switched on', 'what the page says');
   has(st.facts, 'nothing on it was changed', 'and that nothing is lost');
   has(st.facts, 'switched off and on again', 'and what to do');
+  has(st.facts, 'the fuel figure on the chip is not kept up', 'and what such a power-up costs besides');
   lacks(st.facts, 'no working memory chip', 'not called a missing chip');
   has(st.status, 'Switch it off and on', 'status');
   eq(await s.page.isDisabled('#btnGrab'), true, 'Grab is disabled');
@@ -905,6 +906,24 @@ test('a chip the gauge could not read at power-up (present=1 / mounted=0): said 
   const r = await openFile(s, 'unread.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + info.replace('\n', '\r\n') + why, 'latin1'));
   eq(r.label, 'CHIP NOT READ', 'an opened capture: the label');
   has(r.verdict, 'nothing on the chip was changed', 'an opened capture: the words');
+  has(r.verdict, 'the fuel figure on the chip is not kept up', 'an opened capture: the fuel figure');
+  await rules(s);
+});
+
+test('a status line that does not say why the chip is left alone (firmware of a few commits): neither cause is claimed', async () => {
+  const info = '#BBX INFO proto=1 layout=5 recsize=44 capacity=2210 chip=131072 present=1 mounted=0 records=0 nextseq=1 nextidx=0 session=1 logging=0 rtc=unset uptime=7 held=0 offrec=0 offmax=300\n';
+  const s = await session(new ScriptedGauge({ answers: { i: info, l: 'FRAM: not available\r\n', r: 'FRAM: not available\r\n' } }), { fake: {} });
+  await connect(s);
+  const st = await state(s.page);
+  has(st.facts, 'it has left its memory chip (FRAM) alone since it was switched on', 'what the page says');
+  has(st.facts, 'this firmware does not say which', 'and that it cannot tell');
+  lacks(st.facts, 'nothing on it was changed', 'not said to be untouched: that firmware sent the same line after a failed format');
+  lacks(st.facts, 'no working memory chip', 'not called a missing chip');
+  has(st.status, 'has left its memory chip alone', 'status');
+  eq(await s.page.isDisabled('#btnGrab'), true, 'Grab is disabled');
+  const r = await openFile(s, 'alone.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + info.replace('\n', '\r\n') + 'FRAM: not available\r\n', 'latin1'));
+  eq(r.label, 'CHIP LEFT ALONE', 'an opened capture: the label');
+  lacks(r.verdict, 'nothing on the chip was changed', 'an opened capture: not said to be untouched');
   await rules(s);
 });
 
@@ -915,7 +934,9 @@ test('a format that did not complete (standdown=format): not passed off as a chi
   await connect(s);
   const st = await state(s.page);
   has(st.facts, 'a format of its memory chip (FRAM) did not complete', 'what the page says');
-  has(st.facts, 'format again from a serial console (X, then Y)', 'and what to do');
+  has(st.facts, 'it then formats the chip again by itself', 'and what to do');
+  has(st.facts, 'format again from a serial console (X, then Y)', '... or, if it does not');
+  lacks(st.facts, 'stopped answering', 'the chip still answers');
   lacks(st.facts, 'nothing on it was changed', 'not said to be untouched');
   lacks(st.facts, 'no working memory chip', 'not called a missing chip');
   has(st.status, 'format of the gauge\'s memory chip did not complete', 'status');
@@ -924,9 +945,52 @@ test('a format that did not complete (standdown=format): not passed off as a chi
   const r = await openFile(s, 'format.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + info.replace('\n', '\r\n') + why, 'latin1'));
   eq(r.label, 'FORMAT FAILED', 'an opened capture: the label');
   lacks(r.verdict, 'nothing on the chip was changed', 'an opened capture: not said to be untouched');
-  // standdown=read is the read that failed at power-up, as is a status line that does not say
-  const read = await openFile(s, 'read.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + info.replace('standdown=format', 'standdown=read').replace('\n', '\r\n') + why, 'latin1'));
+  // standdown=read is the read that failed at power-up
+  const unread = 'FRAM: not available - the chip could not be read at power-up and is left as it is. Switch the gauge off and on, then try again\r\n';
+  const read = await openFile(s, 'read.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + info.replace('standdown=format', 'standdown=read').replace('\n', '\r\n') + unread, 'latin1'));
   eq(read.label, 'CHIP NOT READ', 'standdown=read: the label');
+  await rules(s);
+});
+
+test('a format cut short by a chip that stopped answering (present=0, standdown=format): still a failed format, not a gauge without a chip', async () => {
+  const info = '#BBX INFO proto=1 layout=5 recsize=44 capacity=2210 chip=131072 present=0 mounted=0 records=0 nextseq=1 nextidx=0 session=1 logging=0 rtc=unset uptime=7 held=0 offrec=0 offmax=300 standdown=format\n';
+  const why = 'FRAM: not available - the format could not be completed (writes did not read back) - and the chip has since stopped answering. Switch the gauge off and on, then try again\r\n';
+  const s = await session(new ScriptedGauge({ answers: { i: info, l: why, r: why } }), { fake: {} });
+  await connect(s);
+  const st = await state(s.page);
+  has(st.facts, 'a format of its memory chip (FRAM) did not complete', 'what the page says');
+  has(st.facts, 'and the chip has stopped answering since', 'and that the chip is silent now');
+  has(st.facts, 'it then formats the chip again by itself', 'and what to do');
+  lacks(st.facts, 'no working memory chip', 'not called a missing chip');
+  has(st.status, 'format of the gauge\'s memory chip did not complete', 'status');
+  eq(await s.page.isDisabled('#btnGrab'), true, 'Grab is disabled');
+  eq(s.gauge.keys, 'i', 'keys sent');
+  const r = await openFile(s, 'gone.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + info.replace('\n', '\r\n') + why, 'latin1'));
+  eq(r.label, 'FORMAT FAILED', 'an opened capture: the label');
+  await rules(s);
+});
+
+test('a terminal log whose last status line is older than the trouble: the gauge\'s own words say what happened', async () => {
+  const ok = '#BBX INFO proto=1 layout=5 recsize=44 capacity=2210 chip=131072 present=1 mounted=1 records=36 nextseq=37 nextidx=36 session=3 logging=0 rtc=15:03:00 uptime=7 held=0 offrec=0 offmax=300 standdown=no\r\n';
+  const failed = 'FORMAT ARMED: send \'Y\' within 5 s to erase the FRAM\r\nFRAM: formatting (header, fuel slots, log pointer, IMU level calibration, impact captures)...\r\n'
+    + 'FRAM: WARNING the format could not be completed (writes did not read back). No black box and no fuel memory until the gauge is switched off and on again\r\n'
+    + 'FRAM: FORMAT FAILED - switch the gauge off and on. It then formats the chip by itself; if the old log is still there instead, send X then Y again\r\n'
+    + 'FRAM: not available - the format could not be completed (writes did not read back). Switch the gauge off and on, then try again\r\n';
+  const unread = 'FRAM: not available - the chip could not be read at power-up and is left as it is. Switch the gauge off and on, then try again\r\n';
+  const s = await session(new ScriptedGauge({}), { fake: {} });
+  // the status line was asked for before the format failed: it still says "mounted"
+  let r = await openFile(s, 'a.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + ok + failed, 'latin1'));
+  eq(r.label, 'FORMAT FAILED', 'a format that failed after the status line');
+  lacks(r.verdict, 'no working memory chip', 'not called a missing chip');
+  // no status line at all in the log, only the answer to a key
+  r = await openFile(s, 'b.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + ok.replace('mounted=1', 'mounted=0').replace('standdown=no', 'standdown=read') + unread, 'latin1'));
+  eq(r.label, 'CHIP NOT READ', 'a chip that was not read');
+  // the trouble, then a power-up that went well and no dump: the newer word counts, and there is simply no log here
+  r = await openFile(s, 'c.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + failed + '=== Rally CAN Gauge ===\r\n' + ok, 'latin1'));
+  eq(r.label, 'NO LOG', 'a later status line that is healthy');
+  // a chip that stopped answering while the gauge ran: the bare line, as ever
+  r = await openFile(s, 'd.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + ok + 'FRAM: not available\r\n', 'latin1'));
+  eq(r.label, 'NO MEMORY CHIP', 'the bare line after a healthy status line');
   await rules(s);
 });
 
