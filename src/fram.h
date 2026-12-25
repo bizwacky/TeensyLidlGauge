@@ -58,7 +58,8 @@ bool framWriteAsync(uint32_t addr, const void* src, uint8_t len);
 
 // Blocking read of len bytes. Drains the write queue first, so a read issued
 // after a write is guaranteed to see that write's data. Boot + console use
-// only - never call this on the fast tick. Returns false on any bus error.
+// only - never call this on the fast tick. Returns false on any bus error,
+// and on a read the bus driver ended without one but short of len bytes.
 bool framRead(uint32_t addr, void* dst, size_t len);
 
 // The same, tried up to FRAM_READ_TRIES times: for the reads at power-up,
@@ -75,9 +76,10 @@ bool framReadSure(uint32_t addr, void* dst, size_t len);
 // strength of a read that did not happen.
 //   FRAM_READ_GOOD     the record is in dst, and its CRC holds
 //   FRAM_READ_DAMAGED  the chip holds something else there: it gave the same
-//                      bytes twice, and they do not add up
+//                      bytes twice (in any two of the tries), and they do
+//                      not add up
 //   FRAM_READ_FAILED   no telling: the transfers failed, or what came back
-//                      differed from one try to the next
+//                      differed in every try
 // len is at most FRAM_MAX_WRITE. Boot and console use only.
 enum FramRead : uint8_t { FRAM_READ_GOOD, FRAM_READ_DAMAGED, FRAM_READ_FAILED };
 FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len);

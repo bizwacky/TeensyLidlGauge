@@ -23,12 +23,20 @@
 
 // Read every slot's header, so the store knows what the chip holds and
 // which capture id comes next. Called by framLogInit() once the chip is
-// mounted (after a format, if one was needed).
+// mounted (after a format, if one was needed). A slot whose headers could
+// not be READ is asked a second time; if that fails too, the store stays
+// off for this power-up - no capture is written, listed or cleared, because
+// the slot may hold one - while the black box itself records as usual.
 void framEventsMount();
 
 // Blank every slot. Called by the chip format; blocking, console/boot only.
 // True only if every slot was read back blank.
 bool framEventsFormat();
+
+// True while impacts are stored on the chip. False without a usable chip,
+// and for the power-up in which a slot could not be read (framEventsMount):
+// an impact then has no capture to its number.
+bool framEventsStoring();
 
 // The chip is not to be used any more until the next power-up (a format that
 // did not complete): no capture is stored, listed or dumped from here on.

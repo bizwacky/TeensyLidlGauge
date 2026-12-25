@@ -21,15 +21,24 @@
 // (fake/Arduino.h), the "sensor values" are fixed formulas of it, and
 // nothing reads the wall clock.
 //
-//   sim [--image in.bin] [--save out.bin] [--no-debug] [--boot-fail SKIP:N] [--boot-flip N] step...
+//   sim [--image in.bin] [--save out.bin] [--no-debug] [--boot-fail SKIP:N[:hang]] [--boot-flip N]
+//       [--boot-short SKIP:N] step...
 //
 //   --boot-fail SKIP:N   at power-up, N I2C transfers fail after the first
 //             SKIP have gone through. A read is two transfers (the address,
 //             then the data), and power-up reads in this order: the probe,
 //             the header, log pointer slot 0, log pointer slot 1 - so 2:1
-//             fails the header read once, and 6:1 the read of pointer slot 1
+//             fails the header read once, and 6:1 the read of pointer slot 1.
+//             They end in an error (a NACK: the chip did not answer); with
+//             :hang after it they never end at all (a wedged bus), and the
+//             firmware has to time out and reset the bus. Given more than
+//             once, each further stretch counts its SKIP from the end of
+//             the one before
 //   --boot-flip N   the Nth read at power-up arrives with one bit flipped
 //             (1 is the probe, 2 the header, 3 and 4 the log pointer slots)
+//   --boot-short SKIP:N   at power-up, N reads come one byte short with no
+//             error, after the first SKIP have gone through (1:1 is the
+//             header once, 1:2 the header twice running)
 //
 //   clock:HH:MM:SS  set the RTC          clock:unset   RTC never set
 //   idle:N    N seconds powered, ECU talking, engine stopped, no alarms
@@ -59,7 +68,11 @@
 //   txexact   report transmit room to the byte (stricter than the Teensy)
 //   fail:N    the next N I2C transfers fail
 //   failafter:SKIP:N   ...the N after the next SKIP (to pick one transfer out
-//             of a format)
+//             of a format); failafter:SKIP:N:hang - they never end (see
+//             --boot-fail)
+//   shortread:SKIP:N   N reads come one byte short, after the next SKIP
+//   calsave   what a finished LEVEL SET does to the chip: the level
+//             calibration is saved (the gesture itself is not simulated)
 //   failwrites:N  the next N writes to the chip fail, while reads work
 //   flipread:N    the Nth read from now arrives with one bit flipped
 //   tear:N    the next log record write stops after N bytes and the power is
@@ -512,10 +525,19 @@ int main(int argc, char** argv)
         else if (a == "--boot-fail" && i + 1 < argc)
             {
             unsigned skip, count;
+            char     kind[8] = "";
+            const int got = sscanf(argv[++i], "%u:%u:%7s", &skip, &count, kind);
+            if (got < 2 || (got == 3 && strcmp(kind, "hang") != 0))
+                { fprintf(stderr, "sim: bad --boot-fail '%s' (SKIP:N or SKIP:N:hang)\n", argv[i]); return 2; }
+            Master.failLater(skip, count, got == 3); // given twice: the second stretch follows the first
+            }
+        else if (a == "--boot-short" && i + 1 < argc)
+            {
+            unsigned skip, count;
             if (sscanf(argv[++i], "%u:%u", &skip, &count) != 2)
-                { fprintf(stderr, "sim: bad --boot-fail '%s' (SKIP:N)\n", argv[i]); return 2; }
-            Master.failSkip = skip;
-            Master.failNext = count;
+                { fprintf(stderr, "sim: bad --boot-short '%s' (SKIP:N)\n", argv[i]); return 2; }
+            Master.shortSkip = skip;
+            Master.shortNext = count;
             }
         else                                     steps.push_back(a);
         }
@@ -532,10 +554,6 @@ int main(int argc, char** argv)
     advanceClock();
     framInit();
     framLogInit();
-#ifndef SIM_LEGACY
-    motionInit(); // restores the level calibration - must follow framLogInit
-#endif
-    alarmsInit(); // gives the run-time alarm names their placeholder text
     double rem, burned;
     if (framFuelLoad(rem, burned)) // what fuelCalcInit() does with the record
         {
@@ -544,6 +562,10 @@ int main(int argc, char** argv)
         s_fuelValid     = true;
         Serial.printf("Fuel calc restored from FRAM: %.2f gal\n", rem);
         }
+#ifndef SIM_LEGACY
+    motionInit(); // restores the level calibration - must follow framLogInit
+#endif
+    alarmsInit(); // gives the run-time alarm names their placeholder text
 
     for (const std::string& step : steps)
         {
@@ -571,16 +593,32 @@ int main(int argc, char** argv)
         else if (verb == "host")  { s_hostRate = arg.empty() ? (size_t)-1 : (size_t)num; }
         else if (verb == "txbuf") { Serial.txLimit = num; }
         else if (verb == "txexact") { Serial.txExact = true; }
-        else if (verb == "fail")  { Master.failSkip = 0; Master.failNext = num; }
+        else if (verb == "fail")  { Master.failSkip = 0; Master.failNext = num; Master.failHang = false; }
         else if (verb == "failwrites") { Master.failWrites = num; }
         else if (verb == "flipread")   { Master.flipRead = num; }
         else if (verb == "failafter")
             {
             unsigned skip, count;
-            if (sscanf(arg.c_str(), "%u:%u", &skip, &count) != 2)
-                { fprintf(stderr, "sim: bad failafter '%s' (SKIP:N)\n", arg.c_str()); return 2; }
+            char     kind[8] = "";
+            const int got = sscanf(arg.c_str(), "%u:%u:%7s", &skip, &count, kind);
+            if (got < 2 || (got == 3 && strcmp(kind, "hang") != 0))
+                { fprintf(stderr, "sim: bad failafter '%s' (SKIP:N or SKIP:N:hang)\n", arg.c_str()); return 2; }
             Master.failSkip = skip;
             Master.failNext = count;
+            Master.failHang = got == 3;
+            }
+        else if (verb == "calsave")
+            {
+            const float up[3] = { 0.0f, 0.0f, 1.0f };
+            framImuCalSave(up);
+            }
+        else if (verb == "shortread")
+            {
+            unsigned skip, count;
+            if (sscanf(arg.c_str(), "%u:%u", &skip, &count) != 2)
+                { fprintf(stderr, "sim: bad shortread '%s' (SKIP:N)\n", arg.c_str()); return 2; }
+            Master.shortSkip = skip;
+            Master.shortNext = count;
             }
         else if (verb == "tear" || verb == "tearptr" || verb == "tearfuel")
             {
@@ -656,10 +694,11 @@ int main(int argc, char** argv)
         fprintf(stderr, "sim: cannot write %s\n", imageOut);
         return 2;
         }
-    fprintf(stderr, "sim: %lu s run, log %lu/%lu, session %u, next seq %lu, tx overruns %lu, i2c transfers %lu, waited %lu ms\n",
+    fprintf(stderr, "sim: %lu s run, log %lu/%lu, session %u, next seq %lu, tx overruns %lu, i2c transfers %lu, waited %lu ms, "
+                    "turned away %lu\n",
             (unsigned long)s_runSecs, (unsigned long)g_data.fram.logRecords,
             (unsigned long)g_data.fram.logCapacity, g_data.fram.session,
             (unsigned long)g_data.fram.logSeq, (unsigned long)Serial.txOverruns,
-            (unsigned long)Master.transfers, (unsigned long)g_simWaitedMs);
+            (unsigned long)Master.transfers, (unsigned long)g_simWaitedMs, (unsigned long)Master.turnedAway);
     return 0;
     }

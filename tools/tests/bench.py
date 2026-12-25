@@ -50,19 +50,24 @@ def build_sim():
     return None
 
 
-def sim(*steps, image=None, save=None, debug=False, boot_fail=None, boot_flip=None):
+def sim(*steps, image=None, save=None, debug=False, boot_fail=None, boot_flip=None, boot_short=None):
     """One power cycle of the virtual gauge. Returns (what the host received, the sim's notes).
-    boot_fail "SKIP:N": at power-up, N transfers on the chip's bus fail after the first SKIP.
-    boot_flip N: the Nth read at power-up arrives with one bit flipped."""
+    boot_fail "SKIP:N": at power-up, N transfers on the chip's bus fail after the first SKIP
+    ("SKIP:N:hang": they never end, and the firmware has to time out). A list of them: each
+    further stretch counts its SKIP from the end of the one before.
+    boot_flip N: the Nth read at power-up arrives with one bit flipped.
+    boot_short "SKIP:N": N reads at power-up come one byte short with no error, after the first SKIP."""
     cmd = [SIM]
     if image:
         cmd += ["--image", image]
     if save:
         cmd += ["--save", save]
-    if boot_fail:
-        cmd += ["--boot-fail", boot_fail]
+    for stretch in ([boot_fail] if isinstance(boot_fail, str) else boot_fail or []):
+        cmd += ["--boot-fail", stretch]
     if boot_flip:
         cmd += ["--boot-flip", str(boot_flip)]
+    if boot_short:
+        cmd += ["--boot-short", boot_short]
     if not debug:
         cmd.append("--no-debug")
     done = subprocess.run(cmd + list(steps), stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=120)

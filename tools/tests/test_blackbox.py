@@ -2552,6 +2552,10 @@ class PowerUp(SimCase):
         # a header that does not read at all: three tries, a pause before the second and the third - and then
         # the chip is left alone, with nothing more read from it
         self.assertEqual(cost(used, boot_fail="2:3"), (5, 10))
+        # a chip that stops answering for good once the log pointers are read: eight transfers fail, with a pause
+        # after five of them, and that is all - nothing waits for a chip that has been given up (every record
+        # still to be read used to cost 10 ms: a third of a second in all)
+        self.assertEqual(cost(used, boot_fail="8:400"), (16, 25))
 
     def test_a_chip_that_cannot_be_read_at_power_up_is_left_alone(self):
         chip = self.chip()
@@ -2597,9 +2601,10 @@ class PowerUp(SimCase):
         self.assertIn(b"FRAM: formatted - log holds 2210 records", said)
         other = self.path("other.bin")
         for k in range(self.count(notes, "i2c transfers")):
-            again = bench.sim("key:i", "pump:300", save=other, boot_fail="%d:1" % k)[0]
-            self.assertEqual(again, said, k)
-            self.assertEqual(read(other), read(clean), k)
+            for how in ("%d:1", "%d:1:hang"):   # it ends in an error, or it never ends
+                again = bench.sim("key:i", "pump:300", save=other, boot_fail=how % k)[0]
+                self.assertEqual(again, said, how % k)
+                self.assertEqual(read(other), read(clean), how % k)
         # a header that reads as empty once, and then not at all, is no virgin chip: nothing is written on one read
         blank = b"\xff" * 131072
         for steps in (["key:i", "pump:300"], ["key:i", "pump:300", "alarm:10"]):
@@ -2614,6 +2619,202 @@ class PowerUp(SimCase):
         self.assertIn(b"FRAM: WARNING the format could not be completed (writes did not read back)", again)
         self.assertEqual((info(again)["mounted"], info(again)["standdown"]), ("0", "format"))
         self.assertEqual(read(other), blank)
+
+    def test_a_transfer_that_never_ends_is_tried_again(self):
+        # A transfer that ends in an error leaves the bus driver ready for the next. One that never ends does
+        # not: the firmware times out and resets the bus, and the driver - still "busy" by its own books -
+        # turned the next request away unsent. That request was the retry: of three tries, two.
+        chip = self.chip()
+        before, after = read(chip), self.path("after.bin")
+        clean = bench.sim(*self.ASK, image=chip)[0]
+        want = info(clean)
+        for k in range(self.at_power_up(chip)[0]):
+            said, notes = bench.sim(*self.ASK, image=chip, save=after, boot_fail="%d:1:hang" % k)
+            self.assertEqual(said, clean, "transfer %d hung" % k)
+            self.assertEqual(read(after), before, "transfer %d hung" % k)
+            self.assertEqual(self.count(notes, "turned away"), 1, k)    # the bus reset's own empty request
+        # two that hang, on the probe, the header or a log pointer: the third try reads it
+        for fail in ("0:2:hang", "2:2:hang", "4:2:hang", "6:2:hang"):
+            said, notes = bench.sim("key:i", "pump:300", image=chip, boot_fail=fail)
+            self.assertEqual(info(said), want, fail)
+            self.assertEqual(self.count(notes, "turned away"), 2, fail)
+        # three: no telling what the chip holds, and it is left alone
+        said = bench.sim("key:i", "pump:300", image=chip, save=after, boot_fail="2:3:hang")[0]
+        self.assertEqual((info(said)["present"], info(said)["mounted"], info(said)["standdown"]), ("1", "0", "read"))
+        self.assertEqual(read(after), before)
+
+    def test_a_write_that_never_ends_costs_that_write_only(self):
+        # While recording: a queued write that hangs is given up after 5 ms. The request the driver then turned
+        # away was the next one in the queue - a record, its pointer or a fuel save went with it, uncounted
+        # for what it was.
+        chip = self.chip()
+        steps = ["clock:16:00:00", "drive:10", None, "drive:10"]
+        clean = self.count(bench.sim(*[s for s in steps if s], image=chip)[1], "i2c transfers")
+        for k in range(8):
+            run = [s or "failafter:%d:1:hang" % k for s in steps]
+            said, notes = bench.sim(*run, image=chip, debug=True)
+            self.assertEqual(self.count(notes, "i2c transfers"), clean, k)      # every other write went out
+            self.assertEqual(self.count(notes, "turned away"), 1, k)
+            self.assertEqual(re.findall(rb" err=(\d+) ", said)[-1], b"1", k)    # one transfer failed, and one is counted
+
+    def test_a_read_that_comes_short_is_not_the_chips_word(self):
+        # The bus driver can end a read one byte short and call it finished without an error. The byte that did
+        # not come was whatever the buffer held - after a first short read, that read's own last byte. So two
+        # short reads of a good header agreed with each other: "damaged, twice the same" - and the chip was
+        # formatted.
+        chip = self.chip()
+        before, after = read(chip), self.path("after.bin")
+        clean = bench.sim(*self.ASK, image=chip)[0]
+        for n in range(self.at_power_up(chip)[1]):
+            for count in (1, 2):
+                said = bench.sim(*self.ASK, image=chip, save=after, boot_short="%d:%d" % (n, count))[0]
+                self.assertEqual(said, clean, (n, count))
+                self.assertEqual(read(after), before, (n, count))
+        # three in a row: nothing is known - and nothing is done
+        said = bench.sim("key:i", "pump:300", image=chip, save=after, boot_short="1:3")[0]
+        self.assertEqual((info(said)["present"], info(said)["mounted"], info(said)["standdown"]), ("1", "0", "read"))
+        self.assertNotIn(b"formatt", said)
+        self.assertEqual(read(after), before)
+        # In a dump such a read ends the dump: the raw one used to go out whole and "ok" with a byte in it
+        # that was never read.
+        said = bench.sim("key:r", "shortread:5:1", "pump:20000", image=chip)[0]
+        self.assertIn(b"#BBX RAW END lines=5 ", said)
+        self.assertIn(b"status=read-error", said)
+        self.assertIn(b"raw: dump ABORTED (read error)", said)
+        said = bench.sim("key:l", "shortread:40:1", "pump:8000", image=chip)[0]
+        self.assertIn(b"ABORTED (read error)", said)
+        self.assertNotIn(b"status=ok", said)
+
+    def test_a_damaged_record_is_known_for_one_despite_a_flipped_bit(self):
+        # A record that IS damaged is believed to be when the chip gives the same bytes twice. A bit flipped in
+        # the second look made that "A, A', A" - the third look agreed with the first, and nobody compared them:
+        # no telling, so the whole chip was left alone for that power-up.
+        torn = self.make("torn.bin", "clock:16:00:00", "drive:10", "tearptr:7", "drive:4", image=self.chip())
+        want = info(bench.sim("key:i", "pump:300", image=torn)[0])
+        self.assertEqual((want["mounted"], want["standdown"]), ("1", "no"))
+        after = self.path("after.bin")
+        for n in range(1, 9):       # the probe, the header, and every look at the two log pointers
+            said = bench.sim("key:i", "pump:300", image=torn, save=after, boot_flip=n)[0]
+            self.assertEqual(info(said), want, n)
+            self.assertEqual(read(after), read(torn), n)
+        # a virgin chip: a flipped bit in either look at its header, and it is formatted all the same
+        for n in (2, 3):
+            self.assertIn(b"FRAM: formatted - log holds 2210 records", bench.sim("key:i", "pump:300", boot_flip=n)[0], n)
+
+    def test_a_capture_slot_that_cannot_be_read_is_not_taken_for_empty(self):
+        chip = self.chip()
+        hit = ["imu:0.3,-0.1", "drive:4", "hit:9.0", "drive:8", "key:e", "pump:600"]
+        # Both header copies of slot 0 fail all three tries, and then the bus is back. The slot was entered as
+        # empty: the next impact went on top of the capture in it, under its number.
+        said = bench.sim(*hit, image=chip, boot_fail="8:6")[0]
+        self.assertIn(b"FRAM: 1 impact capture(s) on the chip, newest #1", said)    # asked again, and there it is
+        self.assertIn(b"IMPACT #2: recording to slot 1", said)
+        self.assertIn(b"impact 1 (slot 0): complete, 100/100 blocks, session 1 at 14:20:30", said)
+        self.assertIn(b"impacts: 2 of 8 slots used", said)
+        # If it cannot be read the second time either (the seven empty slots between are 56 transfers), what it
+        # holds is not known. No capture is stored in that power-up; the black box records as ever.
+        after = self.path("after.bin")
+        said = bench.sim("key:e", "pump:300", "key:E", "pump:300", *(hit + ["key:C", "pump:300", "key:Y", "pump:300",
+                         "key:i", "pump:300"]), image=chip, save=after, boot_fail=["8:6", "56:6"])[0]
+        self.assertIn(b"FRAM: WARNING impact capture slot 0 could not be read at power-up. The captures on the chip are "
+                      b"left as they are, and new impacts are not stored until the gauge is switched off and on again", said)
+        self.assertNotIn(b"IMPACT #", said)
+        self.assertEqual(said.count(b"impacts: not available - a capture slot could not be read at power-up. They are "
+                                    b"still on the chip (a raw dump, 'r', has them)"), 4)      # e, E, e, and C then Y
+        now = info(said)
+        self.assertEqual((now["present"], now["mounted"], now["standdown"], now["logging"]), ("1", "1", "no", "1"))
+        self.assertGreater(int(now["records"]), int(info(bench.sim("key:i", "pump:300", image=chip)[0])["records"]))
+        self.assertEqual(read(after)[blackbox.ADDR_EVENTS:], read(chip)[blackbox.ADDR_EVENTS:])    # not a byte of them
+        again = bench.sim("key:e", "pump:600", image=after)[0]
+        self.assertIn(b"impact 1 (slot 0): complete, 100/100 blocks, session 1 at 14:20:30", again)
+        self.assertIn(b"impacts: 1 of 8 slots used", again)
+        # The black box has the hit - and no capture number to it: the number it would have borne is not
+        # on the chip, or is another impact's there.
+        rows = [dict(zip(blackbox.CSV_FIELDS, r.split(","))) for r in blackbox.Image(read(after)).csv().splitlines()[1:]]
+        mine = [r for r in rows if r["session"] == rows[-1]["session"]]
+        self.assertGreater(max(float(r["g_peak"] or 0) for r in mine), 8.0)
+        self.assertEqual({r["impact"] for r in mine}, {""})
+        # A format takes what could not be read with the rest, and captures are stored again.
+        said = bench.sim("key:X", "pump:300", "key:Y", "pump:500", "key:e", "pump:300", *hit, image=chip,
+                         boot_fail=["8:6", "56:6"])[0]
+        self.assertIn(b"FRAM: format complete", said)
+        self.assertNotIn(b"impacts: not available", said)
+        self.assertIn(b"impacts: none stored", said)
+        self.assertIn(b": recording to slot 0", said)
+        self.assertIn(b"impacts: 1 of 8 slots used", said)
+
+    def test_a_level_calibration_that_cannot_be_read_is_not_written_over(self):
+        def numbers(image):     # the record numbers in the two calibration slots (FRAM_ADDR_IMUCAL in config.h)
+            return [struct.unpack_from("<I", read(image), 0x0240 + 32 * slot)[0] for slot in (0, 1)]
+        chip = self.make("cal.bin", "calsave", "pump:50", image=self.chip())
+        self.assertEqual(numbers(chip), [0, 1])
+        self.assertIn(b"IMU: level calibration restored", bench.sim("pump:1", image=chip)[0])
+        last = self.at_power_up(chip)[0] - 2        # its slot is the last thing a power-up reads
+        after = self.path("after.bin")
+        # it fails three times: asked again, and there it is. A LEVEL SET then goes to the other slot, as number 2
+        said = bench.sim("calsave", "pump:50", image=chip, save=after, boot_fail="%d:3" % last)[0]
+        self.assertIn(b"IMU: level calibration restored", said)
+        self.assertNotIn(b"NOT saved", said)
+        self.assertEqual(numbers(after), [2, 1])
+        # and three times more: no record was found and one could not be read, so the number a new one has to
+        # outrank is not known. Saved as number 1 it would lose to an older record at the next power-up.
+        said = bench.sim("calsave", "pump:50", image=chip, save=after, boot_fail=["%d:3" % last, "4:3"])[0]
+        self.assertIn(b"IMU: no level calibration", said)
+        self.assertIn(b"IMU: level calibration NOT saved - the chip's calibration records could not be read at power-up", said)
+        self.assertEqual(read(after), read(chip))
+        self.assertIn(b"IMU: level calibration restored", bench.sim("pump:1", image=after)[0])
+
+    def test_a_format_that_stops_half_way_is_done_again_at_the_next_power_up(self):
+        # The header used to be written first: a format cut short left a chip that looked formatted, with the old
+        # log pointer (the old log back in full, and nothing said) or old fuel records still on it.
+        chip = self.chip()
+        fmt = ["key:X", "pump:300", "key:Y"]
+        said, notes = bench.sim(*(fmt + ["pump:500"]), image=chip)
+        transfers = self.count(notes, "i2c transfers") - self.at_power_up(chip)[0]
+        half, other = self.path("half.bin"), self.path("other.bin")
+        tail = ["pump:500", "key:i", "pump:300", "key:l", "pump:300"]
+        for k in range(transfers):      # the bus goes away for good at this transfer of the format
+            said = bench.sim(*(fmt + ["failafter:%d:400" % k] + tail), image=chip, save=half)[0]
+            self.assertIn(b"FRAM: FORMAT FAILED", said, k)
+            now = info(said)
+            self.assertEqual((now["present"], now["mounted"], now["standdown"]), ("0", "0", "format"), k)
+            self.assertIn(b"FRAM: not available - the format could not be completed (writes did not read back) - and "
+                          b"the chip has since stopped answering. Switch the gauge off and on, then try again", said, k)
+            again = bench.sim("key:i", "pump:300", "key:f", "pump:600", image=half, save=other)[0]
+            if k < 3:                   # (two transfers read the header, for its format count.) The write that
+                                        # strikes it out never reached the chip: all is as it was
+                self.assertEqual(read(half), read(chip))
+                self.assertIn(b"FRAM: mounted - log resumes at seq", again)
+                continue
+            if k < transfers - 2:       # no valid header on the chip: formatted, from the start
+                self.assertIn(b"FRAM: the last format was not finished - doing it again", again, k)
+                self.assertIn(b"FRAM: formatted - log holds 2210 records", again, k)
+            else:                       # (the header - the last write - is on the chip; it was its read-back
+                                        # that failed. The format is whole, and is mounted as one)
+                self.assertIn(b"FRAM: mounted - log resumes at seq 1 (0/2210 records), session 1", again, k)
+            # the chip's count of its formats is the one this format was to leave: the decoder goes by it
+            # when it weighs whether an older log lies around
+            self.assertEqual(blackbox.Image(read(other)).format_count, 2, k)
+            self.assertIn(b"FRAM: no impact captures yet", again, k)
+            self.assertNotIn(b"Fuel calc restored", again, k)
+            self.assertEqual((info(again)["mounted"], info(again)["records"], info(again)["standdown"]), ("1", "0", "no"), k)
+            self.assertEqual(blackbox.Image(read(other)).history, [], k)
+        # The first power-up of this firmware on a chip from the one before (record layout 4), cut short the
+        # same way: the next power-up used to take the old layout's log pointer for the new log's.
+        v4 = self.path("v4")
+        os.mkdir(v4)
+        with open(os.path.join(v4, "v4.txt"), "wb") as f:
+            f.write(gzip.decompress(read(V4_CAPTURE)))
+        self.tool("parse", os.path.join(v4, "v4.txt"), "-o", v4)
+        old = [os.path.join(v4, name) for name in os.listdir(v4) if name.endswith(".bin")]
+        self.assertEqual(len(old), 1, os.listdir(v4))
+        for k in (20, 55, 90):
+            said = bench.sim("key:i", "pump:300", image=old[0], save=half, boot_fail="%d:400" % k)[0]
+            self.assertIn(b"FRAM: WARNING the format could not be completed (writes did not read back)", said, k)
+            again = bench.sim("key:i", "pump:300", image=half)[0]
+            self.assertIn(b"FRAM: the last format was not finished - doing it again", again, k)
+            self.assertIn(b"FRAM: formatted - log holds 2210 records", again, k)
+            self.assertEqual(info(again)["records"], "0", k)
 
     def test_a_format_is_read_back(self):
         chip = self.chip()
@@ -2634,10 +2835,15 @@ class PowerUp(SimCase):
         said = bench.sim(*(fmt + ["failwrites:3"] + tail), image=chip, save=other)[0]
         why = b"the format could not be completed (writes did not read back)"
         self.assertIn(b"FRAM: WARNING " + why, said)
-        self.assertIn(b"FRAM: FORMAT FAILED - after the next power-up, send X then Y again", said)
+        self.assertIn(b"FRAM: FORMAT FAILED - switch the gauge off and on. It then formats the chip by itself; "
+                      b"if the old log is still there instead, send X then Y again", said)
         self.assertNotIn(b"format complete", said)
         self.assertEqual((info(said)["present"], info(said)["mounted"], info(said)["standdown"]), ("1", "0", "format"))
         self.assertIn(b"FRAM: not available - " + why, said)
+        # (the first write of a format strikes the header out. It was this one that took no write: the chip
+        # is as it was, and the next power-up finds the old log on it)
+        self.assertEqual(read(other), read(chip))
+        self.assertEqual(info(bench.sim("key:i", "pump:300", image=other)[0]), info(bench.sim("key:i", "pump:300", image=chip)[0]))
         later = self.path("later.bin")
         bench.sim(*(fmt + ["failwrites:3"] + tail + ["imu:0.3,-0.1", "alarm:20", "hit:12.3", "drive:8"]), image=chip, save=later)
         self.assertEqual(read(later), read(other))
