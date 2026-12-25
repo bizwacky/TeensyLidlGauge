@@ -331,6 +331,7 @@ static void loopPass()
     if (s_sinceSlow >= TICK_SLOW_MS)
         {
         s_sinceSlow -= TICK_SLOW_MS;
+        if (s_sinceSlow >= TICK_SLOW_MS) s_sinceSlow = 0;   // fell behind: skip, don't burst (as main.cpp)
         s_runSecs++;
         advanceClock();
         applyProfile();

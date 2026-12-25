@@ -505,7 +505,7 @@ table.kv tr:nth-child(even) td { background: none; }
    ===================================================================================== */
 
 const APP_NAME = 'blackbox-web';
-const APP_VERSION = '1.3.0';
+const APP_VERSION = '1.3.1';
 
 // ---- 1. the rules of the wire ----------------------------------------------------------
 
@@ -531,7 +531,12 @@ const RUN_RPM = 400;         // above this the engine is running, not cranking (
 const GAP_S = 10;            // records are 1-2 s apart; a bigger step in the clock is a pause in recording
 // What the gauge has from the engine computer over CAN, as columns of the CSV.
 const ECU_COLUMNS = ['rpm', 'oil_psi', 'oil_C', 'clt_C', 'map_kPa', 'tps', 'lambda', 'lambda_tgt', 'batt_V', 'inj_duty'];
-const RPM_COLUMNS = ['rpm', 'inj_duty'];     // ... and what its rpm message alone fills: the firmware's "engine computer on line"
+// NO CAN comes up some 3.5 s after the engine computer's last message (0.5 s until a message counts as missing,
+// 3 s for the alarm), and records are written on a 1 s tick: a record written after that message and before the
+// alarm is, on the gauge's whole-second clock, 3 s before the first record that could have shown it at most. Where
+// the log has no clock, four records are taken for that. (BLIND_S, BLIND_RECORDS in tools/blackbox.py.)
+const BLIND_S = 3, BLIND_RECORDS = 4;
+const STRAY_KNOT = 6;        // suspect records standing together beyond which no attempt is made to tell them apart
 const LAST_ROWS = 25;
 const AFTER_STOP = 3;        // records shown after the engine's last turn, to show how it stopped
 const TIGHT_S = 5;           // records of one run are 1 or 2 s apart: this close is "the very next one"
@@ -1110,23 +1115,22 @@ function readLog(block, layout) {
   for (let i = 0; i < n; i++) if (log.bits[i].some((b) => log.alarm(b).name === 'NO CAN')) log.noCan[i] = 1;
   // 'stale': this record's rpm is not live - it is the last one the gauge received, logged again. NO CAN alone
   // does not say so: with only the target-AFR broadcast switched off, that alarm is up on a healthy, running
-  // engine. A record under NO CAN is stale when it repeats the record before it - in every engine reading (the
-  // whole computer is quiet), or in the columns of the rpm message for two records running (that message alone is
-  // gone; once is chance on a live engine) - or has no record of its power-up before it to compare with. So are
-  // the up to four records just before NO CAN comes up that repeat the rpm message it comes up over: the alarm
-  // takes 3 s. The first record to show those values is the last live one. A record under NO CAN whose rpm has
-  // moved is live: a stale value cannot change. (stale_rows() in tools/blackbox.py, rule for rule.)
+  // engine. A record under NO CAN is stale when it repeats the record written straight before it in every engine
+  // reading: the computer is quiet. (It sends its messages together. Where any reading still moves they are
+  // arriving, the rpm with them: an rpm that holds for a few records while oil pressure or lambda move is an engine
+  // holding its speed.) One with no record straight before it to compare with - the first of its power-up, or the
+  // first after a hole in the numbering - is stale as well: the log cannot say. So are the records just before
+  // NO CAN comes up that already repeat the readings it comes up over (see BLIND_S); the first record to show
+  // those readings is the last live one. A record under NO CAN with a reading that has moved is live: a stale
+  // value cannot change. (stale_rows() in tools/blackbox.py, rule for rule.)
   log.stale = new Uint8Array(n);
-  const ecu = ECU_COLUMNS.map((name) => at.get(name)), rpmMsg = RPM_COLUMNS.map((name) => at.get(name));
-  const repeats = (k, cols) => (k < 1 || k >= n || !carriesOn(log, k)) ? null : cols.every((c) => c === undefined || cells[k][c] === cells[k - 1][c]);
-  const still = (k) => repeats(k, rpmMsg);
-  const frozen = (k) => still(k) === null || repeats(k, ecu) || (still(k) && !!(still(k - 1) || still(k + 1)));
-  if (rpmMsg.some((c) => c === undefined)) log.stale = log.noCan.slice();        // no such columns: NO CAN is all there is to go by
+  const same = (k) => nextInLine(log, k) ? sameEcu(log, k) : null;       // null: no record written straight before it
+  if (at.get('rpm') === undefined) log.stale = log.noCan.slice();          // no such column: NO CAN is all there is to go by
   else {
-    for (let k = 0; k < n; k++) if (log.noCan[k] && frozen(k)) log.stale[k] = 1;
+    for (let k = 0; k < n; k++) if (log.noCan[k] && same(k) !== false) log.stale[k] = 1;
     for (let j = 1; j < n; j++) {
-      if (!log.noCan[j] || log.noCan[j - 1] || !log.stale[j] || !still(j)) continue;   // j: where NO CAN comes up, over an rpm that does not move
-      for (let k = j - 1; j - k <= 4 && still(k); k--) log.stale[k] = 1;
+      if (!log.noCan[j] || log.noCan[j - 1] || !same(j)) continue;        // j: where NO CAN comes up, over readings that stand still
+      for (let k = j - 1; same(k) && withinBlind(log, k, j - 1, j - k <= BLIND_RECORDS); k--) log.stale[k] = 1;
     }
   }
   log.sessions = splitSessions(log);
@@ -1204,17 +1208,31 @@ function splitSessions(log) {
   return out;
 }
 
-// How many records at the end of a power-up (rows a..b-1) repeat the one before them in every engine reading, to
-// the digit - 0 unless it is one to four. A power-up that ends like that with the rpm above zero may have lost the
-// engine computer in its last seconds: the gauge then logs what it last received, and NO CAN, which takes 3 s to
-// come up, never got the chance. Five or more in a row is no quiet computer - NO CAN would be up.
-// (end_repeats() in tools/blackbox.py.)
+// Record i is the one the gauge wrote straight after record i - 1, in the same power-up.
+function nextInLine(log, i) {
+  const seq = log.num.seq;
+  return i >= 1 && i < log.n && !!seq && seq[i] === seq[i - 1] + 1 && carriesOn(log, i);
+}
+// Record i shows what record i - 1 shows, in every reading the gauge has from the engine computer.
+function sameEcu(log, i) {
+  return ECU_COLUMNS.every((name) => { const c = log.at.get(name); return c === undefined || log.cells[i][c] === log.cells[i - 1][c]; });
+}
+// Record i lies at most BLIND_S before record j by the clock - or, where one of them has no clock, 'count' says
+// whether it is near enough.
+function withinBlind(log, i, j, count) {
+  return isNaN(log.tod[i]) || isNaN(log.tod[j]) ? count : dayGap(log.tod[i], log.tod[j]) <= BLIND_S;
+}
+
+// How many records at the end of a power-up (rows a..b-1) may be the engine computer's last readings logged again:
+// each repeats the record written straight before it in every engine reading, and lies within BLIND_S of the
+// power-up's last record. A power-up that ends like that with the rpm above zero may have lost the engine computer
+// in its last seconds - NO CAN never got the chance to come up. (Earlier records that agree are live: with the
+// computer quiet since then, the alarm would be up.) (end_repeats() in tools/blackbox.py.)
 function endRepeats(log, a, b) {
-  const cols = ECU_COLUMNS.map((name) => log.at.get(name));
-  if (cols.some((c) => c === undefined)) return 0;
+  if (ECU_COLUMNS.some((name) => log.at.get(name) === undefined)) return 0;
   let k = 0;
-  while (k < 5 && b - 2 - k >= a && cols.every((c) => log.cells[b - 1 - k][c] === log.cells[b - 2 - k][c])) k++;
-  return k >= 1 && k <= 4 ? k : 0;
+  while (b - 2 - k >= a && nextInLine(log, b - 1 - k) && sameEcu(log, b - 1 - k) && withinBlind(log, b - 1 - k, b - 1, k < BLIND_RECORDS)) k++;
+  return k;
 }
 
 // The lowest or highest reading in rows a..b-1 (skipping "no data"), and where it was.
@@ -1282,7 +1300,7 @@ function readSession(log, k, a, b) {
   for (const [bit, i0] of open) s.periods.push({ bit, s: k, i0, i1: b - 1, toEnd: true });   // still on in the session's last record
   s.periods.sort((p, q) => p.i0 - q.i0 || p.bit - q.bit);
 
-  // NO CAN with a live rpm: the alarm was up for another of the engine computer's messages (or had not cleared yet).
+  // NO CAN with live readings: the alarm was up for some of the engine computer's messages only (or had not cleared yet).
   s.moving = 0;
   for (let i = a; i < b; i++) if (log.noCan[i] && !log.stale[i]) s.moving++;
 
@@ -1345,11 +1363,22 @@ function follows(a, b) {     // how well b fits as the record written straight a
   return b.session === ((a.session + 1) & 0xFF) ? 1 : 0;
 }
 
-// Rows that cannot have been written where they stand: one or two records, in unbroken numbering, between two of
-// the same power-up - with another session number, or a time that does not lie between theirs. A healthy log has
-// none. A chip that has been formatted can: every log starts again at slot 0 with #1, so when the write of a
-// record fails on the bus, its slot still holds an older log's record of the same number - and the gauge's own
-// dump prints that one in its place. (strays_among() in tools/blackbox.py.) Returns their indexes.
+// The rows that cannot have been written where they stand, as { i, before, after, kind } - 'before' and 'after'
+// being the nearest rows that stay. A healthy log has none. A chip that has been formatted can: every log starts
+// again at slot 0 with #1, so when the write of a record fails on the bus, its slot still holds an older log's
+// record of the same number - and the gauge's own dump prints that one in its place.
+//
+// What gives one away: one or two records, in unbroken numbering, between two of the same power-up - with another
+// session number, or a time that does not lie between theirs. That test alone can point at the wrong record: an
+// old record makes a pair with a good one two or three numbers on, and the pair accuses the good record between
+// them; where one power-up ends and the next begins, the good record and the old one accuse each other. So each
+// knot of suspects is settled together with the two records it stands between: the fewest records are left out
+// that let every record there follow the one before it. Of two ways to do that, the one that leaves out only
+// records the test pointed at wins, and then the one that leaves the records closest together in time. 'kind':
+//   between   the records before and after are one power-up's, and it does not come between them
+//   fit       it does not fit between the records before and after, which fit together without it
+//   doubt     one of several records of which at least one is out of place, and the log does not show which
+// (stray_report() in tools/blackbox.py, step for step.)
 function straysAmong(header, rows) {
   const cSeq = header.indexOf('seq'), cSes = header.indexOf('session'), cTime = header.indexOf('time');
   if (cSeq < 0 || cSes < 0 || cTime < 0) return [];
@@ -1357,13 +1386,24 @@ function straysAmong(header, rows) {
     const c = row.split(','), t = /^(\d\d):(\d\d):(\d\d)$/.exec(c[cTime] || '');
     return { seq: parseInt(c[cSeq], 10), session: parseInt(c[cSes], 10), secs: t ? t[1] * 3600 + t[2] * 60 + +t[3] : null };
   });
-  // The two a record is held against must be able to be one power-up's: the gauge writes one record a second at
-  // most (its 1 s tick), so records n numbers apart are at least n - 1 s apart on the clock.
-  const onePowerUp = (a, c) => a.session === c.session && follows(a, c) > 0
-    && (a.secs === null || c.secs === null || dayGap(a.secs, c.secs) >= c.seq - a.seq - 1);
+  // b can have been written after a, if not straight after it: nothing in their session numbers and clocks is
+  // against it, and within one power-up they are no closer than the gauge writes - one record a second at most
+  // (its 1 s tick), so records n numbers apart are at least n - 1 s apart on the clock.
+  const canFollow = (a, b) => follows(a, b) > 0
+    && (a.session !== b.session || a.secs === null || b.secs === null || dayGap(a.secs, b.secs) >= b.seq - a.seq - 1);
+  const onePowerUp = (a, c) => a.session === c.session && canFollow(a, c);
   const between = (a, r, c) => r.session === a.session
     && (a.secs === null || c.secs === null || (r.secs !== null && dayGap(a.secs, r.secs) <= dayGap(a.secs, c.secs)));
-  const out = new Set();
+  // ... and they are as close together as the records of one stretch of recording
+  const close = (a, b) => a.session === b.session && a.secs !== null && b.secs !== null && dayGap(a.secs, b.secs) <= TIGHT_S * (b.seq - a.seq);
+  const nearest = (i, step, skip, count) => {
+    const got = [];
+    for (; i >= 0 && i < rec.length && got.length < count; i += step) if (!skip.has(i)) got.push(i);
+    return got;
+  };
+  const inOrder = (set) => Array.from(set).sort((x, y) => x - y);
+
+  const found = new Set();
   for (let i = 0; i + 2 < rec.length; i++) {
     for (let g = 2; g <= 3 && i + g < rec.length; g++) {
       let run = true;
@@ -1372,19 +1412,61 @@ function straysAmong(header, rows) {
       const a = rec[i], c = rec[i + g];
       if (!onePowerUp(a, c)) continue;
       let odd = false;
-      for (let j = i + 1; j < i + g; j++) if (!between(a, rec[j], c)) { out.add(j); odd = true; }
+      for (let j = i + 1; j < i + g; j++) if (!between(a, rec[j], c)) { found.add(j); odd = true; }
       if (odd) break;       // (two side by side, with later times, show only against the record after the second)
     }
   }
-  // Each one found is held against the two it will be named with - the nearest that are not strays themselves.
-  // One that does come between those was accused only by another stray: it stays.
-  for (const k of Array.from(out).sort((x, y) => x - y)) {
-    let lo = k - 1, hi = k + 1;
-    while (out.has(lo)) lo--;
-    while (out.has(hi)) hi++;
-    if (onePowerUp(rec[lo], rec[hi]) && between(rec[lo], rec[k], rec[hi])) out.delete(k);
+
+  const out = new Set(), doubt = new Set();
+  for (const p of inOrder(found)) {
+    if (found.has(p - 1)) continue;                   // p: the first of a knot of suspects, p..q
+    let q = p;
+    while (found.has(q + 1)) q++;
+    const left = nearest(p - 1, -1, out, 2);          // the record the knot stands after, and the one before that
+    const right = nearest(q + 1, 1, found, 2);        // ... and the same on its other side
+    const knot = [];
+    for (let k = p; k <= q; k++) knot.push(k);
+    // (the two it stands between are suspects too - one of them may be the old record that accused the rest -
+    // but only with a record beyond them to hold them against)
+    const suspects = left.slice(0, left.length - 1).concat(knot, right.slice(0, right.length - 1));
+    if (suspects.length > STRAY_KNOT) {
+      for (const k of knot) { doubt.add(k); out.add(k); }
+      continue;
+    }
+    const chain = left.slice().reverse().concat(knot, right);
+    let best = null, ways = [];
+    for (let mask = 0; mask < (1 << suspects.length); mask++) {
+      const drop = new Set(suspects.filter((_, b) => (mask >> b) & 1));
+      const kept = chain.filter((k) => !drop.has(k)).map((k) => rec[k]);
+      let breaks = 0, near = 0, unaccused = 0;
+      for (let k = 1; k < kept.length; k++) {
+        if (!canFollow(kept[k - 1], kept[k])) breaks++;
+        if (close(kept[k - 1], kept[k])) near++;
+      }
+      for (const k of drop) if (!found.has(k)) unaccused++;
+      const score = [breaks, drop.size, unaccused, -near];
+      const cmp = best === null ? -1 : score.reduce((acc, v, k) => acc || v - best[k], 0);
+      if (cmp < 0) { best = score; ways = [drop]; } else if (cmp === 0) ways.push(drop);
+    }
+    for (const way of ways) for (const k of way) { out.add(k); if (ways.length > 1) doubt.add(k); }
   }
-  return Array.from(out).sort((x, y) => x - y);
+  // What the first test found and the settling let stand is held once more against the two it now stands between:
+  // a record with no time between two that have one, say.
+  for (const k of inOrder(found)) {
+    if (out.has(k)) continue;
+    const skip = new Set([...out, ...found]);
+    skip.delete(k);
+    const a = nearest(k - 1, -1, out, 1), c = nearest(k + 1, 1, skip, 1);
+    if (a.length && c.length && onePowerUp(rec[a[0]], rec[c[0]]) && !between(rec[a[0]], rec[k], rec[c[0]])) out.add(k);
+  }
+
+  return inOrder(out).map((k) => {
+    const a = nearest(k - 1, -1, out, 1)[0], c = nearest(k + 1, 1, out, 1)[0];
+    const ra = rec[a], r = rec[k], rc = rec[c];
+    const kind = doubt.has(k) ? 'doubt' : onePowerUp(ra, rc) && !between(ra, r, rc) ? 'between'
+      : canFollow(ra, rc) && !(canFollow(ra, r) && canFollow(r, rc)) ? 'fit' : 'doubt';
+    return { i: k, before: a, after: c, kind };
+  });
 }
 
 // One record as a row of the CSV, character for character as the firmware prints it (formatCsvRow() in
@@ -1608,11 +1690,10 @@ function buildModel(bytes, meta) {
   // verdict. The files keep it: they are the gauge's words.
   m.strays = [];
   if (m.log) {
-    const all = m.rows || m.csv.rows, at = straysAmong(m.csv.header, all);
+    const all = m.rows || m.csv.rows, found = straysAmong(m.csv.header, all), at = found.map((st) => st.i);
     if (at.length) {
       const drop = new Set(at), src = m.log.src;
-      const near = (i, step) => { let j = i + step; while (drop.has(j)) j += step; return all[j]; };
-      m.strays = at.map((i) => ({ row: all[i], before: near(i, -1), after: near(i, 1) }));
+      m.strays = found.map((st) => ({ row: all[st.i], before: all[st.before], after: all[st.after], kind: st.kind, a: st.before, c: st.after }));
       const breaks = (m.csv.breaks || []).map((k) => k - at.filter((i) => i < k).length);
       m.log = readLog({ header: m.csv.header, rows: all.filter((_, i) => !drop.has(i)), breaks }, m.layout);
       if (src) m.log.src = src.filter((_, i) => !drop.has(i));
@@ -1708,14 +1789,32 @@ function judge(m) {
   const n = log ? log.n : 0, own = c ? c.rows.length : 0;       // 'own': the rows of the dump itself, without what the image adds
 
   const strayLines = [];
-  for (const st of m.strays || []) {
+  for (let k = 0, strays = m.strays || []; k < strays.length; k++) {
+    const st = strays[k], group = [st];
+    while (st.kind === 'doubt' && k + 1 < strays.length && strays[k + 1].kind === 'doubt' && strays[k + 1].a === st.a && strays[k + 1].c === st.c) group.push(strays[++k]);
     const cell = (row, name) => row.split(',')[c.header.indexOf(name)];
     const say = (row) => 'session ' + cell(row, 'session') + (cell(row, 'time') ? ', ' + cell(row, 'time') : '');
-    strayLines.push('NOTE: record #' + cell(st.row, 'seq') + ' (' + say(st.row) + ') cannot have been written where it stands: #' + cell(st.before, 'seq')
-      + ' before it and #' + cell(st.after, 'seq') + ' after it are from one power-up (' + say(st.before) + ' and ' + (cell(st.after, 'time') || 'no clock')
-      + '), and it does not come between them. It is most likely an older log\'s record of the same number, still in its slot because the write of the real #'
-      + cell(st.row, 'seq') + ' failed. It is left out of what is shown below; the saved files keep it.'
-      + (c.header.join(',') === KNOWN_HEADER ? ' Its readings: ' + readingWords(st.row, m.layout) + '.' : ''));
+    const seq = cell(st.row, 'seq'), old = 'an older log\'s record of the same number, still in its slot because';
+    const kept = ' It is left out of what is shown below; the saved files keep it.'
+      + (c.header.join(',') === KNOWN_HEADER ? ' Its readings: ' + readingWords(st.row, m.layout) + '.' : '');
+    const around = '#' + cell(st.before, 'seq') + ' (' + say(st.before) + ') and #' + cell(st.after, 'seq') + ' (' + say(st.after) + ')';
+    if (st.kind === 'between') {
+      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') cannot have been written where it stands: #' + cell(st.before, 'seq')
+        + ' before it and #' + cell(st.after, 'seq') + ' after it are from one power-up (' + say(st.before) + ' and ' + (cell(st.after, 'time') || 'no clock')
+        + '), and it does not come between them. It is most likely ' + old + ' the write of the real #' + seq + ' failed.' + kept);
+    } else if (st.kind === 'fit') {
+      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') cannot have been written where it stands: a session number only goes up, and so does '
+        + 'the clock within one power-up - by that it does not fit between ' + around + ', which fit together without it. It is most likely ' + old
+        + ' the write of the real #' + seq + ' failed.' + kept);
+    } else if (group.length === 1) {
+      strayLines.push('NOTE: record #' + seq + ' (' + say(st.row) + ') does not fit where it stands, between ' + around
+        + ', but the log does not show for certain that it is the one out of place. It may be ' + old + ' a write failed.' + kept);
+    } else {
+      const names = group.map((g) => '#' + cell(g.row, 'seq') + ' (' + say(g.row) + ')');
+      strayLines.push('NOTE: records ' + names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] + ' do not all fit where they stand, between '
+        + around + ', and the log does not show which of them is out of place. At least one is most likely ' + old
+        + ' a write failed. They are left out of what is shown below; the saved files keep them.');
+    }
   }
   if (m.result === 'unplugged') v.lines.push('The gauge was unplugged (or lost power) before the grab finished.');
   else if (m.result === 'stopped') v.lines.push('The grab was stopped before it finished.');
@@ -2817,17 +2916,20 @@ function gaugeFacts(who) {
       kids.push(h('p', null, h('b', null, 'Gauge found.'), ' It holds ' + plural(+f.records, 'record')
         + (f.capacity ? ' (room for ' + group(f.capacity) + ')' : '') + '. ' + clock));
       // With the engine not turning the firmware records for offmax seconds at most and then stops until the engine
-      // turns (held=1). Firmware from before that limit sends neither field and records for as long as an alarm is up.
+      // turns: held=1, or - from a gauge that cleared 'held' once the alarm had gone - offrec at offmax while it is
+      // not recording. Firmware from before that limit sends neither field and records for as long as an alarm is up.
+      // (recorder_state() in tools/blackbox.py.)
       const limit = /^\d+$/.test(f.offmax || '') && +f.offmax > 0 ? +f.offmax : 0;
       const limitWords = !limit ? '' : limit % 60 === 0 ? plural(limit / 60, 'minute') : limit + ' s';
-      if (f.held === '1') {
-        kids.push(h('p', null, h('b', null, 'It has stopped recording by itself.'), ' An alarm is up, but with the engine not turning the gauge records '
-          + (limitWords || 'for a limited time') + ' at most, and that is used up. It starts again when the engine turns.'));
+      const usedUp = limit > 0 && f.logging !== '1' && /^\d+$/.test(f.offrec || '') && +f.offrec >= limit;
+      if (f.held === '1' || usedUp) {
+        kids.push(h('p', null, h('b', null, 'It has stopped recording by itself.'), ' With the engine not turning the gauge records '
+          + (limitWords || 'for a limited time') + ' at most, and that is used up. Nothing is recorded now, whatever alarm is up, until the engine turns or the gauge is powered up again.'));
       } else if (f.logging === '1' && limit) {
-        kids.push(h('p', null, h('b', null, 'It is recording right now'), ' - the engine is turning or an alarm is up. With the engine not turning it stops by itself after '
+        kids.push(h('p', null, h('b', null, 'It is recording right now'), ' - the engine is turning, or an alarm is up or has just cleared. With the engine not turning it stops by itself after '
           + limitWords + ' of recording; until then, once its memory is full, each record goes over the oldest one. Grab the log, then switch the gauge off.'));
       } else if (f.logging === '1') {
-        kids.push(h('p', null, h('b', null, 'It is recording right now'), ' - the engine is turning or an alarm is up. Once its memory is full, every second it stays on writes over the oldest record: grab the log, then switch the gauge off.'));
+        kids.push(h('p', null, h('b', null, 'It is recording right now'), ' - the engine is turning, or an alarm is up or has just cleared. Once its memory is full, every second it stays on writes over the oldest record: grab the log, then switch the gauge off.'));
       }
     }
   }
@@ -3003,12 +3105,16 @@ const LAST_COLUMNS = [
 //   firstBlind the first of those that carries NO CAN
 //   back       the first record after them, in that power-up, whose rpm is live again (-1: none)
 //   reps       that power-up ends right there, in records that repeat one another (endRepeats)
+//   loose      -1 while those stale records repeat the rpm of the last live one. Otherwise they stand after a hole
+//              in the numbering, and this is the first record after it: it has nothing to be held against
+//   halted     every record after the ones shown reads 0 rpm (laterHalted: every record of the later power-ups).
+//              Only then are they "with the engine stopped": an rpm above zero that is not live says nothing
 function lastMoments(log) {
   const rpm = log.num.rpm, n = log.n;
   const known = !!rpm && rpm.some((x) => !isNaN(x));                       // is there an rpm reading at all?
   let stop = -1, stale = false;
   if (rpm) for (let i = n - 1; i >= 0 && stop < 0; i--) { if (rpm[i] > 0) { if (log.stale[i]) stale = true; else stop = i; } }
-  const lm = { from: Math.max(0, n - LAST_ROWS), to: n, stop, stay: 0, later: 0, laterSessions: 0, known, stale, gone: 0, firstBlind: -1, back: -1, reps: 0, blind: false };
+  const lm = { from: Math.max(0, n - LAST_ROWS), to: n, stop, stay: 0, later: 0, laterSessions: 0, known, stale, gone: 0, firstBlind: -1, back: -1, reps: 0, blind: false, loose: -1, halted: true, laterHalted: true };
   if (stop < 0) return lm;
   const sess = log.sessions.find((s) => stop >= s.a && stop < s.b), end = sess.b;      // the rest of that power-up
   lm.reps = stop === end - 1 ? endRepeats(log, sess.a, end) : 0;
@@ -3019,8 +3125,16 @@ function lastMoments(log) {
   while (stop + 1 + gone < end && log.stale[stop + 1 + gone]) gone++;
   let firstBlind = -1;
   for (let i = stop + 1; i <= stop + gone && firstBlind < 0; i++) if (log.noCan[i]) firstBlind = i;
+  const cRpm = log.at.get('rpm'), seq = log.num.seq;
+  let repeat = true, hole = -1;
+  for (let i = stop + 1; i <= stop + gone; i++) {
+    if (log.cells[i][cRpm] !== log.cells[stop][cRpm]) repeat = false;
+    if (hole < 0 && !(seq && seq[i] === seq[i - 1] + 1)) hole = i;
+  }
+  const zero = (a) => { for (let i = a; i < n; i++) if (rpm[i] !== 0) return false; return true; };
   return Object.assign(lm, { from: Math.max(0, stop + 1 - LAST_ROWS), to, stay: end - to, later: n - end, laterSessions: log.sessions.length - 1 - sess.k,
-    gone, firstBlind, back: gone && stop + 1 + gone < end ? stop + 1 + gone : -1, blind: gone > 0 });
+    gone, firstBlind, back: gone && stop + 1 + gone < end ? stop + 1 + gone : -1, blind: gone > 0,
+    loose: repeat ? -1 : hole < 0 ? stop + 1 : hole, halted: zero(to), laterHalted: zero(end) });
 }
 
 // THE LAST MOMENTS: the records up to where the engine last turned (or the log's last ones), newest at the bottom.
@@ -3055,7 +3169,7 @@ function drawLast(m) {
     table.append(body);
   }
   const rest = log.n - lm.to;
-  if (rest) table.append(aside('… then ' + plural(rest, 'more record') + (lm.blind ? '.' : ' with the engine stopped.') + ' Every record is in the table further down.'));
+  if (rest) table.append(aside('… then ' + plural(rest, 'more record') + (lm.blind || !lm.halted ? '.' : ' with the engine stopped.') + ' Every record is in the table further down.'));
   if (m.beyond.doubt && lm.to === log.n) table.append(aside('The chip image has one more record, ' + recWords(m.beyond.doubt) + ', that may or may not belong here (see the top of this page).'));
   $('lastWrap').replaceChildren(table);
 
@@ -3065,7 +3179,7 @@ function drawLast(m) {
   if (!lm.known) {
     note = 'This log has no readable engine speed (rpm), so this page cannot tell where the engine last turned. Its final ' + plural(shown, 'record') + ', newest at the bottom.';
   } else if (lm.stop < 0 && lm.stale) {
-    note = 'No record in this log shows the engine turning: where the rpm is above zero it does not move, with NO CAN showing - that is the last rpm the gauge received, not a turning engine. '
+    note = 'No record in this log shows the engine turning: where the rpm is above zero it is not seen to move, with NO CAN showing - that is the last rpm the gauge received, as far as the log can tell, not a turning engine. '
       + 'Its final ' + plural(shown, 'record') + ', newest at the bottom.';
   } else if (lm.stop < 0) {
     note = 'The engine does not turn anywhere in this log: the gauge was powered with an alarm showing. Its final ' + plural(shown, 'record') + ', newest at the bottom.';
@@ -3080,18 +3194,24 @@ function drawLast(m) {
       title = 'The last moments with the engine turning';
       const after = lm.to - lm.stop - 1, parts = [];
       if (lm.stay) parts.push(group(lm.stay) + ' in the same session');
-      if (lm.later) parts.push(group(lm.later) + ' in ' + plural(lm.laterSessions, 'later session') + ' - power-ups with an alarm showing and the engine stopped, such as one to take this dump');
+      if (lm.later) parts.push(group(lm.later) + ' in ' + plural(lm.laterSessions, 'later session')
+        + (lm.laterHalted ? ' - power-ups with an alarm showing and the engine stopped, such as one to take this dump' : ''));
       const rpm = log.num.rpm;
+      const since = !lm.gone || lm.firstBlind === lm.stop + 1 ? '' : ' from #' + log.cells[lm.firstBlind][0] + ' (the alarm takes 3 s to come up)';
       note = (lm.gone
-        ? 'The last record that shows the engine turning is ' + where(lm.stop) + '. After it the rpm does not move: ' + plural(lm.gone, 'record') + ', to ' + where(lm.stop + lm.gone)
-          + ', ' + (lm.gone === 1 ? 'repeats' : 'repeat') + ' it to the digit, with NO CAN showing'
-          + (lm.firstBlind === lm.stop + 1 ? '' : ' from #' + log.cells[lm.firstBlind][0] + ' (the alarm takes 3 s to come up)')
-          + '. That is what a silent engine computer looks like in this log - the gauge logs the last rpm it received - so those records do not show a turning engine'
+        ? 'The last record that shows the engine turning is ' + where(lm.stop) + (lm.loose < 0
+          ? '. After it the rpm does not move: ' + plural(lm.gone, 'record') + ', to ' + where(lm.stop + lm.gone)
+            + ', ' + (lm.gone === 1 ? 'repeats' : 'repeat') + ' it to the digit, with NO CAN showing' + since
+            + '. That is what a silent engine computer looks like in this log - the gauge logs the last rpm it received - so those records do not show a turning engine'
+          // (another rpm than the last live one: across a hole in the numbering - nothing to hold the record after it against)
+          : '. After it the log cannot show a live rpm: ' + plural(lm.gone, 'record') + ', to ' + where(lm.stop + lm.gone) + ', with NO CAN showing' + since
+            + ', and no record straight before #' + log.cells[lm.loose][0] + ' to hold it against (a gap in the numbering). '
+            + 'Under NO CAN the gauge may be logging the last rpm it received, so those records do not show a turning engine')
           + (lm.back < 0 ? ', and the log does not say when the engine stopped. '
             : '. In ' + where(lm.back) + ' the rpm is live again and ' + (rpm[lm.back] === 0 ? 'reads 0' : 'is not above zero') + ': the engine stopped somewhere in between, and the log does not say when. ')
         : 'The engine last turns in ' + where(lm.stop) + '.' + doubt + ' ')
         + 'The ' + plural(lm.stop + 1 - from, 'record') + ' up to there' + (after ? ', and the first ' + after + ' after' : '')
-        + ', newest at the bottom.' + (rest ? ' Then ' + plural(rest, 'more record') + (lm.blind ? '' : ' with the engine stopped') + ': ' + parts.join('; ') + '.' : '');
+        + ', newest at the bottom.' + (rest ? ' Then ' + plural(rest, 'more record') + (lm.blind || !lm.halted ? '' : ' with the engine stopped') + ': ' + parts.join('; ') + '.' : '');
     }
   }
   $('lastH').textContent = cut ? 'The last records that arrived' : title;
@@ -3129,7 +3249,7 @@ function drawSessions(m) {
       h('p', { class: 'k' }, 'Alarms that appeared'),
       alarms.length ? h('ul', { class: 'chips' }, alarms.map((a) => h('li', { dataset: { alarm: a.name, sev: a.sev } }, sevBadge(a.sev), h('b', null, a.name), a.what ? h('span', { class: 'desc' }, a.what) : null))) : h('p', null, 'None.'),
       sess.events.length ? [h('p', { class: 'k' }, 'PDM events'), h('ul', { class: 'plain' }, sess.events.map((e) => h('li', null, whenOf(log, e.i) + ' · ' + eventWords(e))))] : null,
-      sess.moving ? h('p', { class: 'sub', dataset: { moving: sess.moving } }, 'NO CAN with the rpm moving in ' + plural(sess.moving, 'record') + ': the rpm message was arriving there - the alarm was up for another of the engine computer\'s messages, or had not cleared yet (2 s). A reading that does not move in those may be the last one received.') : null,
+      sess.moving ? h('p', { class: 'sub', dataset: { moving: sess.moving } }, 'NO CAN with engine readings moving in ' + plural(sess.moving, 'record') + ': the engine computer was talking there - the alarm was up for some of its messages only, or had not cleared yet (2 s). A reading that does not move in those may be the last one received.') : null,
       h('div', { class: 'row tight', style: 'margin:10px 0 0' }, h('button', { type: 'button', class: 'quiet', onclick: () => pickSession(k, true) }, 'Show its traces'))));
   }
   $('sessions').replaceChildren(...kids);

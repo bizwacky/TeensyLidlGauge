@@ -112,6 +112,12 @@ const RECIPES = {
   stray: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:16:00:00', 'alarm:5', 'fail:2', 'alarm:5'])],
   // ... two writes fail in a row (#13, #14), and the old records left there carry times right beside the new ones
   strayPair: [['clock:10:00:08', 'alarm:30'], FORMAT.concat(['clock:10:00:00', 'drive:24', 'fail:5', 'alarm:5'])],
+  // ... the write of the second record of a power-up fails (#10): the old record left there carries the session
+  // number of the power-up before, and with that power-up's last record it points at the good first record, #9
+  strayEdge: [['clock:14:00:00', 'alarm:60'], FORMAT.concat(['clock:13:00:00', 'alarm:8']), ['clock:13:30:00', 'alarm:2', 'fail:2', 'alarm:6']],
+  // the write of a record fails as the engine computer drops off the bus: the first record under NO CAN stands
+  // after a hole in the numbering, with nothing straight before it to be held against
+  holeLost: [['clock:09:00:00', 'alarm:30'], FORMAT.concat(['clock:13:00:00', 'drive:10', 'fail:1', 'lost:8'])],
   // two formats: what the newest log has not overwritten is left over from two older ones
   twoFormats: [['clock:10:00:00', 'alarm:30'], FORMAT.concat(['clock:11:00:00', 'alarm:20']), FORMAT.concat(['clock:12:00:00', 'alarm:8'])],
   // the power goes as a record is written: the record is on the chip, the pointer that counts it is not
@@ -541,7 +547,8 @@ test('the recorder\'s engine-off limit: the page says when the gauge has stopped
   has(facts, 'It holds 300 records', 'records after 330 s parked with an alarm');
   has(facts, 'It has stopped recording by itself.', 'held');
   has(facts, 'records 5 minutes at most, and that is used up', 'held, the limit in words');
-  has(facts, 'It starts again when the engine turns.', 'held, what ends it');
+  has(facts, 'Nothing is recorded now, whatever alarm is up, until the engine turns or the gauge is powered up again.', 'held, what ends it');
+  lacks(facts, 'An alarm is up', 'the page does not claim an alarm it cannot see');
   eq(/recording right now/.test(facts), false, 'a held gauge is not called recording');
   await grab(s);
   const r = await result(s.page);
@@ -550,11 +557,20 @@ test('the recorder\'s engine-off limit: the page says when the gauge has stopped
   s.gauge.kill();
   await s.context.close();
 
+  // the alarm went away a minute ago: the five minutes are still used up, and the gauge and the page still say so
+  s = await session(new SimGauge({ image: image('blank'), steps: ['clock:07:00:00', 'parked:330', 'idle:60'] }), { fake: {} });
+  await connect(s);
+  facts = (await state(s.page)).facts;
+  has(facts, 'It has stopped recording by itself.', 'still held with no alarm up');
+  eq(/recording right now/.test(facts), false, 'and not called recording');
+  s.gauge.kill();
+  await s.context.close();
+
   // the same car 20 s after it was switched on: still recording, and the page says how long that can go on
   s = await session(new SimGauge({ image: image('blank'), steps: ['clock:07:00:00', 'parked:20'] }), { fake: {} });
   await connect(s);
   facts = (await state(s.page)).facts;
-  has(facts, 'It is recording right now', 'recording');
+  has(facts, 'It is recording right now - the engine is turning, or an alarm is up or has just cleared.', 'recording');
   has(facts, 'With the engine not turning it stops by itself after 5 minutes of recording', 'recording, the limit in words');
   eq(/stopped recording by itself/.test(facts), false, 'a recording gauge is not called held');
   await rules(s);
@@ -570,6 +586,15 @@ test('the recorder\'s engine-off limit: the page says when the gauge has stopped
   has(facts, 'every second it stays on writes over the oldest record', 'older firmware: no limit to speak of');
   eq(/stops by itself|stopped recording by itself/.test(facts), false, 'older firmware is not said to stop by itself');
   await rules(s);
+  s.gauge.kill && s.gauge.kill();
+  await s.context.close();
+
+  // a gauge whose firmware took 'held' back once the alarm had gone: its count says the same
+  const spent = info.replace('logging=1', 'logging=0').replace(' rtc=', ' held=0 offrec=300 offmax=300 rtc=');
+  s = await session(new ScriptedGauge({ answers: { i: spent } }), { fake: {} });
+  await connect(s);
+  facts = (await state(s.page)).facts;
+  has(facts, 'It has stopped recording by itself. With the engine not turning the gauge records 5 minutes at most, and that is used up.', 'used up, by the count');
 });
 
 test('wrapped ring: 3251 records in a sane time, and the page stays light', async () => {
@@ -1198,7 +1223,7 @@ function pythonShow(name, bytes) {
   const closing = lines.filter((line) => /^(The (log|engine|last record|records of)|No record in) /.test(line)).pop() || '';
   const words = closing.replace(/ (The last \d+ record\(s\):|The \d+ record\(s\) up to there.*|Its last \d+ record\(s\):)$/, '')
     .replace(/, session \d+/g, '').replace(/ \(#\d+[^)]*\)\./, '.').replace(/\b1 record\(s\)/g, '1 record').replace(/record\(s\)/g, 'records');
-  return { out, sessions: +(/ in (\d+) session\(s\)/.exec(head) || [0, 0])[1], words, moving: (out.match(/NO CAN with the rpm moving in (\d+) record/g) || []).length };
+  return { out, sessions: +(/ in (\d+) session\(s\)/.exec(head) || [0, 0])[1], words, moving: (out.match(/NO CAN with engine readings moving in (\d+) record/g) || []).length };
 }
 const pageWords = (note) => note.replace(/ (The final \d+ records? before it stops.*|The \d+ records? up to there.*|Its final \d+ records?,.*)$/, '')
   .replace(/\b1 record, to (#\S+( at [\d:]+)?), repeats it/, '1 record, to $1, repeat it').replace(': the gauge was powered with an alarm showing.', '.');
@@ -1206,7 +1231,7 @@ const pageWords = (note) => note.replace(/ (The final \d+ records? before it sto
 test('where the engine last turned: the page and tools/blackbox.py show say the same, word for word', async () => {
   const s = await session(null, {});
   const said = {};
-  for (const name of ['multi', 'stopped', 'lost', 'back', 'endRepeats', 'endRepeatsThenDump', 'noDash', 'noDashThenLost', 'night', 'monday', 'saturday', 'holeAfterFormat', 'unset']) {
+  for (const name of ['multi', 'stopped', 'lost', 'back', 'endRepeats', 'endRepeatsThenDump', 'noDash', 'noDashThenLost', 'night', 'monday', 'saturday', 'holeAfterFormat', 'holeLost', 'unset']) {
     const bytes = transcript(image(name), ['clock:17:00:00']);
     const r = await openFile(s, name + '.txt', bytes), last = await lastRows(s.page), py = pythonShow('words-' + name, bytes);
     ok(py.words.length > 20, name + ': no closing words found in what tools/blackbox.py show printed: ' + py.out.slice(-300));
@@ -1220,7 +1245,7 @@ test('where the engine last turned: the page and tools/blackbox.py show say the 
   lacks(said.noDash.note, 'does not move', 'NO CAN with a live rpm is not a frozen one');
   eq(said.noDash.title, 'The last moments', 'NO CAN with a live rpm: heading');
   has(await (async () => { await openFile(s, 'noDash.txt', transcript(image('noDash'), ['clock:17:00:00'])); return s.page.evaluate(() => document.getElementById('sessions').innerText); })(),
-    'NO CAN with the rpm moving in 149 records: the rpm message was arriving there', 'the session card says what NO CAN meant there');
+    'NO CAN with engine readings moving in 149 records: the engine computer was talking there', 'the session card says what NO CAN meant there');
   // the whole computer goes quiet after that: now the rpm does stand still
   has(said.noDashThenLost.note, 'After it the rpm does not move: 10 records, to #40 at 14:01:19', 'one message missing, then all of them');
   has(said.noDashThenLost.note, 'repeat it to the digit, with NO CAN showing. That is what', 'NO CAN was up already: no "from #"');
@@ -1393,6 +1418,36 @@ test('a record left in place by a failed write, and a file of old logs: named an
     has(tool('show', path.join(TMP, 'strayPair.txt')), two, 'tools/blackbox.py show says the same');
   }
   lacks(r.verdict, 'NOTE: record #12', 'the good record before them is not thrown out');
+  // the write of the second record of a power-up fails: the old record has the session number of the power-up
+  // before, and with its last record it points at the good first record. Only the old one goes.
+  const edge = transcript(image('strayEdge'), ['clock:17:00:00']);
+  fs.writeFileSync(path.join(TMP, 'strayEdge.txt'), edge);
+  r = await openFile(s, 'strayEdge.txt', edge);
+  eq([r.level, +r.dumpRows, +r.rows, +r.strays, +r.sessions], ['warn', 16, 15, 1, 2], 'an old record beside the first record of a power-up');
+  const one = 'NOTE: record #10 (session 1, 14:00:10) cannot have been written where it stands: #9 before it and #11 after it are from one power-up (session 2, 13:30:01 and 13:30:03), and it does not come between them.';
+  has(r.verdict, one, 'the old record is named with the two good ones around it');
+  has(tool('show', path.join(TMP, 'strayEdge.txt')), one, 'tools/blackbox.py show says the same');
+  lacks(r.verdict, 'NOTE: record #9', 'the first record of the power-up is not thrown out');
+  // logs written by hand: an old record where one power-up ends and the next begins, pointed at by nothing ...
+  const head = csv.bytes.toString('latin1').split('\n')[0].trim(), names = head.split(',');
+  const made = (name, recs) => {
+    const text = [head].concat(recs.map(([seq, session, time]) => names.map((col) => col === 'seq' ? seq : col === 'session' ? session
+      : col === 'time' ? time : col === 'alarm_hex' ? '0x0000000000' : /^(pdm_event|event_A|alarms)$/.test(col) ? '' : '0').join(','))).join('\n') + '\n';
+    fs.writeFileSync(path.join(TMP, name), text);
+    return Buffer.from(text);
+  };
+  r = await openFile(s, 'strayFit.csv', made('strayFit.csv', [[7, 1, '13:00:07'], [8, 1, '13:00:08'], [9, 2, '13:30:01'], [10, 1, '14:00:10'], [11, 3, '15:00:01'], [12, 3, '15:00:02']]));
+  eq([+r.rows, +r.strays, +r.sessions], [5, 1, 3], 'an old record between two power-ups');
+  const fit = 'NOTE: record #10 (session 1, 14:00:10) cannot have been written where it stands: a session number only goes up, and so does the clock within one power-up - by that it does not fit between #9 (session 2, 13:30:01) and #11 (session 3, 15:00:01), which fit together without it. It is most likely an older log\'s record of the same number, still in its slot because the write of the real #10 failed.';
+  has(r.verdict, fit, 'named by what does not fit');
+  has(tool('show', path.join(TMP, 'strayFit.csv')), fit, 'tools/blackbox.py show says the same');
+  // ... and with no clock, a good record and an old one that cannot be told apart: both are named, and the page says so
+  r = await openFile(s, 'strayBlind.csv', made('strayBlind.csv', [[7, 1, ''], [8, 1, ''], [9, 2, ''], [10, 1, ''], [11, 2, ''], [12, 2, '']]));
+  eq([+r.rows, +r.strays], [4, 2], 'two records, one of them out of place');
+  const blind = 'NOTE: records #9 (session 2) and #10 (session 1) do not all fit where they stand, between #8 (session 1) and #11 (session 2), and the log does not show which of them is out of place. At least one is most likely an older log\'s record of the same number, still in its slot because a write failed.';
+  has(r.verdict, blind, 'said as a doubt, not as a finding');
+  has(tool('show', path.join(TMP, 'strayBlind.csv')), blind, 'tools/blackbox.py show says the same');
+  lacks(r.verdict, 'cannot have been written', 'and nothing is said to be certain');
   // a healthy log has none
   r = await openFile(s, 'multi.txt', (await stockGrab()).txt.bytes);
   eq([r.level, +r.strays], ['good', 0], 'a healthy log');

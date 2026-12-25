@@ -984,18 +984,20 @@ def recorder_state(info):
     words = None
     if limit:
         words = "%d minute%s" % (limit // 60, "" if limit == 60 else "s") if limit % 60 == 0 else "%d s" % limit
-    if info.get("held") == "1":
-        return ("the gauge has stopped recording by itself: an alarm is up, but with the engine not turning it "
-                "records %s at most, and that is used up. It starts again when the engine turns"
-                % (words or "for a limited time"))
-    if info.get("logging") != "1":
+    recording = info.get("logging") == "1"
+    used_up = bool(limit) and not recording and (_int(info.get("offrec")) or 0) >= limit
+    if info.get("held") == "1" or used_up:
+        return ("the gauge has stopped recording by itself: with the engine not turning it records %s at most, "
+                "and that is used up. Nothing is recorded now, whatever alarm is up, until the engine turns or "
+                "the gauge is powered up again" % (words or "for a limited time"))
+    if not recording:
         return None
     if words:
-        return ("the gauge is recording right now (the engine is turning, or an alarm is up). With the engine not "
-                "turning it stops by itself after %s of recording" % words)
-    return ("the gauge is recording right now (the engine is turning, or an alarm is up), and this firmware goes on "
-            "for as long as an alarm stays up: once its memory is full, each record goes over the oldest one. "
-            "Switch the gauge off when the files are saved")
+        return ("the gauge is recording right now (the engine is turning, or an alarm is up or has just cleared). "
+                "With the engine not turning it stops by itself after %s of recording" % words)
+    return ("the gauge is recording right now (the engine is turning, or an alarm is up or has just cleared), and "
+            "this firmware goes on for as long as an alarm stays up: once its memory is full, each record goes "
+            "over the oldest one. Switch the gauge off when the files are saved")
 
 
 def _gap(secs):
@@ -1032,28 +1034,69 @@ def _carries_on(last, row):
         row.seq != last.seq + 1 and not _follows(last, row)))
 
 
-def strays_among(rows):
-    """Rows that cannot have been written where they stand: one or two records, in
-    unbroken numbering, between two of the same power-up - with another session number,
-    or a time that does not lie between theirs. The gauge numbers its records and its
-    power-ups in step and cannot set its clock, so a healthy log has no such record.
-    A chip that has been formatted can: every log starts again at slot 0 with #1, so
-    when the write of a record fails on the bus, its slot still holds an older log's
-    record of the same number - and the gauge's own dump prints that one in its place.
+def _can_follow(a, b):
+    """b can have been written after a, if not straight after it: nothing in their session
+    numbers and clocks is against it (_follows), and within one power-up they are no
+    closer than the gauge writes - one record a second at most (its 1 s tick), so records
+    n numbers apart are at least n - 1 s apart on the clock (whole seconds, and a tick
+    can run late)."""
+    return bool(_follows(a, b)) and (a.session != b.session or a.secs is None or b.secs is None
+                                     or (b.secs - a.secs) % 86400 >= b.seq - a.seq - 1)
 
-    Two such records side by side can accuse a good one between them and the last good
-    record. So the two a record is held against must be able to be one power-up's: the
-    gauge writes one record a second at most (its 1 s tick), so records n numbers apart
-    are at least n - 1 s apart on the clock (whole seconds, and a tick can run late).
-    And in the end each record found is held against the two it will be named with, the
-    nearest that are not strays themselves: one that does come between those stays."""
+
+def _close(a, b):
+    """... and they are as close together as the records of one stretch of recording."""
+    return (a.session == b.session and a.secs is not None and b.secs is not None
+            and (b.secs - a.secs) % 86400 <= TIGHT_S * (b.seq - a.seq))
+
+
+STRAY_KNOT = 6      # suspects standing together beyond which no attempt is made to tell them apart
+
+
+def stray_report(rows):
+    """The rows that cannot have been written where they stand, as (index, index of the
+    record before, index of the record after, kind) - before and after being the nearest
+    rows that stay. A healthy log has none: the gauge numbers its records and its
+    power-ups in step and cannot set its clock. A chip that has been formatted can have
+    them: every log starts again at slot 0 with #1, so when the write of a record fails
+    on the bus, its slot still holds an older log's record of the same number - and the
+    gauge's own dump prints that one in its place.
+
+    What gives one away: one or two records, in unbroken numbering, between two of the
+    same power-up - with another session number, or a time that does not lie between
+    theirs. (The two must be able to be one power-up's: see _can_follow.)
+
+    That test alone can point at the wrong record. An old record makes a pair with a good
+    one two or three numbers on - they share a session number - and the pair then accuses
+    the good record between them; where one power-up ends and the next begins, the good
+    record and the old one accuse each other. So each knot of suspects is settled
+    together with the two records it stands between: the fewest records are left out that
+    let every record there follow the one before it. Of two ways to do that, the one that
+    leaves out only records the test pointed at wins, and then the one that leaves the
+    records closest together in time (a record seconds from its neighbour, in step with
+    the numbering, is that neighbour's). 'kind' says how it came out:
+
+      between   the records before and after are one power-up's, and it does not come
+                between them
+      fit       it does not fit between the records before and after, which fit
+                together without it (they are not one power-up's: it stands where one
+                ends and the next begins)
+      doubt     one of several records of which at least one is out of place, and the log
+                does not show which"""
     def one_power_up(a, c):
-        return (a.session == c.session and bool(_follows(a, c)) and (
-            a.secs is None or c.secs is None or (c.secs - a.secs) % 86400 >= c.seq - a.seq - 1))
+        return a.session == c.session and _can_follow(a, c)
 
     def between(a, r, c):
         return r.session == a.session and (a.secs is None or c.secs is None or (
             r.secs is not None and (r.secs - a.secs) % 86400 <= (c.secs - a.secs) % 86400))
+
+    def nearest(i, step, skip, count):
+        out = []
+        while 0 <= i < len(rows) and len(out) < count:
+            if i not in skip:
+                out.append(i)
+            i += step
+        return out
 
     found = set()
     for i in range(len(rows) - 2):
@@ -1067,15 +1110,66 @@ def strays_among(rows):
             found.update(odd)
             if odd:                             # (two side by side, with later times, show only
                 break                           #  against the record after the second)
-    for k in sorted(found):
-        lo, hi = k - 1, k + 1
-        while lo in found:
-            lo -= 1
-        while hi in found:
-            hi += 1
-        if one_power_up(rows[lo], rows[hi]) and between(rows[lo], rows[k], rows[hi]):
-            found.discard(k)
-    return [rows[k] for k in sorted(found)]
+
+    out, doubt = set(), set()
+    for p in sorted(found):
+        if p - 1 in found:
+            continue                            # p: the first of a knot of suspects, p..q
+        q = p
+        while q + 1 in found:
+            q += 1
+        left = nearest(p - 1, -1, out, 2)       # the record the knot stands after, and the one before that
+        right = nearest(q + 1, 1, found, 2)     # ... and the same on its other side
+        knot = list(range(p, q + 1))
+        # (the two it stands between are suspects too - one of them may be the old record
+        # that accused the rest - but only with a record beyond them to hold them against)
+        suspects = left[:len(left) - 1] + knot + right[:len(right) - 1]
+        if len(suspects) > STRAY_KNOT:
+            doubt.update(knot)
+            out.update(knot)
+            continue
+        chain = left[::-1] + knot + right
+        best, ways = None, []
+        for mask in range(1 << len(suspects)):
+            drop = {suspects[n] for n in range(len(suspects)) if mask >> n & 1}
+            kept = [rows[k] for k in chain if k not in drop]
+            links = list(zip(kept, kept[1:]))
+            score = (sum(1 for x, y in links if not _can_follow(x, y)), len(drop),
+                     len(drop - found), -sum(1 for x, y in links if _close(x, y)))
+            if best is None or score < best:
+                best, ways = score, [drop]
+            elif score == best:
+                ways.append(drop)
+        gone = set().union(*ways)
+        if len(ways) > 1:
+            doubt.update(gone)
+        out.update(gone)
+    # What the first test found and the settling let stand is held once more against the
+    # two it now stands between: a record with no time between two that have one, say.
+    for k in sorted(found - out):
+        a, c = nearest(k - 1, -1, out, 1), nearest(k + 1, 1, out | found - {k}, 1)
+        if a and c and one_power_up(rows[a[0]], rows[c[0]]) and not between(rows[a[0]], rows[k], rows[c[0]]):
+            out.add(k)
+
+    report = []
+    for k in sorted(out):
+        a, c = nearest(k - 1, -1, out, 1)[0], nearest(k + 1, 1, out, 1)[0]
+        ra, r, rc = rows[a], rows[k], rows[c]
+        if k in doubt:
+            kind = "doubt"
+        elif one_power_up(ra, rc) and not between(ra, r, rc):
+            kind = "between"
+        elif _can_follow(ra, rc) and not (_can_follow(ra, r) and _can_follow(r, rc)):
+            kind = "fit"
+        else:
+            kind = "doubt"
+        report.append((k, a, c, kind))
+    return report
+
+
+def strays_among(rows):
+    """The rows stray_report() leaves out."""
+    return [rows[k] for k, _before, _after, _kind in stray_report(rows)]
 
 
 def _run_span(timed):
@@ -1101,80 +1195,94 @@ ECU_CELLS = ("rpm", "oil_psi", "oil_C", "clt_C", "map_kPa", "tps", "lambda", "la
              "batt_V", "inj_duty")
 
 
-# ... and what its rpm message alone fills (rusEFI's BASE1 frame). The firmware's "engine
-# computer on line" is that one message arriving (VehicleData::ecuOnline()).
-RPM_CELLS = ("rpm", "inj_duty")
-
-
 def _ecu(row):
     return tuple(row.cells.get(c) for c in ECU_CELLS)
 
 
+def _next_in_line(a, b):
+    """b is the record the gauge wrote straight after a, in the same power-up."""
+    return a.seq is not None and b.seq == a.seq + 1 and _carries_on(a, b)
+
+
+def _within(a, b, secs, count):
+    """b lies at most 'secs' s after a by the clock - or, where one of them has no clock,
+    'count' says whether it is near enough."""
+    if a.secs is None or b.secs is None:
+        return count
+    return (b.secs - a.secs) % 86400 <= secs
+
+
+# NO CAN comes up some 3.5 s after the engine computer's last message: 0.5 s until a message counts
+# as missing, 3 s for the alarm. So a record written after that message and before the alarm lies
+# less than 4 s before the first record that could have shown it - and records are written on a 1 s
+# tick, so on the gauge's clock, which counts whole seconds, it is 3 s before it at most. Where the
+# log has no clock, four records are taken for that (one a second is the most the gauge writes).
+BLIND_S, BLIND_RECORDS = 3, 4
+
+
 def stale_rows(rows):
     """id()s of the rows whose rpm is not live: the last one the gauge received, logged
-    again. The firmware writes ecu.rpm as it stands, so when the engine computer's rpm
-    message stops arriving (a cut harness, a dead feed, the key turned off with the gauge
-    still powered) every record from then on repeats the last rpm received, to the digit,
-    for as long as the gauge records.
+    again. The firmware writes ecu.rpm as it stands, so when the engine computer stops
+    talking (a cut harness, a dead feed, the key turned off with the gauge still powered)
+    every record from then on repeats the last readings received, to the digit, for as
+    long as the gauge records.
 
     The log has no flag for that. It has NO CAN - but that alarm says that ANY of the
     nine messages the gauge reads from the engine computer has been missing for 3 s
-    (alarms.cpp: condNoCan is !ecuDataComplete()), not that this one has. With only the
-    target-AFR broadcast switched off, NO CAN is up on a healthy, running engine. So a
+    (alarms.cpp: condNoCan is !ecuDataComplete()), not that the rpm message has. With only
+    the target-AFR broadcast switched off, NO CAN is up on a healthy, running engine. So a
     record's rpm is taken for stale when
 
-      - it carries NO CAN and repeats the record before it: in every engine reading
-        (the whole computer is quiet), or in the columns of the rpm message for two
-        records running (that message alone is gone - once is chance on a live engine).
-        A record under NO CAN with none of its power-up before it to compare with is
-        taken for stale as well;
-      - it is one of the up to four records just before NO CAN comes up that repeat the
-        rpm message NO CAN then comes up over: the alarm takes 3 s. The first record to
-        show those values is the last live one.
+      - it carries NO CAN and repeats the record written straight before it in every
+        engine reading: the computer is quiet. (rusEFI sends its own messages in one
+        burst. Where any reading still moves they are arriving, the rpm with them: an rpm
+        that holds for a few records while oil pressure, MAP or lambda move is an engine
+        holding its speed.) A record under NO CAN with no record straight before it to
+        compare with - the first of its power-up, or the first after a hole in the
+        numbering - is taken for stale as well: the log cannot say;
+      - it is one of the records just before NO CAN comes up that already repeat the
+        readings the alarm then comes up over (see BLIND_S). The first record to show
+        those readings is the last live one.
 
-    A record under NO CAN whose rpm has moved is live: a stale value cannot change."""
+    A record under NO CAN with a reading that has moved is live: a stale value cannot
+    change."""
     def blind(row):
         return "NO CAN" in row.alarms
 
-    def repeats(k, cells):
-        """Row k shows what the row before it shows. None: no row of its power-up before it."""
-        if k < 1 or k >= len(rows) or not _carries_on(rows[k - 1], rows[k]):
+    def same(k):
+        """Row k repeats the row written straight before it. None: there is no such row."""
+        if k < 1 or k >= len(rows) or not _next_in_line(rows[k - 1], rows[k]):
             return None
-        return all(rows[k].cells.get(c) == rows[k - 1].cells.get(c) for c in cells)
+        return _ecu(rows[k]) == _ecu(rows[k - 1])
 
-    def still(k):
-        return repeats(k, RPM_CELLS)
-
-    def frozen(k):
-        if still(k) is None or repeats(k, ECU_CELLS):
-            return True
-        return bool(still(k)) and bool(still(k - 1) or still(k + 1))
-
-    if not rows or any(c not in rows[0].cells for c in RPM_CELLS):
-        return {id(r) for r in rows if blind(r)}    # no such columns: NO CAN is all there is to go by
-    stale = {id(rows[k]) for k in range(len(rows)) if blind(rows[k]) and frozen(k)}
+    if not rows or "rpm" not in rows[0].cells:
+        return {id(r) for r in rows if blind(r)}    # no such column: NO CAN is all there is to go by
+    stale = {id(rows[k]) for k in range(len(rows)) if blind(rows[k]) and same(k) is not False}
     for j in range(1, len(rows)):
-        if not blind(rows[j]) or blind(rows[j - 1]) or id(rows[j]) not in stale or not still(j):
-            continue                            # j: where NO CAN comes up, over an rpm that does not move
+        if not blind(rows[j]) or blind(rows[j - 1]) or not same(j):
+            continue                            # j: where NO CAN comes up, over readings that stand still
         k = j - 1
-        while j - k <= 4 and still(k):
+        while same(k) and _within(rows[k], rows[j - 1], BLIND_S, j - k <= BLIND_RECORDS):
             stale.add(id(rows[k]))
             k -= 1
     return stale
 
 
 def end_repeats(run):
-    """How many records at the end of a power-up repeat the one before them in every engine
-    reading, to the digit - 0 unless it is one to four. A power-up that ends like that
-    with the rpm above zero may have lost the engine computer in its last seconds: the
-    gauge then logs what it last received, and NO CAN, which takes 3 s to come up, never
-    got the chance. Five or more in a row is no quiet computer - NO CAN would be up."""
+    """How many records at the end of a power-up may be the engine computer's last readings
+    logged again: each repeats the record written straight before it in every engine
+    reading, and lies within BLIND_S of the power-up's last record. A power-up that ends
+    like that with the rpm above zero may have lost the engine computer in its last
+    seconds - NO CAN never got the chance to come up. (Earlier records that agree are
+    live: with the computer quiet since then, the alarm would be up.)"""
     if any(c not in run[-1].cells for c in ECU_CELLS):
         return 0
     k = 0
-    while k < 5 and k + 1 < len(run) and _ecu(run[-1 - k]) == _ecu(run[-2 - k]):
+    while (k + 1 < len(run) and _next_in_line(run[-2 - k], run[-1 - k])
+           and _ecu(run[-1 - k]) == _ecu(run[-2 - k])
+           and _within(run[-1 - k], run[-1], BLIND_S, k < BLIND_RECORDS)):
         k += 1
-    return k if 1 <= k <= 4 else 0
+    return k
 
 
 def _table(out, rows, stale=()):
@@ -1196,10 +1304,12 @@ AFTER_STOP = 3      # records shown after the engine's last turn, to show how it
 def summarise(rows, last=12, out=None, session=None):
     """The log in words. 'session': show only the power-ups with that session number."""
     out = [] if out is None else out
-    strays = strays_among(rows)
+    every = rows
+    report = stray_report(rows)
+    strays = [rows[k] for k, _a, _c, _kind in report]
     if strays:
-        every = rows
         rows = [r for r in rows if all(r is not f for f in strays)]
+    stale = stale_rows(rows)                # on the whole log: a picked session is not cut out first
     runs = split_sessions(rows)
     picked = session is not None
     if picked:
@@ -1218,32 +1328,55 @@ def summarise(rows, last=12, out=None, session=None):
     # inside a session is a gap)
     pairs = [pair for run in runs for pair in zip(run, run[1:])] if picked else zip(rows, rows[1:])
     gaps = sum(1 for a, b in pairs if b.seq != a.seq + 1)
-    stale = stale_rows(rows)
     turning = lambda r: _turning(r) and id(r) not in stale
+    no_rpm = lambda some: all(r.num("rpm") is None for r in some)
     if strays:                              # (a record left out here is not a gap in the numbering)
         gone = {r.seq for r in strays}
         gaps = sum(1 for a, b in pairs
                    if b.seq != a.seq + 1 and not all(n in gone for n in range(a.seq + 1, b.seq)))
-    stray_ids = {id(r) for r in strays}
-    strays = [r for r in strays if rows[0].seq < r.seq < rows[-1].seq]
+    report = [e for e in report if rows[0].seq < every[e[0]].seq < rows[-1].seq]
+    unsure = any(kind == "doubt" for _k, _a, _c, kind in report)
     out.append("%d records, #%d to #%d, in %d session(s)%s%s" % (
         len(rows), rows[0].seq, rows[-1].seq, len(runs),
         " - with %d gap(s) in the numbering" % gaps if gaps else "",
-        " - and %d more that cannot belong to it (see the NOTE)" % len(strays) if strays else ""))
-    for r in strays:
-        lo = hi = next(i for i, x in enumerate(every) if x is r)
-        while id(every[lo]) in stray_ids:       # the nearest on either side that are not strays themselves
-            lo -= 1
-        while id(every[hi]) in stray_ids:
-            hi += 1
-        a, c = every[lo], every[hi]
-        say = lambda x: "session %s%s" % (x.session, ", " + x.time if x.time else "")
-        out.append("NOTE: record #%d (%s) cannot have been written where it stands: #%d before it and "
-                   "#%d after it are from one power-up (%s and %s), and it does not come between them. "
-                   "It is most likely an older log's record of the same number, still in its slot "
-                   "because the write of the real #%d failed. It is left out of what follows. Its row:"
-                   % (r.seq, say(r), a.seq, c.seq, say(a), c.time or "no clock", r.seq))
-        out.append("  " + ",".join(r.cells.values()))
+        " - and %d more that %s belong to it (see the NOTE)" % (
+            len(report), "may not" if unsure else "cannot") if report else ""))
+    say = lambda x: "session %s%s" % (x.session, ", " + x.time if x.time else "")
+    old = "an older log's record of the same number, still in its slot because"
+    n = 0
+    while n < len(report):
+        k, a, c, kind = report[n]
+        r, ra, rc = every[k], every[a], every[c]
+        group = [r]
+        while kind == "doubt" and n + 1 < len(report) and report[n + 1][1:] == (a, c, kind):
+            n += 1
+            group.append(every[report[n][0]])
+        n += 1
+        if kind == "between":
+            out.append("NOTE: record #%d (%s) cannot have been written where it stands: #%d before it and "
+                       "#%d after it are from one power-up (%s and %s), and it does not come between them. "
+                       "It is most likely %s the write of the real #%d failed. It is left out of what "
+                       "follows. Its row:"
+                       % (r.seq, say(r), ra.seq, rc.seq, say(ra), rc.time or "no clock", old, r.seq))
+        elif kind == "fit":
+            out.append("NOTE: record #%d (%s) cannot have been written where it stands: a session number "
+                       "only goes up, and so does the clock within one power-up - by that it does not fit "
+                       "between #%d (%s) and #%d (%s), which fit together without it. It is most likely "
+                       "%s the write of the real #%d failed. It is left out of what follows. Its row:"
+                       % (r.seq, say(r), ra.seq, say(ra), rc.seq, say(rc), old, r.seq))
+        elif len(group) == 1:
+            out.append("NOTE: record #%d (%s) does not fit where it stands, between #%d (%s) and #%d (%s), "
+                       "but the log does not show for certain that it is the one out of place. It may be "
+                       "%s a write failed. It is left out of what follows. Its row:"
+                       % (r.seq, say(r), ra.seq, say(ra), rc.seq, say(rc), old))
+        else:
+            names = ["#%d (%s)" % (x.seq, say(x)) for x in group]
+            out.append("NOTE: records %s and %s do not all fit where they stand, between #%d (%s) and #%d "
+                       "(%s), and the log does not show which of them is out of place. At least one is most "
+                       "likely %s a write failed. They are left out of what follows. Their rows:"
+                       % (", ".join(names[:-1]), names[-1], ra.seq, say(ra), rc.seq, say(rc), old))
+        for x in group:
+            out.append("  " + ",".join(x.cells.values()))
     if all(r.secs is None for r in rows):
         out.append("The gauge's clock was not set: no times in this log.")
 
@@ -1255,15 +1388,18 @@ def summarise(rows, last=12, out=None, session=None):
         out.append("")
         out.append("Session %s: %d records, #%d to #%d, %s" % (
             run[0].session, len(run), run[0].seq, run[-1].seq, when))
-        if not any(turning(r) for r in run):
-            out.append("  no record shows the engine turning: where the rpm is above zero it does not "
-                       "move, with NO CAN showing - the last rpm the gauge received"
+        if no_rpm(run):
+            out.append("  no readable engine speed (rpm) in these records")
+        elif not any(turning(r) for r in run):
+            out.append("  no record shows the engine turning: where the rpm is above zero it is not seen "
+                       "to move, with NO CAN showing - the last rpm the gauge received, as far as the "
+                       "log can tell"
                        if any(_turning(r) for r in run) else
                        "  the engine never turned: the gauge was powered with an alarm showing")
         moving = sum(1 for r in run if "NO CAN" in r.alarms and id(r) not in stale)
         if moving:
-            out.append("  NO CAN with the rpm moving in %d record(s): the rpm message was arriving there - "
-                       "the alarm was up for another of the engine computer's messages, or had not "
+            out.append("  NO CAN with engine readings moving in %d record(s): the engine computer was "
+                       "talking there - the alarm was up for some of its messages only, or had not "
                        "cleared yet (2 s). A reading that does not move in those may be the last one "
                        "received" % moving)
 
@@ -1311,11 +1447,16 @@ def summarise(rows, last=12, out=None, session=None):
     scope = "session %d" % session if picked else "this log"
     if stop is None:
         tail = rows[-last:]
-        out.append(("No record in %s shows the engine turning: where the rpm is above zero it does "
-                    "not move, with NO CAN showing - that is the last rpm the gauge received, not a "
-                    "turning engine. Its last %d record(s):" if any(_turning(r) for r in rows)
-                    else "The engine does not turn anywhere in %s. Its last %d record(s):")
-                   % (scope, len(tail)))
+        if no_rpm(rows):
+            out.append("%s has no readable engine speed (rpm), so nothing here can tell where the engine "
+                       "last turned. Its last %d record(s):" % (scope[0].upper() + scope[1:], len(tail)))
+        else:
+            out.append(("No record in %s shows the engine turning: where the rpm is above zero it is "
+                        "not seen to move, with NO CAN showing - that is the last rpm the gauge "
+                        "received, as far as the log can tell, not a turning engine. Its last %d "
+                        "record(s):" if any(_turning(r) for r in rows)
+                        else "The engine does not turn anywhere in %s. Its last %d record(s):")
+                       % (scope, len(tail)))
         _table(out, tail, stale)
         return out
     here = rows[stop]
@@ -1348,13 +1489,22 @@ def summarise(rows, last=12, out=None, session=None):
             where, doubt, len(lead)))
     elif gone:
         blind = [r for r in gone if "NO CAN" in r.alarms]
-        words = ("The last record that shows the engine turning is %s. After it the rpm does not "
-                 "move: %d record(s), to %s, repeat it to the digit, with NO CAN showing%s. That "
-                 "is what a silent engine computer looks like in this log - the gauge logs the "
-                 "last rpm it received - so those records do not show a turning engine" % (
-                     where, len(gone), at(gone[-1]),
-                     "" if blind[0] is gone[0] else
-                     " from #%d (the alarm takes 3 s to come up)" % blind[0].seq))
+        since = "" if blind[0] is gone[0] else " from #%d (the alarm takes 3 s to come up)" % blind[0].seq
+        if all(r.cells.get("rpm") == here.cells.get("rpm") for r in gone):
+            words = ("The last record that shows the engine turning is %s. After it the rpm does not "
+                     "move: %d record(s), to %s, repeat it to the digit, with NO CAN showing%s. That "
+                     "is what a silent engine computer looks like in this log - the gauge logs the "
+                     "last rpm it received - so those records do not show a turning engine" % (
+                         where, len(gone), at(gone[-1]), since))
+        else:
+            # Another rpm than the last live one: across a hole in the numbering. The record after the
+            # hole has nothing to be held against, and under NO CAN it is not taken for live.
+            loose = next((r for prev, r in zip([here] + gone, gone) if r.seq != prev.seq + 1), gone[0])
+            words = ("The last record that shows the engine turning is %s. After it the log cannot show "
+                     "a live rpm: %d record(s), to %s, with NO CAN showing%s, and no record straight "
+                     "before #%d to hold it against (a gap in the numbering). Under NO CAN the gauge may "
+                     "be logging the last rpm it received, so those records do not show a turning engine" % (
+                         where, len(gone), at(gone[-1]), since, loose.seq))
         if back is None:
             words += ", and the log does not say when the engine stopped."
         else:
@@ -1374,12 +1524,15 @@ def summarise(rows, last=12, out=None, session=None):
         if stay:
             parts.append("%d in the same session%s" % (
                 len(stay), ", to " + stay[-1].time if stay[-1].time else ""))
+        # ("engine stopped" only of records that read 0 rpm: an rpm above zero that is not live says nothing)
+        halted = lambda some: all(r.num("rpm") == 0 for r in some)
         if later:
-            parts.append("%d in %d later session(s) - power-ups with an alarm showing and the "
-                         "engine stopped, such as one to take a dump" % (
-                             sum(len(run) for run in later), len(later)))
+            parts.append("%d in %d later session(s)%s" % (
+                sum(len(run) for run in later), len(later),
+                " - power-ups with an alarm showing and the engine stopped, such as one to take a dump"
+                if halted([r for run in later for r in run]) else ""))
         out.append("  ... then %d more record(s)%s: %s." % (
-            len(rest), "" if gone else " with the engine stopped", "; ".join(parts)))
+            len(rest), "" if gone or not halted(rest) else " with the engine stopped", "; ".join(parts)))
     return out
 
 

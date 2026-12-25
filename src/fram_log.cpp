@@ -32,8 +32,9 @@
 //
 // BLACK-BOX GATING: a record is written on the 1 s tick when the second is
 // "worth remembering" - engine turning, or a yellow/red alarm active (CAN-
-// link alarms excluded: a gauge powered with the car off would otherwise
-// log "NO CAN" in a loop until the ring's real content was gone). Cadence
+// link alarms excluded: they are up whenever the gauge is powered with the
+// car off, and would use up the engine-off limit below at every power-up).
+// Cadence
 // is every LOG_NOMINAL_EVERY_S normally, every LOG_ALARM_EVERY_S while an
 // alarm is up - the boring laps stretch the ring to ~1.8 h, the spicy parts
 // get full resolution. After the trigger clears, logging runs LOG_GRACE_MS
@@ -179,7 +180,9 @@ static uint32_t s_fuelSeq = 1;         // seq for the NEXT fuel record
 static double s_lastSavedRemaining = NAN;
 static double s_lastSavedBurned    = NAN;
 
-static uint32_t s_worthyUntilMs;       // black box records until millis() passes this
+static uint32_t s_worthyUntilMs;       // black box records until millis() passes this ...
+static bool     s_worthy;              // ... and this says whether it has: the deadline alone
+                                       // would read as "not yet" again 24.8 days later
 static uint8_t  s_ticksSinceRec = 255; // big, so the first worthy tick logs immediately
 static uint32_t s_engineOffRecS;       // seconds recorded since the engine last turned
                                        // (or since boot): see LOG_ENGINE_OFF_MAX_S
@@ -218,8 +221,8 @@ static uint8_t encCell(float v)  { return encU8((v - 1.0f) * 100.0f); }
 
 // "Spicy": any yellow/red alarm EXCEPT the CAN-link rows. NO CAN / BATT CAN
 // / PDMx CAN mean the data sources are gone - there is nothing worth
-// recording, and a gauge left powered with everything else off would log
-// them forever.
+// recording, and a gauge powered with everything else off would spend its
+// engine-off allowance (LOG_ENGINE_OFF_MAX_S) on them at every power-up.
 static bool spicyAlarmActive()
     {
     for (uint8_t i = 0; i < ALARM_COUNT; i++)
@@ -312,8 +315,18 @@ static void blackBoxTick()
     // Update the "worth remembering" window.
     const bool turning = engineTurning();
     if (turning || spicyAlarmActive())
+        {
         s_worthyUntilMs = millis() + LOG_GRACE_MS;
-    const bool inWindow = (int32_t)(millis() - s_worthyUntilMs) < 0;
+        s_worthy        = true;
+        }
+    else if (s_worthy && (int32_t)(millis() - s_worthyUntilMs) >= 0)
+        {
+        // Closed, and it stays closed. Asking the deadline again on every
+        // tick would open the window by itself once millis() is 2^31 ms past
+        // it - a gauge left powered for 25 days would start to record.
+        s_worthy = false;
+        }
+    const bool inWindow = s_worthy;
 
     // The engine-off allowance. The window above stays open for as long as
     // a yellow or red alarm does, and a parked car can hold one up for
@@ -326,7 +339,7 @@ static void blackBoxTick()
     if (turning)
         s_engineOffRecS = 0;
     const bool spent = !turning && s_engineOffRecS >= LOG_ENGINE_OFF_MAX_S;
-    g_data.fram.logHeld = inWindow && spent;
+    g_data.fram.logHeld = spent;
     if (spent)
         {
         // A PDM event rides in "the next record written" (pdm.cpp). With
@@ -341,7 +354,13 @@ static void blackBoxTick()
         s_engineOffRecS++; // this second counts, whether or not a record falls on it
     g_data.fram.logEngineOffS = s_engineOffRecS;
     if (!g_data.fram.logging)
+        {
+        // Whenever recording starts again - the engine turns after a hold, a
+        // new alarm, the end of a dump - its first second is recorded, not
+        // the second after it.
+        s_ticksSinceRec = 255;
         return;
+        }
 
     // Cadence: full rate while an alarm is up, relaxed when nominal.
     const uint8_t everyN = spicyAlarmActive() ? LOG_ALARM_EVERY_S : LOG_NOMINAL_EVERY_S;
