@@ -22,6 +22,7 @@ HardwareSerial Serial, Serial7;
 
 // --- stubs for the parts of the firmware that are not under test -------------------
 const char* alarmName(uint8_t)  { return "TESTALRM"; }
+const char* alarmCatalogName(uint8_t) { return "TESTALRM"; }   // (the log's CSV names alarms by the catalogue)
 AlarmColor  alarmColor(uint8_t) { return ALARM_YELLOW; }
 bool        pdmDeviceFresh(uint8_t) { return false; }
 const char* pdmVerdictName(uint8_t) { return "TRP"; }

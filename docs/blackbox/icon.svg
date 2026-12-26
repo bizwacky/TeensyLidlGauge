@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <!-- Gauge black box: a recorder (flight-recorder orange) with one trace across it. Everything that matters sits
+       inside the middle 80 %, so the same drawing works as a round or squircle "maskable" tile. -->
+  <rect width="512" height="512" rx="96" fill="#0b0b0b"/>
+  <rect x="112" y="152" width="288" height="208" rx="40" fill="#f47230"/>
+  <path d="M136 268h52l26-58 40 104 36-76 20 30h66" fill="none" stroke="#ffffff" stroke-width="20" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

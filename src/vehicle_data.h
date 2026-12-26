@@ -396,6 +396,10 @@ struct FramData
     bool     present;     // chip answered on the I2C bus at boot
     bool     mounted;     // header checked out; fuel + log state recovered
     bool     logging;     // black box is currently recording (gating verdict)
+    bool     logHeld;     // the engine-off allowance is used up: no record,
+                          //  whatever alarm is up, until the engine turns
+                          //  (LOG_ENGINE_OFF_MAX_S)
+    uint32_t logEngineOffS; // seconds of that allowance used so far
     uint8_t  session;     // this boot's run number (stamps every log record)
     uint32_t logSeq;      // sequence number the NEXT log record will carry
     uint32_t logRecords;  // records currently readable in the ring

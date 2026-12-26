@@ -1,6 +1,8 @@
 .pio/
 .vscode/
 .DS_Store
+tools/sim/build/
+__pycache__/
 
 # PC-side test builds
 test/host/build/

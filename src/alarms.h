@@ -37,6 +37,12 @@ const char* alarmName(uint8_t id);     // 8 characters, space padded. For the
                                        // change while the alarm is up - read
                                        // it each time, don't cache the pointer's
                                        // contents.
+const char* alarmCatalogName(uint8_t id); // the catalogue's own text for the
+                                       // row: the same as alarmName() except
+                                       // on the PDM rows, where it is the
+                                       // class placeholder ("(ENGINE)") and
+                                       // never changes. For anything that
+                                       // labels HISTORY - see fram_log.cpp.
 AlarmColor  alarmColor(uint8_t id);
 AlarmTier   alarmTier(uint8_t id);     // live / deferred (not acted on yet)
 uint8_t     alarmPriority(uint8_t id); // catalogue number: 1 = most important

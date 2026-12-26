@@ -22,6 +22,7 @@
 // ---------------------------------------------------------------------------
 
 #include <Arduino.h>
+#include <string.h>
 #include <i2c_driver.h>
 #include <imx_rt1060/imx_rt1060_i2c_driver.h>
 
@@ -81,6 +82,14 @@ static void countError(const char* what)
 static void busReset()
     {
     Master.begin(FRAM_I2C_HZ);
+    // begin() resets the peripheral, not the driver's own note of where the
+    // transfer stood. It still counts itself busy, and it turns the next
+    // request away without sending a bit: the retry this reset was for, or,
+    // on the write queue, the next record. Being turned away is also what
+    // puts it back to idle - so spend an empty request on that here rather
+    // than the caller's next real one.
+    if (!Master.finished())
+        Master.write_async(FRAM_I2C_ADDR, nullptr, 0, true);
     }
 
 // --- public API -------------------------------------------------------------------
@@ -91,9 +100,11 @@ bool framInit()
     g_data.fram.present = true; // provisional - framRead() below checks it
 
     // Probe: read one byte from address 0. Any ACKing FM24V10 will serve it;
-    // a missing/miswired chip NACKs its slave address and framRead fails.
+    // a missing/miswired chip NACKs its slave address and framRead fails -
+    // every time, where a glitch on the bus fails it once (and would cost
+    // this whole power-up its black box and its fuel memory).
     uint8_t probe;
-    if (!framRead(0x0000, &probe, 1))
+    if (!framReadSure(0x0000, &probe, 1))
         {
         g_data.fram.present = false;
         Serial.println("FRAM: no response at 0x50 - persistence and black box disabled");
@@ -214,8 +225,86 @@ bool framRead(uint32_t addr, void* dst, size_t len)
     if (!waitFinished(2 + len / 50)) // ~9 us/byte at 1 MHz -> ~110 bytes/ms
         return false;
 
+    // "Finished, no error" is not yet "all of it came". If the driver's
+    // interrupt routine is held off until the last byte AND the STOP after
+    // it have both happened, it throws that byte away and reports nothing:
+    // the end of dst is then whatever was there before. Its byte count is
+    // the only place that shows.
+    if (Master.get_bytes_transferred() != len)
+        {
+        countError("short read");
+        return false;
+        }
+
     s_consecErrors = 0;
     return true;
+    }
+
+bool framReadSure(uint32_t addr, void* dst, size_t len)
+    {
+    for (uint8_t attempt = 0; attempt < FRAM_READ_TRIES; attempt++)
+        {
+        if (attempt)
+            {
+            if (!g_data.fram.present) break; // given up on: another try cannot read it, so do not wait for one
+            delay(FRAM_RETRY_PAUSE_MS);
+            }
+        if (framRead(addr, dst, len))
+            return true;
+        }
+    return false;
+    }
+
+FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len)
+    {
+    uint8_t seen[FRAM_READ_TRIES - 1][FRAM_MAX_WRITE]; // the looks so far that did not add up
+    uint8_t nSeen = 0;
+    bool    upset = false; // the last try showed the bus upset: wait before the next
+    if (len < 3 || len > FRAM_MAX_WRITE)
+        return FRAM_READ_FAILED;
+    for (uint8_t attempt = 0; attempt < FRAM_READ_TRIES; attempt++)
+        {
+        if (upset)
+            {
+            if (!g_data.fram.present) break; // given up on: another try cannot read it, so do not wait for one
+            delay(FRAM_RETRY_PAUSE_MS);
+            }
+        // Whatever a read does not deliver must not pass for the chip's
+        // word: each try starts from a different filling, so bytes that did
+        // not come can never make two looks agree.
+        memset(dst, 0xA5 + attempt, len);
+        if (!framRead(addr, dst, len))
+            {
+            upset = true; // the transfer failed: nothing was learned
+            continue;
+            }
+        uint16_t stored;
+        memcpy(&stored, (const uint8_t*)dst + len - sizeof(stored), sizeof(stored));
+        if (framCrc16(dst, len - sizeof(stored)) == stored)
+            return FRAM_READ_GOOD;
+        // The bytes came, and they do not add up. I2C has no check on its
+        // data bytes, so one bit flipped on the wire looks exactly like this:
+        // it is believed only when the chip says the same thing twice - in
+        // any two of the looks, so that one flipped bit in the second look
+        // at a record that IS damaged does not leave the question open.
+        for (uint8_t i = 0; i < nSeen; i++)
+            if (memcmp(seen[i], dst, len) == 0)
+                return FRAM_READ_DAMAGED;
+        // The second look follows at once. An empty slot (zeros, as a format
+        // leaves the fuel ring, the level calibration and the capture
+        // headers) fails its CRC at every power-up, and waiting there would
+        // cost each one tens of milliseconds for nothing. Only two reads
+        // that differ - a bus that is upset - are worth a pause.
+        upset = nSeen > 0;
+        if (nSeen < FRAM_READ_TRIES - 1)
+            memcpy(seen[nSeen++], dst, len);
+        }
+    return FRAM_READ_FAILED;
+    }
+
+void framForgetErrors()
+    {
+    s_consecErrors = 0;
     }
 
 bool framIdle()
@@ -239,6 +328,30 @@ bool framWriteSync(uint32_t addr, const void* src, uint8_t len)
         if (guard > 50) return false;
         }
     return true;
+    }
+
+bool framWriteChecked(uint32_t addr, const void* src, uint8_t len)
+    {
+    uint8_t back[FRAM_MAX_WRITE];
+    if (len > sizeof(back))
+        return false;
+    for (uint8_t attempt = 0; attempt < FRAM_WRITE_TRIES; attempt++)
+        {
+        if (attempt)
+            {
+            if (!g_data.fram.present) break; // given up on: nothing more can be written or read back
+            delay(FRAM_RETRY_PAUSE_MS);
+            }
+        if (!framWriteSync(addr, src, len))
+            continue;
+        // (start from the opposite of every byte: one the read-back does not
+        // deliver then cannot pass for the right one)
+        for (uint8_t i = 0; i < len; i++)
+            back[i] = (uint8_t)~((const uint8_t*)src)[i];
+        if (framReadSure(addr, back, len) && memcmp(back, src, len) == 0)
+            return true;
+        }
+    return false;
     }
 
 uint16_t framCrc16(const void* data, size_t len)

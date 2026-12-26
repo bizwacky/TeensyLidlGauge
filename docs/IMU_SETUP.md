@@ -130,6 +130,12 @@ were tightened at. To zero it:
 The result is stored in the FRAM and survives power cycles. Until it has
 been done the roll screen says `NOT LEVEL` and roll/pitch include the
 mounting angle. Redo it whenever the gauge has been moved on its bar.
+(It was not stored if the console says `IMU: level calibration NOT saved`;
+the screens do not show it. Either the chip's calibration records could not
+be read at that power-up, or the gauge is running without its memory chip
+(switched on like that, its roll screen says `NOT LEVEL` whatever the chip
+holds). The setting holds until power-off. After the next power-up the
+stored one is back, so do the LEVEL SET again then.)
 
 Arriving on position 8 also **resets the g-meter's maxima** and the `HIT`
 readout, whether or not a level set follows.
@@ -307,6 +313,12 @@ Reading them out, on the serial console (`pio device monitor`, 115200):
   and the roll, pitch and yaw rate. Time zero is the trigger.
 - `C` then `Y` clears them. Do this after reading out a crash: the two
   hardest hits stay on the chip until cleared.
+
+None of that typing is needed to get them off the car: the chip image that
+the black-box tools grab holds the captures, and both the web page
+(`docs/blackbox/`) and `tools/blackbox.py` list them and write the
+waveforms as that same CSV. The page draws each one as well. See "Getting
+the log out" in `FRAM_BLACKBOX.md`.
 
 The format, the slot rules and what a power loss costs are in
 `FRAM_BLACKBOX.md`.

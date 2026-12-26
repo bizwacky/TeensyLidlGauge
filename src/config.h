@@ -1321,6 +1321,18 @@ static const uint32_t FRAM_XFER_TIMEOUT_MS = 5;   // one 66-byte transfer takes 
                                                   // 5 ms of silence = the bus is wedged
 static const uint8_t  FRAM_MAX_CONSEC_ERRS = 8;   // give up (mark chip absent) after this
                                                   // many back-to-back failures
+static const uint8_t  FRAM_READ_TRIES      = 3;   // a read that decides what is done to the chip
+                                                  // next (mounting it at power-up, checking a
+                                                  // format) is tried this often before a failed
+                                                  // transfer is believed: one glitch on the bus
+                                                  // must not look like an empty chip
+static const uint8_t  FRAM_WRITE_TRIES     = 3;   // ...and a write that is read back (a format)
+                                                  // is sent this often before it is called failed
+static const uint32_t FRAM_RETRY_PAUSE_MS  = 5;   // between two such tries: whatever upset the
+                                                  // bus gets a moment to pass (boot and console
+                                                  // only - nothing on the fast tick waits here)
+static_assert(2 * FRAM_READ_TRIES < FRAM_MAX_CONSEC_ERRS,
+              "two records that cannot be read at power-up must not already count as a dead chip");
 
 // Memory map. Everything below FRAM_ADDR_LOG is bookkeeping (~1 KB). The
 // black-box ring runs from there up to FRAM_ADDR_EVENTS (95 KB); the top
@@ -1368,6 +1380,17 @@ static const uint8_t  IMU_EVENT_KEEP_BIGGEST = 2;
 static const uint32_t LOG_NOMINAL_EVERY_S = 2;
 static const uint32_t LOG_ALARM_EVERY_S   = 1;
 static const uint32_t LOG_GRACE_MS        = 30000;
+
+// An alarm that STAYS up was the hole in "then halts": FUEL LOW, a tripped
+// output, the open dial input of a gauge powered by itself - each kept the
+// recorder writing a record a second for as long as the power lasted, and
+// 37 minutes of that is the whole ring, crash included. So with the engine
+// NOT turning the recorder gets LOG_ENGINE_OFF_MAX_S seconds of recording
+// and no more - the grace period counted in, however many alarms come and
+// go. Five minutes keeps the aftermath of a stall or a crash and costs at
+// most 300 records (14 % of the ring). The allowance is whole again the
+// moment the engine turns, and at every power-up.
+static const uint32_t LOG_ENGINE_OFF_MAX_S = 300;
 
 // --- IMU: ST LSM6DSK320X (or LSM6DSV320X) -------------------------------------------------
 // Three sensors in one 2.5 x 3 mm package (U3): a +-16 g "low-g"

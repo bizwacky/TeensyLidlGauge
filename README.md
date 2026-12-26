@@ -197,15 +197,22 @@ given in each footprint's 3D model settings (most are under `Parts/`).
   `config.h`. Seeds from the FRAM fuel record at boot (sender fallback).
 - `src/fram.h/.cpp` - FM24V10 F-RAM driver: non-blocking I2C write queue
   (interrupt-driven via teensy4_i2c - the superloop never waits on the
-  bus), blocking reads for boot/console, shared CRC-16.
+  bus), blocking reads for boot/console (retried at power-up: a read that
+  fails then is never taken for an empty chip), shared CRC-16.
 - `src/fram_log.h/.cpp` - what the FRAM stores: the persistent fuel record
   (16 rotating CRC'd slots - kill-switch-proof) and the black-box flight
   recorder (~74 min circular log of every gauge field, PDM temperatures and
-  output events, roof switches, g + active alarms), plus
-  the serial console (`h` in the monitor: CSV dump, fuel slots, impact
-  captures, format).
+  output events, roof switches, g + active alarms; it runs while the engine
+  turns or a yellow/red alarm is up (NO CAN and the other CAN-link alarms
+  apart) - with the engine stopped for five
+  minutes at most each time it stops or the gauge is powered up, so one
+  sitting of a parked car costs 300 of the ring's 2210 records at most),
+  plus
+  the serial console (`h` in the monitor: status line, CSV dump, raw chip
+  dump, fuel slots, impact captures, format). The dumps are framed and
+  checksummed so a program can take them over USB and know it got all of it.
   **See `docs/FRAM_BLACKBOX.md`** for the memory map, record formats,
-  wiring, and how to read the log out.
+  wiring, and how to get the log out after a crash, a failure or a test.
 - `src/fram_events.h/.cpp` - the impact captures: five seconds of high-g
   waveform around each hard hit, in eight 4 KB slots at the top of the FRAM,
   written while the hit happens so a capture survives the kill switch. The
@@ -247,7 +254,23 @@ given in each footprint's 3D model settings (most are under `Parts/`).
 - `src/examples/display_bringup.cpp` - display test pattern, built by the
   `display_test` environment (wiring documented at the top of the file).
 - `docs/FRAM_BLACKBOX.md` - the FM24V10 wiring, memory map, record
-  formats, black-box gating rules, and the serial console commands.
+  formats, black-box gating rules, the serial console and its wire format,
+  and the procedures for getting the log out.
+- `docs/blackbox/` - **the black-box reader as a web page**: plug a phone
+  (Android, Chrome) or a laptop (Chrome/Edge) into the gauge's USB socket,
+  press Grab, and it takes the log, verifies it and shows it - the impact
+  captures too, each hit drawn; one more press saves the files. One self-contained HTML file; works offline once
+  visited. Serve it from GitHub Pages (`main`, `/docs`) for the phone, or
+  run `python3 tools/blackbox.py serve` on the laptop.
+- `tools/blackbox.py` - the same from the command line on macOS/Linux
+  (`grab`), plus the offline side: decode a raw chip image (including
+  records the gauge's own dump cannot reach, and the impact captures'
+  waveforms), check a terminal's session log, summarise a log. Python
+  standard library only.
+- `tools/sim/` - the "virtual gauge": this firmware's own logger and console
+  built for a laptop against a modelled F-RAM and USB port. Makes real chip
+  images and stands in for the gauge on a serial port.
+  `tools/tests/run_tests.py` runs everything against it.
 - `docs/ECU_CAN_SETUP.md` - **the rusEFI / TunerStudio settings the firmware
   expects** (broadcast base address, dash type, period), the frame map, and
   the bring-up checklist. Keep it in sync with `config.h`/`can_bus.cpp`.

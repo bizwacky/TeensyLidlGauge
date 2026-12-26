@@ -23,11 +23,25 @@
 
 // Read every slot's header, so the store knows what the chip holds and
 // which capture id comes next. Called by framLogInit() once the chip is
-// mounted (after a format, if one was needed).
+// mounted (after a format, if one was needed). A slot whose headers could
+// not be READ is asked a second time; if that fails too, the store stays
+// off for this power-up - no capture is written, listed or cleared, because
+// the slot may hold one - while the black box itself records as usual.
 void framEventsMount();
 
 // Blank every slot. Called by the chip format; blocking, console/boot only.
-void framEventsFormat();
+// True only if every slot was read back blank.
+bool framEventsFormat();
+
+// Has this power-up's impact of that number a capture on the chip (or one
+// being written)? Not without a usable chip, not in a power-up in which a
+// slot could not be read (framEventsMount), and not once a clear or a format
+// has erased it.
+bool framEventsHolds(uint32_t id);
+
+// The chip is not to be used any more until the next power-up (a format that
+// did not complete): no capture is stored, listed or dumped from here on.
+void framEventsStandDown();
 
 // The 20 ms tick: move the capture in progress from motion.cpp's ring to
 // the chip, a few writes at a time. Call after motionUpdate().

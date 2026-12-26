@@ -58,8 +58,38 @@ bool framWriteAsync(uint32_t addr, const void* src, uint8_t len);
 
 // Blocking read of len bytes. Drains the write queue first, so a read issued
 // after a write is guaranteed to see that write's data. Boot + console use
-// only - never call this on the fast tick. Returns false on any bus error.
+// only - never call this on the fast tick. Returns false on any bus error,
+// and on a read the bus driver ended without one but short of len bytes.
 bool framRead(uint32_t addr, void* dst, size_t len);
+
+// The same, tried up to FRAM_READ_TRIES times: for the reads at power-up,
+// where "this could not be read" would otherwise be taken for "this is
+// empty" - and acted on. False only if every try failed.
+bool framReadSure(uint32_t addr, void* dst, size_t len);
+
+// Read a record that ends in its CRC-16 (every record format here does), for
+// a decision about what the chip holds. The difference between the last two
+// answers is the point. A record that is damaged, or was never written,
+// calls for one thing (a virgin chip gets formatted, an empty slot is
+// skipped); a chip that did not answer calls for another: hands off - what
+// it holds is as good as it ever was, and nothing may be written on the
+// strength of a read that did not happen.
+//   FRAM_READ_GOOD     the record is in dst, and its CRC holds
+//   FRAM_READ_DAMAGED  the chip holds something else there: it gave the same
+//                      bytes twice (in any two of the tries), and they do
+//                      not add up
+//   FRAM_READ_FAILED   no telling: the transfers failed, or what came back
+//                      differed in every try
+// len is at most FRAM_MAX_WRITE. Boot and console use only.
+enum FramRead : uint8_t { FRAM_READ_GOOD, FRAM_READ_DAMAGED, FRAM_READ_FAILED };
+FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len);
+
+// Begin the count of failures in a row (FRAM_MAX_CONSEC_ERRS) afresh. For
+// the few reads at the end of a power-up that the gauge can do without: a
+// bus that is dead for a moment there must not cost it the chip - neither at
+// once, nor by leaving the count so high that the next two failures do,
+// hours later.
+void framForgetErrors();
 
 // True when no transfer is running and the queue is empty.
 bool framIdle();
@@ -71,7 +101,13 @@ uint8_t framQueueFree();
 
 // Queue a write and pump until it is on the chip. Boot and console use only
 // (formatting): it blocks for the transfer, up to 50 ms on a wedged bus.
+// True means the transfer was SENT - not that the chip took it (a transfer
+// that ends in an error is counted, and the caller here is not told).
 bool framWriteSync(uint32_t addr, const void* src, uint8_t len);
+
+// The same, then read back and compared, up to FRAM_WRITE_TRIES times: true
+// only if the chip now holds exactly these bytes. Boot and console use only.
+bool framWriteChecked(uint32_t addr, const void* src, uint8_t len);
 
 // CRC-16/CCITT (poly 0x1021, init 0xFFFF) - the integrity check every record
 // format in fram_log.cpp appends. Lives here so record writers and readers

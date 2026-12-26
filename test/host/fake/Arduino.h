@@ -41,6 +41,10 @@ public:
     void print(char c) { if (!quiet) putchar(c); }
     int available() { return 0; }
     int read() { return -1; }
+    // the console's paced dumps (fram_log.cpp) ask for room, then send whole lines
+    int availableForWrite() { return 4096; }
+    size_t write(const char* buf, size_t len) { if (!quiet) fwrite(buf, 1, len, stdout); return len; }
+    size_t write(const uint8_t* buf, size_t len) { return write((const char*)buf, len); }
     void begin(unsigned long) {}
     };
 extern HardwareSerial Serial, Serial7;
