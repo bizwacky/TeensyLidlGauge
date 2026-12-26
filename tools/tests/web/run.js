@@ -1048,6 +1048,22 @@ test('a capture slot that could not be read is not a chip that was not read: the
   await rules(s);
 });
 
+test('a log in the older record layout, formatted away by newer firmware: the page says that it is still on the chip, and how to get it', async () => {
+  // The fixture is a chip of layout 4 with 61 records. This firmware formats it at its first power-up.
+  const file = path.join(TMP, 'was4.bin');
+  simRun(['--image', path.join(FIXTURES, 'legacy_image.bin'), '--save', file, '--no-debug', 'clock:10:00:00', 'alarm:10']);
+  const s = await session(new SimGauge({ image: file }), { fake: {} });
+  eq((await pageImage(s, file)).beneath, pythonImage(file).beneath, 'the page and tools/blackbox.py find the same');
+  eq((await pageImage(s, image('twoDrives'))).beneath, null, 'nothing of the kind on another chip');
+  await connect(s);
+  await grab(s);
+  const r = await result(s.page);
+  eq(r.csv, 'verified', 'the new log');
+  has(r.verdict, 'The chip also holds 50 records of a log in record layout 4, from before it was formatted for layout 5', 'the note');
+  has(r.verdict, 'decode --layout 4 --leftovers old.csv', 'and how to get them');
+  await rules(s);
+});
+
 test('a chip the gauge gave up on while it ran (present=0, mounted=1): not a gauge without a chip, and one power cycle from being read', async () => {
   // the real thing: the gauge mounts the chip, drives five seconds, and then nothing on the bus answers any more
   const s = await session(new SimGauge({ image: image('twoDrives'), steps: ['drive:5', 'fail:100000', 'drive:20'] }), { fake: {} });
@@ -1072,6 +1088,17 @@ for (const [when, skip, tell] of [
   ['in the middle of the log', 190, async (s, r, st) => {
     has(r.label, 'DAMAGED', 'label');
     has(r.verdict, 'The gauge\'s memory chip (FRAM) stopped answering during the grab', 'verdict');
+    lacks(r.verdict, 'press Grab again', 'not the advice for a bad cable: the button is off, and no try can work');
+    // the same capture opened later, and a terminal's log of the same thing: no "#HOST" line there says how it ended
+    const again = await openFile(s, 'again.txt', (await saved(s, '.txt')).bytes);
+    has(again.verdict, 'stopped answering during the grab', 'opened again');
+    lacks(again.verdict, 'grab the log again', 'opened again: not the general advice');
+    const typed = simRun(['--image', image('twoDrives'), '--no-debug', 'failafter:190:100000', 'key:i', 'pump:300'].concat(...Array(4).fill(['key:l', 'pump:3000'])));
+    has(typed.toString('latin1'), 'giving up on the chip', 'the gauge\'s own words are in the log');
+    const log = await openFile(s, 'typed.txt', typed);
+    has(log.label, 'DAMAGED', 'a terminal\'s log: the label');
+    has(log.verdict, 'The gauge\'s memory chip has stopped answering. Switch the gauge off and on', 'a terminal\'s log: what to do');
+    lacks(log.verdict, 'If you can, grab the log again', 'a terminal\'s log: not the general advice');
     has(st.status, 'The gauge\'s memory chip has stopped answering. Switch the gauge off and on, then connect again.', 'status');
   }],
   ['in the chip image', 1500, async (s, r, st) => {
@@ -1212,7 +1239,7 @@ function pythonImage(file) {
     + 'print(json.dumps({"seq": i.next_seq, "idx": i.next_idx, "session": i.ptr_session, "formats": i.format_count, "history": len(i.history), '
     + '"tail": i.tail.seq if i.tail else None, "doubt": i.doubt.seq if i.doubt else None, '
     + '"tailSecs": i.tail.secs if i.tail else None, "doubtSecs": i.doubt.secs if i.doubt else None, '
-    + '"rows": [r.csv() for r in i.history], "older": [r.csv() for r in i.older], "unreadable": len(i.unreadable), "leftovers": len(i.leftovers), '
+    + '"rows": [r.csv() for r in i.history], "older": [r.csv() for r in i.older], "unreadable": len(i.unreadable), "leftovers": len(i.leftovers), "beneath": i.beneath, '
     + '"tailWhy": i.tail_why, "doubtHow": i.doubt_how, "nextRow": (i.tail or i.doubt).csv() if (i.tail or i.doubt) else None}))';
   const done = require('child_process').spawnSync('python3', ['-c', code, file], { cwd: REPO, maxBuffer: 64 << 20 });
   if (done.status !== 0) throw new Failure('python: ' + done.stderr);
@@ -1224,7 +1251,7 @@ const pageImage = (s, file) => s.page.evaluate((b64) => {
   const next = k && (k.tail || k.doubt);
   return k && { seq: k.ptr.seq, idx: k.ptr.idx, session: k.ptr.session, formats: k.formats, history: k.history.length,
     tail: k.tail ? k.tail.seq : null, doubt: k.doubt ? k.doubt.seq : null, tailSecs: k.tail ? k.tail.secs : null, doubtSecs: k.doubt ? k.doubt.secs : null,
-    rows: k.history.map((r) => r.row), older: k.older.map((r) => r.row), unreadable: k.unreadable, leftovers: k.leftovers,
+    rows: k.history.map((r) => r.row), older: k.older.map((r) => r.row), unreadable: k.unreadable, leftovers: k.leftovers, beneath: k.beneath ? [k.beneath.layout, k.beneath.count] : null,
     tailWhy: k.tailWhy, doubtHow: k.doubtHow, nextRow: next ? next.row : null };
 }, fs.readFileSync(file).toString('base64'));
 

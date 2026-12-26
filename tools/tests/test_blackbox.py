@@ -775,6 +775,72 @@ class Decoder(SimCase):
         out, _ = self.tool("decode", self.path("car.bin"), "-o", self.path("l3.csv"))
         self.assertIn("Wrote 127 record(s)", out)
 
+    def test_a_log_that_firmware_of_the_other_layout_has_formatted_away(self):
+        # Flash this firmware onto a gauge whose chip still holds a log in layout 4, and its first power-up formats the
+        # chip. The old records stay on the ring until new ones overwrite them, but the header now says layout 5 - so the
+        # tools read the chip as that, saw an empty log, and said nothing.
+        old = blackbox.Image(read(LEGACY_IMAGE))
+        self.assertEqual((old.lay.version, len(old.records()), old.beneath), (4, 61, None))
+        after = self.path("after.bin")
+        self.assertIn(b"FRAM: formatted", bench.sim("pump:200", image=LEGACY_IMAGE, save=after)[0])
+        img = blackbox.Image(read(after))
+        self.assertEqual((img.lay.version, img.records(), img.leftovers, img.beneath), (5, [], [], (4, 61)))
+        out, _ = self.tool("decode", after, "-o", self.path("new.csv"))
+        self.assertIn("under this log: 61 record(s) of record layout 4, from before the chip was formatted for layout 5 (new "
+                      "records overwrite them; decode --layout 4 --leftovers FILE writes out what is left)", out)
+        lost = self.path("old.csv")
+        out, _ = self.tool("decode", "--layout", "4", "--leftovers", lost, "-o", self.path("none.csv"), after)
+        self.assertIn("note: the chip was last formatted for record layout 5 (44-byte records, 2210 slots). A format does not "
+                      "wipe the ring: below is what is left on it of layout 4", out)
+        self.assertNotIn("does not read", out)
+        self.assertIn("Wrote 61 leftover record(s)", out)
+        self.assertEqual(read(lost).decode(), old.csv())        # the whole old log, as its own firmware prints it
+        # Ten new records are written over the first eleven old ones; the rest is as it was.
+        bench.sim("alarm:10", image=after, save=after)
+        img = blackbox.Image(read(after))
+        self.assertEqual((len(img.records()), img.beneath), (10, (4, 50)))
+        rest = blackbox.Image(read(after), layout=4)
+        self.assertEqual([r.csv() for r in rest.leftovers], [r.csv() for r in old.records()][11:])
+        self.assertEqual(rest.records(), [])
+        # A capture of the chip says so as well, with the command to get them.
+        cap = self.path("cap.txt")
+        with open(cap, "wb") as f:
+            f.write(bench.sim("key:i", "pump:300", "key:l", "pump:3000", "key:r", "pump:20000", image=after)[0])
+        out, _ = self.tool("show", cap)
+        self.assertIn("The chip also holds 50 record(s) of a log in record layout 4, from before it was formatted for layout 5. "
+                      "They last until new records overwrite them. Get them with:", out)
+        self.assertIn("decode --layout 4 --leftovers old4.csv IMAGE.bin", out)
+
+    def test_a_layout_5_chip_formatted_by_layout_4_firmware(self):
+        # The other way round: the chip of a dead gauge, moved to one that runs firmware from before the IMU.
+        chip = self.make("hits.bin", "clock:10:00:00", "imu:0.3,-0.1", "drive:4", "hit:12.3", "drive:8")
+        whole = blackbox.Image(read(chip))
+        self.assertIsNone(whole.beneath)
+        data = bytearray(read(chip))
+        header = struct.pack(blackbox.HEADER_FMT[:-1], blackbox.MAGIC, 4, 40, 3251, 1, b"\0" * 14)
+        pointer = struct.pack(blackbox.PTR_FMT[:-1], 1, 0, 0, b"\0" * 5)
+        data[0:0x240] = bytes(0x240)            # what that firmware's format writes: header, fuel slots, log pointers
+        data[0:32] = header + struct.pack("<H", blackbox.crc16(header))
+        data[0x220:0x230] = pointer + struct.pack("<H", blackbox.crc16(pointer))
+        moved = blackbox.Image(bytes(data))
+        self.assertEqual((moved.lay.version, moved.records(), moved.beneath), (4, [], (5, len(whole.records()))))
+        self.assertEqual(moved.captures, [])
+        back = blackbox.Image(bytes(data), layout=5)
+        self.assertEqual("".join(r.csv() + "\n" for r in back.leftovers), whole.csv().split("\n", 1)[1])
+        self.assertEqual(back.impacts_csv(), whole.impacts_csv())
+        self.assertIn("the ring of layout 4 runs through the impact captures' part of the chip: if 2432 records or more have "
+                      "been logged since that format, captures listed below may hold samples that are not theirs",
+                      "\n".join(back.report()))
+
+    def test_the_other_layout_is_not_seen_where_it_is_not(self):
+        for data in (b"\xFF" * blackbox.CHIP_SIZE, b"\0" * blackbox.CHIP_SIZE, read(self.car()), read(LEGACY_IMAGE)):
+            self.assertIsNone(blackbox.Image(data).beneath)
+        # named, the chip's own layout changes nothing; and a layout this tool does not read is refused
+        car = self.path("car.bin")
+        self.assertEqual(blackbox.Image(read(car), layout=5).report(), blackbox.Image(read(car)).report())
+        _out, err = self.tool("decode", "--layout", "3", car, expect=2)
+        self.assertIn("--layout", err)
+
 
 # --- captures: what a terminal logged -------------------------------------------------------
 

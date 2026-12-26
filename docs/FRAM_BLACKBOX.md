@@ -128,8 +128,10 @@ every 20 ms. The log then ends before the hit, and there is no capture. A
 shorter outage during a capture costs the blocks it falls on, and **nothing
 marks them**: the capture lists as complete, and those rows show whatever
 the slot held before - an older capture's samples, or the -0.02 g of a chip
-never written there. So do not believe a stretch of a waveform (12 rows, or
-a multiple of 12) that does not join up with the rows on either side.
+never written there. (Only an outage that catches the very last header
+shows: the capture then lists as cut short.) So do not believe a stretch of
+a waveform (12 rows, or a multiple of 12) that does not join up with the
+rows on either side.
 Whether the bus on this board ever drops out, in a crash or otherwise, is
 not known.
 
@@ -189,10 +191,11 @@ and on reads both again. If the gauge has found no record and could not
 read a slot, a LEVEL SET done in that power-up holds until power-off and is
 **not saved**: the record number it would have to outrank is not known. Do
 it again after the next power-up. These two slots are the last thing a
-power-up reads, so they are asked a second time only while that cannot
-complete the eight failures in a row that would cost the gauge its chip: a
-bus that is dead for some 20 ms at that moment costs one power-up its level
-calibration, not its black box.
+power-up reads, and what fails there does not count towards the eight
+failures in a row that cost the gauge its chip. In the simulator a bus that
+goes dead there for up to 20 ms costs nothing. For longer, it can leave
+that power-up with the older of the two calibrations, or with none, and the
+gauge says so - but not without its black box.
 
 None of this has been seen on a gauge. It comes from failing every
 transfer of a power-up in turn, in the simulator.
@@ -263,7 +266,7 @@ log pointer.
 | gLon50 | 1 | **average** longitudinal g since the previous record × 50 (0.02 g steps, ±2.5 g), + = speeding up. −128 = no IMU data |
 | gLat50 | 1 | average lateral g × 50, + = turning left. −128 = no IMU data |
 | gPeak | 1 | hardest hit since the previous record (total acceleration), square-root companded: g = 320 × (byte / 255)². Steps of 0.14 g at 1 g, 0.4 g at 10 g, 1.4 g at 100 g |
-| impactId | 1 | low byte of the latest impact capture's number, 0 = none since power-up |
+| impactId | 1 | low byte of the latest impact capture's number, 0 = none since power-up, or none that is still stored |
 | crc | 2 | CRC-16/CCITT |
 
 Why averages for lon and lat: next to the oil pressure byte they are the
@@ -295,8 +298,13 @@ erased with the format and re-seeds from the sender. **And take the log off
 it first** if it holds anything worth keeping (see "Getting the log out";
 with firmware too old for the framed dumps, both tools still read what its
 `l` prints): the format restarts the log, and what stays on the ring is in
-the old 40-byte layout, which neither the new firmware's `l` nor
-`blackbox.py decode` picks out of a chip formatted for the new one.
+the old 40-byte layout, which the new firmware's `l` cannot show. If it has
+happened already: the old records last until new ones overwrite them, so
+grab at once and keep the gauge switched off otherwise. The chip image has
+them, and both tools say so when they find any; `blackbox.py decode --layout
+4 --leftovers old.csv` on the `.bin` writes them out. The format itself
+costs 32 records of an old ring that was full, and each new record about
+one more.
 
 ## When the black box records
 
@@ -531,8 +539,8 @@ side of a damaged one, and records the gauge wrote between the two dumps
 (see `decode` below: same rules, same words). They are shown in the log,
 marked "from the chip image", and the `.csv` holds them - it is the file
 `blackbox.py parse` makes from the same capture. Left to `blackbox.py
-decode` on a computer: records from before a format, and a chip whose
-header or pointers are damaged.
+decode` on a computer: records from before a format (it says so if they are
+of another record layout), and a chip whose header or pointers are damaged.
 
 Where it runs:
 
@@ -560,6 +568,7 @@ offline use; "Add to Home screen" puts it one tap away).
 python3 tools/blackbox.py grab            # find the gauge, take CSV + image, check, save, summarise
 python3 tools/blackbox.py show FILE       # summarise a .csv, .txt capture or .bin image
 python3 tools/blackbox.py decode IMG.bin  # chip image -> CSV, including what the gauge's own dump cannot reach
+                                          # (--leftovers FILE: also the logs from before a format)
 python3 tools/blackbox.py parse CAP.txt   # a terminal's session log -> .csv and .bin
 python3 tools/blackbox.py ports           # list the USB serial ports and say which is a Teensy
 python3 tools/blackbox.py serve           # serve the web page on http://localhost:8000 (--port N for another)
@@ -714,7 +723,9 @@ recoverable:
 * a chip whose header or pointers are damaged, or that was last formatted
   by firmware with another record layout: the records that are still
   there are read all the same, and the report says that the gauge itself
-  would show none of them.
+  would show none of them. Where both layouts are ones this tool reads (4
+  and 5), it goes by the header, and says when a log in the other one lies
+  under it; `--layout N` reads that one instead.
 
 One case it cannot always settle. Every log starts again at slot 0 with
 record #1, so after a format the slot the next record goes to already holds
@@ -780,15 +791,15 @@ Two things never to do:
     layout, mounts the chip as it finds it and erases nothing. Then
     `blackbox.py grab`, and `blackbox.py decode --leftovers old.csv` on the
     `.bin` gets back what has not been overwritten.
-  * **Layout 4** (firmware from before the IMU: 28 columns). **Do not flash
-    this firmware.** It formats a layout-4 chip at its first power-up, and
-    the old 40-byte records are then out of reach of both tools (see
-    "Memory map"). Get the chip image some other way first: straight off
-    the chip ("If the gauge will not run"), or with a layout-4 build of
-    this console if you have one (the black-box work was first written
-    against layout 4: the commits before "Merge main (IMU, record layout
-    5)" on its branch have the `r` dump). `blackbox.py decode --leftovers`
-    reads a layout-4 image.
+  * **Layout 4** (firmware from before the IMU: 28 columns). The same, with
+    one step more: this firmware formats a layout-4 chip at its first
+    power-up. So flash it, `blackbox.py grab` at once, and use
+    `blackbox.py decode --layout 4 --leftovers old.csv` on the `.bin`.
+    That costs 32 records of a ring that was full,
+    and about one more for every second the gauge records before the grab
+    (new records go over the start of the ring, which on a ring that had
+    gone round is not its oldest part). If not one record may be lost, take
+    the image straight off the chip instead ("If the gauge will not run").
 
 ### After a crash or a failure
 
@@ -796,7 +807,8 @@ Two things never to do:
    above). Above all, do not run the engine again first.
 2. **Do not reflash first.** Firmware with a different record layout
    reformats the chip at boot. The old records are still on the chip (the
-   ring is not wiped) but that firmware's `l` no longer shows them.
+   ring is not wiped) but that firmware's `l` no longer shows them. (If it
+   has happened: grab at once. "Memory map" says how to get them.)
 3. Leave the gauge in the car's harness if you can. Plug the cable in and
    open the page or the tool **first**, then power the gauge and **grab
    straight away** - the image as well as the CSV. Web page or
@@ -836,11 +848,13 @@ two-byte address and plain sequential reads. Save the 131072 bytes, lower
 half first, and give the file to `blackbox.py decode`. Moving the chip to a
 working gauge and pressing `r` works as well, with two cautions. That gauge
 must run firmware with the same record layout (`layout=5` in its `i`
-line): any other **formats the chip the moment it boots**, and the records -
-still on the ring - are then out of reach of both tools (see "Memory
-map"), with the fuel record and the numbering gone as well. And it will
-mount the chip and record onto it like any gauge (on a bench: DIALFAIL
-after 2 s, then a record a second for five minutes), so dump it at once.
+line): any other **formats the chip the moment it boots**. The fuel record
+and the numbering are gone then; the records stay on the ring until new
+ones overwrite them, and `blackbox.py decode --leftovers FILE` still reads
+them out of the chip image (with `--layout 5` as well, if that gauge is one
+of layout 4). And it will mount the chip and record onto it like any gauge
+(on a bench: DIALFAIL after 2 s, then a record a second for five minutes),
+so dump it at once.
 
 ## The serial console
 
@@ -852,10 +866,10 @@ One-character commands.
 | `l` | the log as **CSV**, oldest record first |
 | `r` | the **whole chip, raw**, as hex lines |
 | `f` | the 16 fuel slots (the persistence machinery, visible) |
-| `e` | the impact captures, one summary each (see "Impact captures"). A slot that cannot be read is named, and the list then ends in `impacts: READ ERROR`: send it again |
+| `e` | the impact captures, one summary each (see "Impact captures"). A slot that cannot be read is named, and the list then ends in `impacts: READ ERROR` and what to do |
 | `E` | their waveforms as CSV: plain text for a terminal's log file, with no frame and no checksum. A read that fails in all its tries ends it with `impacts: dump ABORTED (read error)` |
 | any key during a dump | abort it (`q` by convention; `q` with nothing running does nothing) |
-| `C`, then `Y` within 5 s | clear the impact captures, and nothing else. `impacts: CLEAR FAILED` if a slot did not read back blank: what was not erased is still there (`e` lists it), send them again |
+| `C`, then `Y` within 5 s | clear the impact captures, and nothing else. `impacts: CLEAR FAILED` if a slot did not read back blank: what was not erased is still there (`e` lists it). The line says whether to send them again, or to switch the gauge off and on first |
 | `X`, then `Y` within 5 s | **format**: erases the fuel record, the IMU level calibration and the impact captures, and restarts the log numbering (the old records stay on the ring until new ones overwrite them). Every write of it is read back: `FRAM: format complete` means the chip holds it, `FRAM: FORMAT FAILED` that it does not - the gauge then leaves the chip alone until the next power-up, which does the format again by itself (if the old log is still there instead, the first write never took: send the format again). Any other byte in between - a key, or noise - calls it off; CR and LF do not (`X`, Enter, `Y` formats). For bench use; a layout-version bump formats automatically |
 | anything else | help |
 
@@ -900,7 +914,7 @@ as it stands.
 | `roof_sw` | roof switches as a number: 1 = SW1, 2 = SW2, 4 = SW3 ... 32 = SW6, added up |
 | `g_lon`, `g_lat` | **average** g since the previous record, fore-aft (+ = speeding up) and sideways (+ = turning left), in steps of 0.02 g; empty = the IMU sent nothing |
 | `g_peak` | the hardest hit since the previous record, total g, one decimal (coarse by design: steps of 0.4 g at 10 g, 1.4 g at 100 g); empty = the IMU sent nothing |
-| `impact` | number of the latest impact capture when the record was written (its low byte: 1-255, then round again); empty = none since power-up (or, rarely, none being stored: see "The non-blocking write path") |
+| `impact` | number of the latest impact capture when the record was written (its low byte: 1-255, then round again); empty = none since power-up, or erased since with `C` or `X` (or, rarely, not being stored: see "The non-blocking write path") |
 | `alarm_hex` | the 40-bit alarm mask, `0x` and ten hex digits; bit n = `AlarmId` n in `vehicle_data.h`, counted from 0 - the catalogue's row n+1 (bit 0 = row 1, OIL LOW red) |
 | `alarms` | the same as names joined by `+`. Several names occur twice in the catalogue, once red and once yellow (OIL LOW, CLT HOT ...) - the mask tells them apart. The PDM rows have no fixed text, so they print as their class - `(ENGINE)`, `(FAN)`, `(VISION)`, `(BODY)`, `(PDM)HOT`, `(PDM)CAN`; `pdm_event` says which load it was |
 

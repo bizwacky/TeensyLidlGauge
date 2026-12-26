@@ -744,9 +744,10 @@ class Record:
 
 
 class Image:
-    """A chip image taken apart the way the firmware would, and then further."""
+    """A chip image taken apart the way the firmware would, and then further. layout: read
+    the records of that layout, whatever the chip was last formatted for."""
 
-    def __init__(self, data):
+    def __init__(self, data, layout=None):
         if len(data) != CHIP_SIZE:
             raise Problem("a chip image is %d bytes; this file has %d" % (CHIP_SIZE, len(data)))
         self.data = data
@@ -762,24 +763,43 @@ class Image:
         # which more slots of the ring pass their own check. With a header that
         # belongs to another layout, the pointers and the new records mean nothing
         # here; but a format does not wipe the ring, so records of a layout this tool
-        # reads that have not been written over yet are still there.
-        self.lay = next((lay for lay in LAYOUTS if self.header_ok
-                         and lay.geometry == (version, rec_size, capacity)), None)
-        self.other_layout = self.header_ok and self.lay is None
+        # reads that have not been written over yet are still there. The same goes for
+        # a chip formatted for one of the two layouts this tool reads, over a log of the
+        # other - if asked for by its number.
+        named = next((lay for lay in LAYOUTS if self.header_ok
+                      and lay.geometry == (version, rec_size, capacity)), None)
+        self.lay = named if layout is None else next(lay for lay in LAYOUTS if lay.version == layout)
+        self.other_layout = self.header_ok and (self.lay is None or self.lay is not named)
         if self.lay is None:
             self.lay = max(LAYOUTS, key=lambda lay: sum(1 for r in self._ring(lay) if r is not None))
         lay = self.lay
         if self.other_layout:
             self.notes.append("the chip was last formatted for record layout %d (%d-byte records, %d "
-                              "slots), which this tool does not read. A format does not wipe the "
+                              "slots)%s. A format does not wipe the "
                               "ring: below is what is left on it of layout %d"
-                              % (version, rec_size, capacity, lay.version))
+                              % (version, rec_size, capacity,
+                                 "" if named else ", which this tool does not read", lay.version))
+            if named and named.version < 5 <= lay.version:
+                self.notes.append("the ring of layout %d runs through the impact captures' part of the chip: "
+                                  "if %d records or more have been logged since that format, captures listed "
+                                  "below may hold samples that are not theirs"
+                                  % (named.version, (ADDR_EVENTS - ADDR_LOG) // named.rec_size))
         elif not self.header_ok:
             self.notes.append("the chip's header is unreadable - reading the records as layout %d anyway"
                               % lay.version)
 
         # Every slot of the ring whose own CRC passes.
         self.slots = self._ring(lay)
+
+        # The other way round: records of the other layout, from before the chip was
+        # formatted for this one. (Three at the least: in thousands of slots one can pass
+        # a 16-bit check by chance.)
+        self.beneath = None
+        for other in LAYOUTS:
+            if other is not lay and not self.other_layout:
+                count = sum(1 for r in self._ring(other) if r is not None)
+                if count >= 3:
+                    self.beneath = (other.version, count)
 
         # The head pointer: two slots, the newest valid one wins (as framLogInit()).
         self.pointers = []
@@ -1050,6 +1070,10 @@ class Image:
                        "decode --leftovers FILE writes them out)"
                        % (what, len(self.leftovers), len(self.leftover_runs), spans,
                           " ..." if len(self.leftover_runs) > 6 else ""))
+        if self.beneath is not None:
+            out.append("under this log: %d record(s) of record layout %d, from before the chip was formatted for "
+                       "layout %d (new records overwrite them; decode --layout %d --leftovers FILE writes out what "
+                       "is left)" % (self.beneath[1], self.beneath[0], self.lay.version, self.beneath[0]))
         if self.fuel is not None:
             out.append("fuel record: %.3f gal remaining, %.3f gal burned in all (save #%d)"
                        % (self.fuel[1], self.fuel[2], self.fuel[0]))
@@ -2434,6 +2458,12 @@ def fullest(csv_blk, image, image_path="IMAGE.bin", image_first=False):
                        "from before a format, as a rule). Get them with:  "
                        "%s decode --leftovers old.csv %s" % (
                            len(img.leftovers), me(), shlex.quote(image_path)))
+    if img.beneath is not None:
+        remarks.append("The chip also holds %d record(s) of a log in record layout %d, from before it was formatted "
+                       "for layout %d. They last until new records overwrite them. Get them with:  "
+                       "%s decode --layout %d --leftovers old%d.csv %s" % (
+                           img.beneath[1], img.beneath[0], img.lay.version, me(), img.beneath[0], img.beneath[0],
+                           shlex.quote(image_path)))
     return text, img, remarks
 
 
@@ -2827,7 +2857,7 @@ def cmd_show(args):
 
 
 def cmd_decode(args):
-    img = Image(read_file(args.image))
+    img = Image(read_file(args.image), args.layout)
     out = args.out or os.path.splitext(args.image)[0] + ".csv"
     text = img.csv(strict=args.strict).encode("ascii")
     # (each run after an empty line: the numbers of one old log can run on into the next)
@@ -3015,6 +3045,10 @@ def main(argv=None):
     p.add_argument("-o", "--out", help="CSV to write (default: next to the image)")
     p.add_argument("--strict", action="store_true", help="only what the gauge's own dump shows")
     p.add_argument("--leftovers", metavar="FILE", help="also write pre-format leftovers to FILE")
+    p.add_argument("--layout", type=int, choices=sorted(lay.version for lay in LAYOUTS), metavar="N",
+                   help="read the records of layout N (%s), whatever the chip was last formatted for: with "
+                        "--leftovers, a log that firmware of the other layout has formatted away"
+                        % " or ".join(str(v) for v in sorted(lay.version for lay in LAYOUTS)))
     p.add_argument("--impacts", metavar="FILE",
                    help="where the impact captures' waveforms go (default: the CSV's name with -impacts)")
     p.set_defaults(fn=cmd_decode)

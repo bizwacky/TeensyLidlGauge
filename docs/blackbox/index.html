@@ -1835,8 +1835,17 @@ function readImage(bytes) {
     }
   }
   if (kind) withRow(cand);
+
+  // Records of the other layout, from before the chip was formatted for this one: no part of this log, and still on
+  // the ring. (Three at the least: in thousands of slots one can pass a 16-bit check by chance.)
+  let beneath = null;
+  for (const o of CHIP_LAYOUTS) {
+    let n = 0;
+    if (o !== L) for (let idx = 0; idx < o.capacity; idx++) if (sound(C.log + idx * o.recSize, o.recSize)) n++;
+    if (n >= 3) beneath = { layout: o.layout, count: n };
+  }
   return {
-    ptr, formats, history, older, layout: L.layout, header: L.header,
+    ptr, formats, history, older, beneath, layout: L.layout, header: L.header,
     unreadable: lost.filter((idx) => !(kind && idx === ptr.idx)).length,    // on a full ring that slot held the oldest record
     leftovers: strays.length - (kind ? 1 : 0),
     tail: kind === 'tail' ? cand : null, doubt: kind === 'doubt' ? cand : null, tailWhy, doubtHow
@@ -1989,7 +1998,6 @@ function buildModel(bytes, meta) {
   let k = -1;
   for (let i = 0; i < p.infos.length; i++) if (p.infoAt[i] < anchor) k = i;
   m.info = k >= 0 ? p.infos[k] : p.infos.length ? p.infos[0] : null;
-  m.infoOrder = k >= 0 ? p.infoAt[k] : p.infos.length ? p.infoAt[0] : 0;
   m.infoBefore = k >= 0;          // only a status line from before the dump can say "the gauge holds more than this"
   m.layout = m.info && /^\d+$/.test(m.info.layout || '') ? +m.info.layout : null;
   m.log = m.csv && m.csv.header ? readLog(m.csv, m.layout) : null;
@@ -2231,8 +2239,8 @@ function judge(m) {
       v.level = 'warn';
       v.label = 'EMPTY LOG';
       v.lines.push('The gauge says its log is empty: nothing has been recorded.');
-    } else if (chipTold(p, m)) {
-      const trouble = CHIP_TROUBLE[chipTold(p, m)];
+    } else if (chipTold(p)) {
+      const trouble = CHIP_TROUBLE[chipTold(p)];
       v.label = trouble.label;
       v.lines.push('The gauge answers, but ' + trouble.verdict);
     } else {
@@ -2251,7 +2259,11 @@ function judge(m) {
     v.label = 'DAMAGED - DO NOT RELY ON IT';
     v.lines.push('This copy of the log did NOT pass its check: ' + csvProblems(c).join('; ') + '.');
     if (n) v.lines.push('The ' + plural(n, 'record') + ' below are what arrived. The log is sent oldest first, so if it was cut short it is the newest records - the last moments - that are missing.');
-    v.lines.push(live ? 'Check the cable and press Grab again.' : 'If you can, grab the log again.');
+    // What to do about it - unless the gauge has no chip to read it from: no other try can bring it before the next
+    // power-up. (After a grab that lost the chip on the way the line above has said so.)
+    const told = chipTold(p);
+    if (told) { if (m.result !== CHIP_TROUBLE.gone.result) v.lines.push(sentence(CHIP_TROUBLE[told].say)); }
+    else v.lines.push(live ? 'Check the cable and press Grab again.' : 'If you can, grab the log again.');
     if (m.chip) v.lines.push('The chip image did arrive intact, and the whole log is in it: save the capture (.txt) and run tools/blackbox.py show on it on a computer.');
   } else {
     if (m.bare && /-INCOMPLETE\.csv$/i.test(m.fileName || '')) v.checks.push([false, 'the name of this file says it was saved from a copy of the log that was damaged or cut short']);
@@ -2372,6 +2384,11 @@ function judge(m) {
       + ' in between. ' + (k === 1 ? 'It is' : 'They are') + ' read from the image and shown below. A gauge that is powered with an alarm showing keeps recording.');
   }
 
+  if (chip && chip.beneath) {
+    v.notes.push('The chip also holds ' + plural(chip.beneath.count, 'record') + ' of a log in record layout ' + chip.beneath.layout + ', from before it was formatted for layout ' + chip.layout
+      + ' (firmware does that when it meets a chip of another layout). They last until new records overwrite them. To read them, save the .bin and run tools/blackbox.py decode --layout '
+      + chip.beneath.layout + ' --leftovers old.csv on it on a computer.');
+  }
   if (m.info && /^\d+$/.test(m.info.capacity || '') && +m.info.records >= +m.info.capacity) {
     v.notes.push('The gauge\'s memory is full (' + plural(+m.info.capacity, 'record') + '): it holds the newest ones only, older ones have been overwritten.');
   }
@@ -2404,10 +2421,11 @@ function chipState(info) {
 
 // The same by everything a capture says. A terminal log has the gauge's own words for it ("FRAM: not available -
 // <why>"), and they count where no status line stands after them: a later one is the newer word on the chip. A status
-// line from before the gauge was last switched on says nothing of the chip as it is now.
-function chipTold(p, m) {
-  const f = p.flags, at = m.infoOrder || 0;
-  const info = m.info && at > f.bootAt ? m.info : null;
+// line from before the gauge was last switched on says nothing of the chip as it is now. (The last status line of the
+// capture, that is - m.info is the one that goes with the dump on screen, and that one stands above the dump.)
+function chipTold(p) {
+  const f = p.flags, last = p.infos.length - 1, at = last >= 0 ? p.infoAt[last] : 0;
+  const info = at > f.bootAt ? p.infos[last] : null;
   if (f.trouble && f.trouble.at >= at) return f.trouble.why;
   if (chipState(info)) return chipState(info);
   // "FRAM: not available" and no more: no chip - unless a status line had it in use before (firmware up to a93112b
@@ -3278,7 +3296,7 @@ async function openFile(file) {
   }
   const m = buildModel(bytes, { source: 'file', fileName: file.name, fileDate: new Date(file.lastModified || Date.now()) });
   const p = m.parser;
-  if (!p.csv.length && !p.raw.length && !p.infos.length && !p.flags.emptyLog && !chipTold(p, m)) {
+  if (!p.csv.length && !p.raw.length && !p.infos.length && !p.flags.emptyLog && !chipTold(p)) {
     fileNote(file.name + ' does not look like a black-box capture or CSV: no log was found in it.');
     return;
   }
@@ -4319,6 +4337,8 @@ function drawTech(m) {
       ['impact captures', k.layout < 5 ? 'none: this chip is of the layout before them' : m.impacts.length ? plural(m.impacts.length, 'capture') + ' in ' + IMPACTS.slots + ' slots: '
         + m.impacts.map((c) => '#' + c.id + ' in slot ' + c.slot).join(', ') : 'none stored'],
       ['not part of this log', k.leftovers ? plural(k.leftovers, 'record') + ' (left over from before a format, as a rule): tools/blackbox.py decode --leftovers reads them' : 'nothing'],
+      ['under this log', k.beneath ? plural(k.beneath.count, 'record') + ' of a log in record layout ' + k.beneath.layout + ', from before the chip was formatted for layout ' + k.layout
+        + ': tools/blackbox.py decode --layout ' + k.beneath.layout + ' --leftovers reads them' : 'nothing'],
       ['same log as the log dump', m.beyond.same === null ? 'not compared' : m.beyond.same ? 'yes: every record both hold is the same, character for character' : 'NO: ' + m.beyond.apart]
     ]));
   }
