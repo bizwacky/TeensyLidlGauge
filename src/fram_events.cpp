@@ -363,7 +363,9 @@ bool framEventsFormat()
         ok = ok && framWriteChecked(headerAddr(i, 1), zeros, sizeof(zeros));
         // A slot that was not blanked is not forgotten: 'e', 'E' and the
         // choice of the next slot to write go on telling the truth about it.
-        if (ok) s_slot[i] = {};
+        if (!ok) continue;
+        if (s_slot[i].valid && s_slot[i].id == s_doneId) s_erasedId = s_doneId; // (also if the clear fails further on)
+        s_slot[i] = {};
         }
     s_recOpen = false;
     motionEventStoreBusy(false);

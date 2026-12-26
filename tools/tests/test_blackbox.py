@@ -2882,10 +2882,22 @@ class PowerUp(SimCase):
             self.assertEqual(set(self.impact_column(said)), {""}, fail)
             said = bench.sim(*(hit + fmt + ["drive:6"] + hit + log), image=chip, boot_fail=fail)[0]
             self.assertEqual(set(self.impact_column(said)), {"", number}, fail)
-        # a clear that fails erases the first slot and not the rest: what is left is still named
+        # A clear that fails at the first slot has erased nothing: capture 2 is still named.
         said = bench.sim(*(hit + ["key:C", "pump:300", "failwrites:3", "key:Y", "pump:500", "drive:6"] + log), image=chip)[0]
         self.assertIn(b"impacts: CLEAR FAILED", said)
         self.assertEqual(self.impact_column(said)[-1], "2")
+        # One that fails further on may have erased it. All eight slots are used, the two hardest hits in the first two,
+        # so capture 9 takes the third - and the clear (two header copies a slot) fails at the fourth.
+        steps = ["imu:0.3,-0.1", "drive:4"]
+        for g in (30, 25, 9, 10, 11, 12, 13, 14):
+            steps += ["hit:%d" % g, "drive:8"]
+        full = self.make("full.bin", *steps)
+        said = bench.sim(*(hit + ["key:C", "pump:300", "failwrites:3:6", "key:Y", "pump:500", "key:e", "pump:300", "drive:6"] + log),
+                         image=full)[0]
+        self.assertIn(b"IMPACT #9: recording to slot 2", said)
+        self.assertIn(b"impacts: CLEAR FAILED", said)
+        self.assertIn(b"impacts: 5 of 8 slots used", said)
+        self.assertEqual(self.impact_column(said)[-1], "")
 
     def test_a_level_calibration_that_cannot_be_read_is_not_written_over(self):
         def numbers(image):     # the record numbers in the two calibration slots (FRAM_ADDR_IMUCAL in config.h)
