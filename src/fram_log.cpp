@@ -383,17 +383,18 @@ bool framImuCalLoad(float up[3])
     // by then the bus has had a moment, and "could not be read" must not be
     // taken for "holds nothing" (see framImuCalSave). What the first look
     // found stands - a second look can add a newer record, never take one
-    // away. And it is taken only where its tries cannot be the failures that
-    // make the gauge give the chip up (framErrorsToSpare): these are the
-    // last reads of a power-up, nothing else touches the bus for a while
-    // after them, and a bus that is dead for a moment longer costs this
-    // power-up its level calibration instead of its black box.
+    // away. A look is six tries at most, short of the eight failures in a
+    // row that make the gauge give the chip up (config.h asserts it), and
+    // none of them count beyond it (framForgetErrors): these are the last
+    // reads of a power-up, and a bus that is dead for a moment longer costs
+    // this power-up its level calibration, never its black box.
     bool unread[2] = { true, true };
     for (uint8_t pass = 0; pass < 2; pass++)
+        {
+        framForgetErrors();
         for (uint8_t slot = 0; slot < 2; slot++)
             {
             if (!unread[slot]) continue;
-            if (pass && framErrorsToSpare() <= FRAM_READ_TRIES) continue;
             ImuCalRecord rec;
             const FramRead got = framReadRecord(FRAM_ADDR_IMUCAL + slot * sizeof(ImuCalRecord), &rec, sizeof(rec));
             if (got == FRAM_READ_FAILED) continue;
@@ -405,6 +406,8 @@ bool framImuCalLoad(float up[3])
             if (!isfinite(len2) || len2 < 0.9f || len2 > 1.1f) continue;
             if (!found || rec.seq > best.seq) { best = rec; found = true; }
             }
+        }
+    framForgetErrors();
     const bool gap = unread[0] || unread[1];
     s_imuCalSeqUnknown = gap && !found;
     if (!found)
@@ -580,10 +583,11 @@ static void blackBoxTick()
     rec.gLon50   = g.valid ? (int8_t)lroundf(constrain(g.lonMeanG * 50.0f, -127.0f, 127.0f)) : LOG_G_NONE;
     rec.gLat50   = g.valid ? (int8_t)lroundf(constrain(g.latMeanG * 50.0f, -127.0f, 127.0f)) : LOG_G_NONE;
     rec.gPeak    = g.valid ? imuCompandU(g.peakG, LOG_PEAK_FULL_SCALE_G) : 0;
-    // (an impact that is not being stored - the capture store is off for
-    // this power-up - has no capture to its number, and the number may be
-    // one a capture on the chip already bears)
-    rec.impactId = framEventsStoring() ? (uint8_t)g_data.imu.event.id : 0;
+    // (0 for an impact with no capture to its number: one that is not being
+    // stored because the store is off for this power-up, or whose capture a
+    // clear or a format has erased since. The number may be one that another
+    // capture bears already, or will)
+    rec.impactId = framEventsHolds(g_data.imu.event.id) ? (uint8_t)g_data.imu.event.id : 0;
     rec.crc = framCrc16(&rec, sizeof(rec) - 2);
 
     if (!framWriteAsync(logSlotAddr(s_logIdx), &rec, sizeof(rec)))

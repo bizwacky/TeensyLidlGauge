@@ -61,7 +61,7 @@ bool    framWriteSync(uint32_t addr, const void* src, uint8_t len)
 // try is all it takes here. (What they do when the bus fails is tested
 // against the real driver, in tools/tests.)
 bool framReadSure(uint32_t addr, void* dst, size_t len) { return framRead(addr, dst, len); }
-uint8_t framErrorsToSpare() { return g_data.fram.present ? FRAM_MAX_CONSEC_ERRS : 0; }
+void framForgetErrors() {}
 
 FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len)
     {

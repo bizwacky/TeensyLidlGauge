@@ -142,6 +142,7 @@ static uint8_t     s_recRev;
 static bool        s_recLost;      // a block left the RAM ring before it was written
 static EventHeader s_recHdr;       // the fields fixed at the trigger
 static uint32_t    s_doneId;       // id of the last capture finished
+static uint32_t    s_erasedId;     // ...and of the last one finished when the slots were last blanked
 
 static const uint8_t QUEUE_RESERVE       = 4;  // free queue entries left for fuel + black box
 static const uint8_t BLOCKS_PER_TICK     = 3;  // catching up on the lead-in: 20 blocks in 7 ticks
@@ -310,9 +311,6 @@ void framEventsMount()
     for (uint8_t i = 0; i < FRAM_EVENT_SLOTS; i++)
         again[i] = !loadSlot(i);
     int8_t unread = -1;
-    // (Not held back by framErrorsToSpare(), as the level calibration's
-    // second look is: the fuel record is read straight after this, so a bus
-    // that is still dead would be counted out there in any case.)
     for (uint8_t i = 0; i < FRAM_EVENT_SLOTS; i++)
         if (again[i] && !loadSlot(i)) unread = (int8_t)i;
     if (!g_data.fram.present)
@@ -382,12 +380,13 @@ bool framEventsFormat()
         MotionEventView v;
         if (motionEventView(v)) s_doneId = v.id;
         }
+    if (ok) s_erasedId = s_doneId;
     return ok;
     }
 
-bool framEventsStoring()
+bool framEventsHolds(uint32_t id)
     {
-    return s_mounted;
+    return s_mounted && id != 0 && id != s_erasedId;
     }
 
 void framEventsStandDown()
@@ -500,8 +499,10 @@ static void listCaptures()
         shown++;
         }
     if (unreadSlots)
-        Serial.printf("impacts: READ ERROR - %u of %u slots could not be read, so this list is not complete. Send 'e' again\n",
-                      unreadSlots, FRAM_EVENT_SLOTS);
+        Serial.printf("impacts: READ ERROR - %u of %u slots could not be read, so this list is not complete. %s\n",
+                      unreadSlots, FRAM_EVENT_SLOTS,
+                      g_data.fram.present ? "Send 'e' again"
+                                          : "Switch the gauge off and on, then send 'e' again"); // (given up on: no key can read it now)
     else if (!shown)
         Serial.println("impacts: none stored");
     else
@@ -681,9 +682,12 @@ bool framEventsConfirmClear()
         {
         if (framEventsFormat())
             Serial.println("impacts: all captures cleared");
-        else
+        else if (g_data.fram.present)
             Serial.println("impacts: CLEAR FAILED - a write did not read back: captures may still be on the chip "
                            "('e' lists what is there). Send C then Y again");
+        else // the usual way for a clear to fail: the bus is dead, and the chip has just been given up on
+            Serial.println("impacts: CLEAR FAILED - the chip has stopped answering: captures may still be on it. "
+                           "Switch the gauge off and on, look with 'e', then send C then Y again");
         }
     return true;
     }

@@ -33,10 +33,11 @@ void framEventsMount();
 // True only if every slot was read back blank.
 bool framEventsFormat();
 
-// True while impacts are stored on the chip. False without a usable chip,
-// and for the power-up in which a slot could not be read (framEventsMount):
-// an impact then has no capture to its number.
-bool framEventsStoring();
+// Has this power-up's impact of that number a capture on the chip (or one
+// being written)? Not without a usable chip, not in a power-up in which a
+// slot could not be read (framEventsMount), and not once a clear or a format
+// has erased it.
+bool framEventsHolds(uint32_t id);
 
 // The chip is not to be used any more until the next power-up (a format that
 // did not complete): no capture is stored, listed or dumped from here on.

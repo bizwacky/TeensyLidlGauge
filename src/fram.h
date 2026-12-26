@@ -84,13 +84,12 @@ bool framReadSure(uint32_t addr, void* dst, size_t len);
 enum FramRead : uint8_t { FRAM_READ_GOOD, FRAM_READ_DAMAGED, FRAM_READ_FAILED };
 FramRead framReadRecord(uint32_t addr, void* dst, uint8_t len);
 
-// How many more transfers may fail in a row before the chip is given up on
-// (FRAM_MAX_CONSEC_ERRS). For a caller that would like a second look at
-// something it could not read, where nothing else is about to use the bus:
-// worth taking only if that look cannot be the one that ends it. A record
-// lost to one power-up is cheap beside a gauge that runs the rest of it
-// without its chip.
-uint8_t framErrorsToSpare();
+// Begin the count of failures in a row (FRAM_MAX_CONSEC_ERRS) afresh. For
+// the few reads at the end of a power-up that the gauge can do without: a
+// bus that is dead for a moment there must not cost it the chip - neither at
+// once, nor by leaving the count so high that the next two failures do,
+// hours later.
+void framForgetErrors();
 
 // True when no transfer is running and the queue is empty.
 bool framIdle();
