@@ -195,7 +195,9 @@ power-up reads, and what fails there does not count towards the eight
 failures in a row that cost the gauge its chip. In the simulator a bus that
 goes dead there for up to 20 ms costs nothing. For longer, it can leave
 that power-up with the older of the two calibrations, or with none, and the
-gauge says so - but not without its black box.
+gauge says so. It costs the black box only if it lasts for the seconds that
+do so at any other time (see "A chip that stops answering while the gauge
+runs" above).
 
 None of this has been seen on a gauge. It comes from failing every
 transfer of a power-up in turn, in the simulator.
@@ -299,12 +301,12 @@ it first** if it holds anything worth keeping (see "Getting the log out";
 with firmware too old for the framed dumps, both tools still read what its
 `l` prints): the format restarts the log, and what stays on the ring is in
 the old 40-byte layout, which the new firmware's `l` cannot show. If it has
-happened already: the old records last until new ones overwrite them, so
-grab at once and keep the gauge switched off otherwise. The chip image has
-them, and both tools say so when they find any; `blackbox.py decode --layout
-4 --leftovers old.csv` on the `.bin` writes them out. The format itself
-costs 32 records of an old ring that was full, and each new record about
-one more.
+happened already: the old records last until new ones overwrite them (and,
+in the top quarter of the old ring, impact captures), so grab at once and
+keep the gauge switched off otherwise. The chip image has them, and both
+tools say so when they find any; `blackbox.py decode --layout 4 --leftovers
+old.csv` on the `.bin` writes them out. The format itself costs 32 records
+of an old ring that was full, and each new record about one more.
 
 ## When the black box records
 
@@ -724,8 +726,9 @@ recoverable:
   by firmware with another record layout: the records that are still
   there are read all the same, and the report says that the gauge itself
   would show none of them. Where both layouts are ones this tool reads (4
-  and 5), it goes by the header, and says when a log in the other one lies
-  under it; `--layout N` reads that one instead.
+  and 5), it goes by the header - by the log pointer, if the header does
+  not read - and says when a log in the other one lies under it; `--layout
+  N` reads that one instead.
 
 One case it cannot always settle. Every log starts again at slot 0 with
 record #1, so after a format the slot the next record goes to already holds

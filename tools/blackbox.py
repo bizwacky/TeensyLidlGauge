@@ -30,6 +30,7 @@
 import argparse
 import copy
 import errno
+import functools
 import glob
 import os
 import re
@@ -442,6 +443,13 @@ class CaptureParser:
         elif line.strip():
             blk.foreign += 1
 
+    def _chip_in_use(self):
+        """A dump begins: the gauge reads its chip. What it said of the chip before - in words, or in a status
+        line - was then of an earlier power-up, whether or not this file has the line of the one since."""
+        self.chip_words = None
+        if chip_trouble(self.info or {}):
+            self.info_stale = True
+
     def _marker(self, tok):
         kind = tok[1] if len(tok) > 1 else b""
         edge = tok[2] if len(tok) > 2 else b""
@@ -453,10 +461,12 @@ class CaptureParser:
             if kv.get("present") == "1" and kv.get("mounted") == "1":
                 self.chip_words = None      # the newer word: whatever it said of its chip before, it uses it now
         elif kind == b"CSV" and edge == b"BEGIN":
+            self._chip_in_use()
             self._close_open()
             self._legacy_announced = None
             self._csv = self._open(CsvBlock(_int(kv.get("rows"))))
         elif kind == b"RAW" and edge == b"BEGIN":
+            self._chip_in_use()
             self.acks += 1
             self._close_open()
             size, per = _int(kv.get("size")) or 0, _int(kv.get("line")) or 0
@@ -770,6 +780,14 @@ class Image:
                       and lay.geometry == (version, rec_size, capacity)), None)
         self.lay = named if layout is None else next(lay for lay in LAYOUTS if lay.version == layout)
         self.other_layout = self.header_ok and (self.lay is None or self.lay is not named)
+        self.asked_for = layout is not None and self.other_layout   # not what the header says: no log, only leftovers
+        pointed = None
+        if self.lay is None and not self.header_ok:
+            # The log pointer is written after every record: the layout in which it points straight
+            # behind the record it should is the one the gauge was logging in. (By numbers alone an
+            # old log of the other layout wins until the new one has caught up with it.)
+            pointed = next((lay for lay in LAYOUTS if self._pointer_fits(lay)), None)
+            self.lay = pointed
         if self.lay is None:
             self.lay = max(LAYOUTS, key=lambda lay: sum(1 for r in self._ring(lay) if r is not None))
         lay = self.lay
@@ -791,15 +809,7 @@ class Image:
         # Every slot of the ring whose own CRC passes.
         self.slots = self._ring(lay)
 
-        # The other way round: records of the other layout, from before the chip was
-        # formatted for this one. (Three at the least: in thousands of slots one can pass
-        # a 16-bit check by chance.)
-        self.beneath = None
-        for other in LAYOUTS:
-            if other is not lay and not self.other_layout:
-                count = sum(1 for r in self._ring(other) if r is not None)
-                if count >= 3:
-                    self.beneath = (other.version, count)
+        self.order_known = self.header_ok or pointed is not None    # which of two logs is the newer: see beneath
 
         # The head pointer: two slots, the newest valid one wins (as framLogInit()).
         self.pointers = []
@@ -840,6 +850,32 @@ class Image:
             if (crc16(raw[:-2]) == crc and seq and not self.other_layout
                     and (self.fuel is None or seq > self.fuel[0])):
                 self.fuel = (seq, remaining, burned)
+
+    @functools.cached_property
+    def beneath(self):
+        """The other way round: records of the other layout, from before the chip was formatted for
+        this one - (layout, how many), or None. Three in a row at the least: in thousands of slots
+        one can pass a 16-bit check by chance, and a few old ones lie where nothing ever writes
+        (between the ring and the captures, and behind the last byte of each capture)."""
+        for other in LAYOUTS:
+            if other is not self.lay and not self.other_layout:
+                ring = [r is not None for r in self._ring(other)]
+                if any(a and b and c for a, b, c in zip(ring, ring[1:], ring[2:])):
+                    return other.version, sum(ring)
+        return None
+
+    def _pointer_fits(self, lay):
+        """Does the newest log pointer that reads point straight behind the record it should - in this layout?"""
+        best = None
+        for slot in range(2):
+            raw = self.data[ADDR_LOGPTR + slot * 16:ADDR_LOGPTR + (slot + 1) * 16]
+            next_seq, next_idx, _session, _pad, crc = struct.unpack(PTR_FMT, raw)
+            if crc16(raw[:-2]) == crc and next_seq and (best is None or next_seq > best[0]):
+                best = (next_seq, next_idx)
+        if best is None or best[0] < 2 or best[1] >= lay.capacity:
+            return False
+        last = self._ring(lay)[(best[1] - 1) % lay.capacity]
+        return last is not None and last.seq == best[0] - 1
 
     def _ring(self, lay):
         """The ring read as one layout: a Record for every slot whose own CRC passes."""
@@ -1067,13 +1103,18 @@ class Image:
                     if self.format_count != 1 or not self.header_ok or self.other_layout else "outside the current numbering (in a slot a newer record never reached, "
                          "or left over from before a format)")
             out.append("%s: %d record(s) in %d run(s), %s%s in their old numbering (not in the CSV; "
-                       "decode --leftovers FILE writes them out)"
+                       "decode %s--leftovers FILE writes them out)"
                        % (what, len(self.leftovers), len(self.leftover_runs), spans,
-                          " ..." if len(self.leftover_runs) > 6 else ""))
-        if self.beneath is not None:
+                          " ..." if len(self.leftover_runs) > 6 else "",
+                          "--layout %d " % self.lay.version if self.asked_for else ""))
+        if self.beneath is not None and self.order_known:
             out.append("under this log: %d record(s) of record layout %d, from before the chip was formatted for "
-                       "layout %d (new records overwrite them; decode --layout %d --leftovers FILE writes out what "
-                       "is left)" % (self.beneath[1], self.beneath[0], self.lay.version, self.beneath[0]))
+                       "layout %d (new records and impact captures overwrite them; decode --layout %d --leftovers FILE "
+                       "writes out what is left)" % (self.beneath[1], self.beneath[0], self.lay.version, self.beneath[0]))
+        elif self.beneath is not None:
+            out.append("the chip also holds %d record(s) of record layout %d. Its header would say which log is the "
+                       "newer one, and does not read (decode --layout %d -o FILE reads those)"
+                       % (self.beneath[1], self.beneath[0], self.beneath[0]))
         if self.fuel is not None:
             out.append("fuel record: %.3f gal remaining, %.3f gal burned in all (save #%d)"
                        % (self.fuel[1], self.fuel[2], self.fuel[0]))
@@ -2458,11 +2499,16 @@ def fullest(csv_blk, image, image_path="IMAGE.bin", image_first=False):
                        "from before a format, as a rule). Get them with:  "
                        "%s decode --leftovers old.csv %s" % (
                            len(img.leftovers), me(), shlex.quote(image_path)))
-    if img.beneath is not None:
+    if img.beneath is not None and img.order_known:
         remarks.append("The chip also holds %d record(s) of a log in record layout %d, from before it was formatted "
-                       "for layout %d. They last until new records overwrite them. Get them with:  "
+                       "for layout %d. They last until new records and impact captures overwrite them. Get them with:  "
                        "%s decode --layout %d --leftovers old%d.csv %s" % (
                            img.beneath[1], img.beneath[0], img.lay.version, me(), img.beneath[0], img.beneath[0],
+                           shlex.quote(image_path)))
+    elif img.beneath is not None:
+        remarks.append("The chip also holds %d record(s) of a log in record layout %d. Its header would say which log "
+                       "is the newer one, and does not read. Get them with:  %s decode --layout %d -o layout%d.csv %s" % (
+                           img.beneath[1], img.beneath[0], me(), img.beneath[0], img.beneath[0],
                            shlex.quote(image_path)))
     return text, img, remarks
 
@@ -2886,12 +2932,17 @@ def cmd_decode(args):
         if path and taken(path, data):
             raise Problem("%s is already there and holds something else - give %s another name, or "
                           "move that file away first" % (path, flag))
-    skip = not args.out and taken(out, text)
+    none = img.asked_for and not args.out       # --layout N, and the chip's own log is of the other: there is no log to write
+    skip = not args.out and not none and taken(out, text)
     if skip and not args.leftovers:
         raise Problem("%s is already there and holds something else - name the file to write "
                       "with -o" % out)
     print("\n".join(img.report()))
-    if skip:
+    if none:
+        print("The chip's current log is not of layout %d: no CSV of it is written (decode without --layout does that)%s"
+              % (img.lay.version, "" if args.leftovers or not img.leftovers else
+                 ". Add --leftovers FILE for the records above"))
+    elif skip:
         print("%s is already there and holds something else: left alone (-o names another file)" % out)
     else:
         write_file(out, text)
@@ -2904,7 +2955,8 @@ def cmd_decode(args):
               % (len(img.leftovers), args.leftovers))
     if hits is None:
         if args.impacts:
-            print("No impact captures on this chip: %s is not written" % args.impacts)
+            print("%s: %s is not written" % ("No impact captures on this chip" if img.lay.version >= 5 else
+                                             "Record layout %d has no impact captures" % img.lay.version, args.impacts))
     elif taken(hits_to, hits):
         print("%s is already there and holds something else: left alone (--impacts names another "
               "file for the impact captures)" % hits_to)

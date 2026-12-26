@@ -787,7 +787,8 @@ class Decoder(SimCase):
         self.assertEqual((img.lay.version, img.records(), img.leftovers, img.beneath), (5, [], [], (4, 61)))
         out, _ = self.tool("decode", after, "-o", self.path("new.csv"))
         self.assertIn("under this log: 61 record(s) of record layout 4, from before the chip was formatted for layout 5 (new "
-                      "records overwrite them; decode --layout 4 --leftovers FILE writes out what is left)", out)
+                      "records and impact captures overwrite them; decode --layout 4 --leftovers FILE writes out what is "
+                      "left)", out)
         lost = self.path("old.csv")
         out, _ = self.tool("decode", "--layout", "4", "--leftovers", lost, "-o", self.path("none.csv"), after)
         self.assertIn("note: the chip was last formatted for record layout 5 (44-byte records, 2210 slots). A format does not "
@@ -808,7 +809,7 @@ class Decoder(SimCase):
             f.write(bench.sim("key:i", "pump:300", "key:l", "pump:3000", "key:r", "pump:20000", image=after)[0])
         out, _ = self.tool("show", cap)
         self.assertIn("The chip also holds 50 record(s) of a log in record layout 4, from before it was formatted for layout 5. "
-                      "They last until new records overwrite them. Get them with:", out)
+                      "They last until new records and impact captures overwrite them. Get them with:", out)
         self.assertIn("decode --layout 4 --leftovers old4.csv IMAGE.bin", out)
 
     def test_a_layout_5_chip_formatted_by_layout_4_firmware(self):
@@ -831,6 +832,64 @@ class Decoder(SimCase):
         self.assertIn("the ring of layout 4 runs through the impact captures' part of the chip: if 2432 records or more have "
                       "been logged since that format, captures listed below may hold samples that are not theirs",
                       "\n".join(back.report()))
+
+    def test_the_old_log_of_a_lone_image_gets_no_empty_file_in_the_place_of_the_log(self):
+        # The page says: save the .bin, run decode --layout 4 --leftovers on it. With nothing else in the folder that also
+        # wrote IMAGE.csv, empty - which then passed for the log, and stopped the plain decode ("already there").
+        bench.sim("alarm:10", image=LEGACY_IMAGE, save=self.path("grab.bin"))
+        image, log, old = self.path("grab.bin"), self.path("grab.csv"), self.path("old.csv")
+        out, _ = self.tool("decode", "--layout", "4", image)
+        self.assertIn("decode --layout 4 --leftovers FILE writes them out", out)            # the command as it has to be typed
+        self.assertIn("The chip's current log is not of layout 4: no CSV of it is written (decode without --layout does "
+                      "that). Add --leftovers FILE for the records above", out)
+        self.assertFalse(os.path.exists(log))
+        out, _ = self.tool("decode", "--layout", "4", "--leftovers", old, "--impacts", self.path("hits.csv"), image)
+        self.assertIn("Wrote 50 leftover record(s)", out)
+        self.assertIn("Record layout 4 has no impact captures: ", out)
+        self.assertFalse(os.path.exists(log))
+        out, _ = self.tool("decode", image)
+        self.assertIn("Wrote 10 record(s) to " + log, out)
+
+    def test_which_log_is_the_newer_one_when_the_header_does_not_read(self):
+        # The layout with more records on the ring was taken. For the first 1500 records or so after a chip was formatted
+        # for layout 5 that is the OLD log: the last moments were left out, and called the older ones.
+        after = self.path("after.bin")
+        bench.sim("alarm:10", image=LEGACY_IMAGE, save=after)
+        now = blackbox.Image(read(after))
+        def flipped(data):
+            return data[:1] + bytes([data[1] ^ 0x10]) + data[2:]
+        img = blackbox.Image(flipped(read(after)))
+        self.assertFalse(img.header_ok)
+        self.assertEqual((img.lay.version, img.csv(), img.beneath), (5, now.csv(), (4, 50)))
+        self.assertTrue(img.order_known)
+        # ...and a chip of layout 4 with such a header is still read as that
+        old = blackbox.Image(flipped(read(LEGACY_IMAGE)))
+        self.assertEqual((old.lay.version, len(old.records()), old.beneath), (4, 61, None))
+        # With the log pointer gone too nothing says which log is the newer, and nothing is claimed; the command given for
+        # the other one brings it.
+        data = bytearray(flipped(read(after)))
+        data[0x220:0x240] = bytes(32)
+        img = blackbox.Image(bytes(data))
+        self.assertEqual((img.lay.version, img.beneath, img.order_known), (4, (5, 10), False))
+        said = "\n".join(img.report())
+        self.assertNotIn("from before the chip was formatted for", said)
+        self.assertIn("the chip also holds 10 record(s) of record layout 5. Its header would say which log is the newer one, "
+                      "and does not read (decode --layout 5 -o FILE reads those)", said)
+        with open(self.path("bad.bin"), "wb") as f:
+            f.write(bytes(data))
+        self.tool("decode", "--layout", "5", "-o", self.path("five.csv"), self.path("bad.bin"))
+        self.assertEqual(read(self.path("five.csv")).decode(), now.csv())
+
+    def test_a_few_old_records_where_nothing_ever_writes_are_not_a_log(self):
+        # Some records of a full layout-4 ring are never overwritten: one between the new ring and the capture slots, and
+        # one here and there behind the last byte of a capture. They made the note about an old log a permanent one.
+        old, data = read(LEGACY_IMAGE), bytearray(read(self.car()))
+        for slot in (2431, 2533, 2738, 2840, 2943, 3045, 3250):
+            data[0x400 + 40 * slot:0x400 + 40 * slot + 40] = old[0x400:0x400 + 40]
+        self.assertIsNone(blackbox.Image(bytes(data)).beneath)
+        for slot in (2534, 2535):
+            data[0x400 + 40 * slot:0x400 + 40 * slot + 40] = old[0x400:0x400 + 40]
+        self.assertEqual(blackbox.Image(bytes(data)).beneath, (4, 9))
 
     def test_the_other_layout_is_not_seen_where_it_is_not(self):
         for data in (b"\xFF" * blackbox.CHIP_SIZE, b"\0" * blackbox.CHIP_SIZE, read(self.car()), read(LEGACY_IMAGE)):
@@ -3556,6 +3615,15 @@ class Grab(SimCase):
         for later in ((unread, boot), (unread, well), (words, well), (failed, again)):
             err = shown(*later)
             self.assertIn("nothing in it looks like a dump", err)
+            self.assertNotIn("own words", err)
+            self.assertNotIn("status line", err)
+        # A terminal that attached after the lines of the second power-up had gone: the dump itself says that the chip is
+        # read again. What the gauge said before it is not quoted against it.
+        dump = bench.sim("key:l", "pump:9000", image=car)[0]
+        dump = dump[dump.index(b"log: scanning ring"):].replace(b",0x", b",x", 1)       # (one row arrives damaged)
+        for before in (words, unread, bench.sim("key:l", "pump:300", image=car, boot_fail="0:3")[0]):
+            err = shown(before, dump)
+            self.assertIn("log dump: ", err)
             self.assertNotIn("own words", err)
             self.assertNotIn("status line", err)
         # A chip given up on, in the gauge's words; no chip at all; and a capture slot that could not be read, which is

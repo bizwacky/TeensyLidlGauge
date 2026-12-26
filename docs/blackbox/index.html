@@ -1837,12 +1837,15 @@ function readImage(bytes) {
   if (kind) withRow(cand);
 
   // Records of the other layout, from before the chip was formatted for this one: no part of this log, and still on
-  // the ring. (Three at the least: in thousands of slots one can pass a 16-bit check by chance.)
+  // the ring. Three in a row at the least: in thousands of slots one can pass a 16-bit check by chance, and a few old
+  // ones lie where nothing ever writes (between the ring and the captures, and behind the last byte of each capture).
   let beneath = null;
   for (const o of CHIP_LAYOUTS) {
-    let n = 0;
-    if (o !== L) for (let idx = 0; idx < o.capacity; idx++) if (sound(C.log + idx * o.recSize, o.recSize)) n++;
-    if (n >= 3) beneath = { layout: o.layout, count: n };
+    let n = 0, run = 0, longest = 0;
+    if (o !== L) for (let idx = 0; idx < o.capacity; idx++) {
+      if (sound(C.log + idx * o.recSize, o.recSize)) { n++; longest = Math.max(longest, ++run); } else run = 0;
+    }
+    if (longest >= 3) beneath = { layout: o.layout, count: n };
   }
   return {
     ptr, formats, history, older, beneath, layout: L.layout, header: L.header,
@@ -2386,7 +2389,7 @@ function judge(m) {
 
   if (chip && chip.beneath) {
     v.notes.push('The chip also holds ' + plural(chip.beneath.count, 'record') + ' of a log in record layout ' + chip.beneath.layout + ', from before it was formatted for layout ' + chip.layout
-      + ' (firmware does that when it meets a chip of another layout). They last until new records overwrite them. To read them, save the .bin and run tools/blackbox.py decode --layout '
+      + ' (firmware does that when it meets a chip of another layout). They last until new records and impact captures overwrite them. To read them, save the .bin and run tools/blackbox.py decode --layout '
       + chip.beneath.layout + ' --leftovers old.csv on it on a computer.');
   }
   if (m.info && /^\d+$/.test(m.info.capacity || '') && +m.info.records >= +m.info.capacity) {
@@ -2426,6 +2429,10 @@ function chipState(info) {
 function chipTold(p) {
   const f = p.flags, last = p.infos.length - 1, at = last >= 0 ? p.infoAt[last] : 0;
   const info = at > f.bootAt ? p.infos[last] : null;
+  // A dump that began after all of that: the gauge was reading its chip again, whether or not the file has the line of
+  // the power-up in between. (What it says while a dump runs has that dump's own number, and counts.)
+  const began = Math.max(0, ...p.csv.concat(p.raw).map((b) => b.order));
+  if (began > Math.max(at, f.trouble ? f.trouble.at : 0, f.notAvailable ? f.notAvailableAt : 0)) return null;
   if (f.trouble && f.trouble.at >= at) return f.trouble.why;
   if (chipState(info)) return chipState(info);
   // "FRAM: not available" and no more: no chip - unless a status line had it in use before (firmware up to a93112b

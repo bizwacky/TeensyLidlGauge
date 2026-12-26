@@ -1025,6 +1025,16 @@ test('a terminal log whose last status line is older than the trouble: the gauge
     r = await openFile(s, name, Buffer.from(banner + words, 'latin1'));
     eq(r.label, 'NO MEMORY CHIP', name + ': no chip');
   }
+  // A terminal that attached after the lines of the second power-up had gone. The dump itself says that the chip is read
+  // again: a damaged one is asked for again, and nothing is said of a chip there is no log to read from.
+  const dumped = simRun(['--image', image('twoDrives'), '--no-debug', 'key:l', 'pump:9000']).toString('latin1');
+  const bad = dumped.slice(dumped.indexOf('log: scanning ring')).replace(',0x', ',x');      // (one row arrives damaged)
+  for (const [name, before] of [['g1.txt', 'FRAM: not available\r\n'], ['g2.txt', standdown + unread], ['g3.txt', down + unread], ['g4.txt', ok + quit + given]]) {
+    r = await openFile(s, name, Buffer.from(banner + before + bad, 'latin1'));
+    has(r.label, 'DAMAGED', name + ': the dump');
+    has(r.verdict, 'If you can, grab the log again.', name + ': what to do');
+    lacks(r.verdict, 'memory chip', name + ': nothing about the chip');
+  }
   // and a file with nothing of the kind in it is still not a capture
   r = await openFile(s, 'f.txt', Buffer.from(banner + mounted, 'latin1'));
   has(await s.page.innerText('#fileNote'), 'f.txt does not look like a black-box capture', 'a log of a power-up and no more');
