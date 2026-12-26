@@ -294,7 +294,10 @@ class CaptureParser:
         self._host_open = False
         self.saw_help = False       # the console's help text: firmware that knows no 'i'
         self.saw_unavailable = False
+        self.refusals = 0           # "FRAM: not available": the answer to a key that needs the chip
         self.chip_words = None      # the gauge's last line about a chip it is not using, as it said it
+        self.info_stale = False     # the gauge was switched on again after its last status line: that line is
+                                    # of the power-up before, and says nothing of the chip as it is now
         self.csv_blocks = []
         self.raw_blocks = []
         self.acks = 0               # "log: scanning ring" / "log: empty": the answer to 'l', at once
@@ -374,6 +377,11 @@ class CaptureParser:
             self._csv_line(line)
             return
 
+        if b"=== Rally CAN Gauge ===" in line:
+            # The gauge was switched on (again). What it said of its chip before - in words, or in a status line -
+            # is of the power-up before this one; a chip left alone or given up on then is tried anew now.
+            self.chip_words = None
+            self.info_stale = self.info is not None
         if b"log: scanning ring" in line or b"log: empty" in line:
             self.acks += 1
         # Outside any block: only the signs of older firmware matter.
@@ -381,9 +389,16 @@ class CaptureParser:
             self.saw_help = True
         elif b"FRAM: not available" in line:
             self.saw_unavailable = True
-        if b"FRAM: not available - " in line or b"FRAM: WARNING " in line or b"FRAM: FORMAT FAILED" in line:
-            said = line.decode("ascii", "replace")
-            self.chip_words = said[said.index("FRAM: "):].strip()
+            self.refusals += 1
+        # (A warning about the impact captures alone is not about the chip: the black box records as usual then.)
+        at = line.find(b"FRAM: ")
+        said = line[at:].decode("ascii", "replace").strip() if at >= 0 else ""
+        if (said.startswith(("FRAM: not available - ", "FRAM: FORMAT FAILED", "FRAM: no response"))
+                or said.endswith("giving up on the chip")
+                or (said.startswith("FRAM: WARNING ") and "impact capture slot" not in said)):
+            self.chip_words = said
+        elif said == "FRAM: not available" and self.chip_words is None:
+            self.chip_words = said          # (no reason given: whatever the gauge said before it says more)
         m = LEGACY_COUNT_RE.search(line)
         if m:
             self._legacy_announced = int(m.group(1))
@@ -434,6 +449,9 @@ class CaptureParser:
         if kind == b"INFO":
             self.info = kv
             self.infos.append((self.opened, kv))
+            self.info_stale = False
+            if kv.get("present") == "1" and kv.get("mounted") == "1":
+                self.chip_words = None      # the newer word: whatever it said of its chip before, it uses it now
         elif kind == b"CSV" and edge == b"BEGIN":
             self._close_open()
             self._legacy_announced = None
@@ -2237,6 +2255,18 @@ class Gauge:
                     return "legacy"
         return None
 
+    def status(self):
+        """The status line once more, for the middle of a grab. Returns it, or None if none came."""
+        had = len(self.parser.infos)
+        self.key(b"i")
+        end = time.monotonic() + 1.5
+        while time.monotonic() < end:
+            self.pump(0.1)
+            if len(self.parser.infos) > had:
+                self.info_at = time.time()      # (the clock in it is read against this)
+                return self.parser.infos[-1][1]
+        return None
+
     FIRST_S = 30.0      # 'l' walks the whole ring in silence before its first line
     ACK_S   = 4.0       # ...but current firmware says at once that it has started
     IDLE_S  = 8.0       # mid-dump: the gauge itself gives up on a silent reader after 5 s
@@ -2245,7 +2275,7 @@ class Gauge:
     def dump(self, key, blocks, what, total=None):
         """Send 'key' and follow the dump it starts into a new entry of 'blocks'.
         Returns that block (closed or not), or None if nothing came."""
-        before, acks = len(blocks), self.parser.acks
+        before, acks, refusals = len(blocks), self.parser.acks, self.parser.refusals
         self.key(key)
         start = moved = time.monotonic()
         shown, was = -1, -1
@@ -2255,6 +2285,8 @@ class Gauge:
             blk = blocks[-1] if len(blocks) > before else None
             if blk is not None and blk.closed:
                 break
+            if blk is None and self.parser.refusals > refusals:
+                break                           # "FRAM: not available": no dump is coming (see converse())
             # What counts as life is the dump's own lines, not bytes: when a key
             # is lost or a dump dies the gauge's once-a-second status text
             # carries on, and a timer fed by bytes would wait on it for ever.
@@ -2456,6 +2488,47 @@ def write_file(path, data):
     return path
 
 
+NO_CHIP = ("the gauge says its FRAM is not available - there is no log to read. If this gauge has a memory chip, switch "
+           "the gauge off and on, then grab again")
+
+
+def chip_trouble(info):
+    """What a status line says of a memory chip the gauge is not using: a sentence with what to do, or None if
+    the chip is in use (or the line does not say). The gauge leaves such a chip alone until its next power-up."""
+    present, mounted, why = info.get("present"), info.get("mounted"), info.get("standdown")
+    if present is None or mounted is None or (present == "1" and mounted == "1"):
+        return None
+    # A read failed at power-up, or a format did not complete: the status line says which (standdown=). A format
+    # mostly fails because the chip stops answering, and then the gauge has given up on it as well (present=0):
+    # still a failed format.
+    if mounted != "1" and why == "format":
+        return ("a format of the gauge's memory chip (FRAM) did not complete - writes did not read back - "
+                "and the gauge leaves the chip alone until it is switched off and on again%s: there is no "
+                "log to read now. Switch the gauge off and on: it then formats the chip again by itself. If "
+                "it does not - the old log is back - format again (X, then Y, on its console)"
+                % ("" if present == "1" else ", and the chip has stopped answering since"))
+    if present == "1":
+        if why == "read":
+            return ("the gauge could not read its memory chip (FRAM) when it was switched on, and has left the "
+                    "chip as it is: nothing on it was changed. Switch the gauge off and on, then grab again. "
+                    "(While it runs like this nothing is recorded, and the fuel figure on the chip is not kept "
+                    "up: after the next power-up the gauge's calculated fuel is the one from before this one, "
+                    "until the tank is next set full)")
+        # (only the firmware of a few commits, 63d1ebc to 829b1ce, sends this line without the field)
+        return ("the gauge has left its memory chip (FRAM) alone since it was switched on: a read of it failed "
+                "then, or a format did not complete - this firmware does not say which. Switch the gauge off "
+                "and on, then grab again")
+    if mounted == "1":
+        # In use at power-up, and given up on since: eight transfers in a row failed. Not a gauge without a chip -
+        # the log is on it, and the next power-up tries it again.
+        return ("the gauge's memory chip (FRAM) has stopped answering, and the gauge has given up on it until it "
+                "is switched off and on again: nothing can be read from it now. Switch the gauge off and on, then grab "
+                "again: if the chip answers then, what was recorded before is still on it. (Until then nothing is "
+                "recorded, and the fuel figure on the chip is not kept up: after the next power-up the gauge's "
+                "calculated fuel is the one from when the chip went quiet, until the tank is next set full)")
+    return NO_CHIP
+
+
 def converse(gauge, args, say):
     """The exchange with the gauge; what it brought is in gauge.parser. Returns the dialect."""
     dialect = gauge.hello()
@@ -2465,58 +2538,54 @@ def converse(gauge, args, say):
     info = gauge.parser.info or {}
     if dialect == "legacy":
         if gauge.parser.saw_unavailable:
-            raise Problem("the gauge says its FRAM is not available - there is no log to read")
+            raise Problem(NO_CHIP)
         say("older firmware: it has no checksums and no chip-image dump. Taking the CSV as it comes.")
     else:
         say("firmware speaks dump format %s, record layout %s: %s of %s records, clock %s" % (
             info.get("proto"), info.get("layout"), info.get("records"), info.get("capacity"),
             info.get("rtc")))
-        # A read failed at power-up, or a format did not complete: the gauge leaves such a chip alone until its
-        # next power-up, and its status line says which (standdown=). A format mostly fails because the chip stops
-        # answering, and then the gauge has given up on it as well (present=0): still a failed format.
-        if info.get("mounted") != "1" and info.get("standdown") == "format":
-            raise Problem("a format of the gauge's memory chip (FRAM) did not complete - writes did not read back - "
-                          "and the gauge leaves the chip alone until it is switched off and on again%s: there is no "
-                          "log to read now. Switch the gauge off and on: it then formats the chip again by itself. If "
-                          "it does not - the old log is back - format again (X, then Y, on its console)"
-                          % ("" if info.get("present") == "1" else ", and the chip has stopped answering since"))
-        if info.get("present") == "1" and info.get("mounted") == "0":
-            if info.get("standdown") == "read":
-                raise Problem("the gauge could not read its memory chip (FRAM) when it was switched on, and has left the "
-                              "chip as it is: nothing on it was changed. Switch the gauge off and on, then grab again. "
-                              "(While it runs like this nothing is recorded, and the fuel figure on the chip is not kept "
-                              "up: after the next power-up the gauge's calculated fuel is the one from before this one, "
-                              "until the tank is next set full)")
-            # (only the firmware of a few commits, 63d1ebc to 829b1ce, sends this line without the field)
-            raise Problem("the gauge has left its memory chip (FRAM) alone since it was switched on: a read of it failed "
-                          "then, or a format did not complete - this firmware does not say which. Switch the gauge off "
-                          "and on, then grab again")
-        if info.get("present") != "1" or info.get("mounted") != "1":
-            raise Problem("the gauge says its FRAM is not available - there is no log to read")
+        trouble = chip_trouble(info)
+        if trouble:
+            raise Problem(trouble)
+        if info.get("present") != "1" or info.get("mounted") != "1":    # (a status line without the fields)
+            raise Problem(NO_CHIP)
         state = recorder_state(info)
         if state:
             say(state)
 
+    def failed(what, attempt, blk, why, refusals):
+        # Says so, and lets the line go quiet for the next try - unless the gauge has given its chip up in the
+        # meantime (eight failed transfers in a row): until its next power-up no try can bring anything then. It
+        # shows in the answer to the key ("FRAM: not available"), or in a dump that ended because a read failed.
+        refused = gauge.parser.refusals > refusals
+        if not refused:
+            say("%s: attempt %d failed - %s" % (what, attempt, why))
+            gauge.hush()
+        if refused or (blk is not None and blk.end and blk.end.get("status") == "read-error"):
+            trouble = chip_trouble((gauge.status() if dialect == "new" else None) or {})
+            if trouble or refused:
+                raise Problem(trouble or NO_CHIP)
+
     if args.csv:
         total = _int(info.get("records"))
         for attempt in range(1, args.attempts + 1):
+            refusals = gauge.parser.refusals
             blk = gauge.dump(b"l", gauge.parser.csv_blocks, "log", total)
             good, why = blk.verdict() if blk is not None else (False, "the gauge sent nothing")
             if good:
                 say("log: %d rows, %s" % (len(blk.rows), why))
                 break
-            say("log: attempt %d failed - %s" % (attempt, why))
-            gauge.hush()
+            failed("log", attempt, blk, why, refusals)
 
     if args.raw and dialect == "new":
         for attempt in range(1, args.attempts + 1):
+            refusals = gauge.parser.refusals
             blk = gauge.dump(b"r", gauge.parser.raw_blocks, "chip image, lines", RAW_LINES)
             good, why = blk.verdict() if blk is not None else (False, "the gauge sent nothing")
             if good:
                 say("chip image: %d bytes, %s" % (blk.size, why))
                 break
-            say("chip image: attempt %d failed - %s" % (attempt, why))
-            gauge.hush()
+            failed("chip image", attempt, blk, why, refusals)
             if gauge.parser.best_image()[1] == "merged":
                 say("chip image: complete all the same - put together from the good lines of "
                     "%d attempts, and the whole matches the gauge's checksum" % attempt)
@@ -2614,7 +2683,8 @@ def cmd_grab(args):
         print(remark)
     if image is not None and not known:
         print("This tool does not know record layout %s; the image is saved undecoded." % info.get("layout"))
-    for remark in short_dump(info, csv_blk, img):
+    # (the status line from before the dump: one asked for later in the grab counts what was written since)
+    for remark in short_dump(parser.info_before(csv_blk), csv_blk, img):
         print(remark)
     if rows_text is not None:
         print()
@@ -2622,11 +2692,15 @@ def cmd_grab(args):
 
     wanted = (1 if args.csv else 0) + (1 if args.raw and dialect != "legacy" else 0)
     got = (1 if csv_blk is not None else 0) + (1 if image is not None else 0)
+    # (a chip the gauge is not using stays that way until its next power-up: "try again" alone would not do)
+    resting = parser.refusals or chip_trouble(info)
     if got == 0:
-        print("\nNothing usable came out. What the gauge sent is saved; try again.", file=sys.stderr)
+        print("\nNothing usable came out. What the gauge sent is saved; %s." % (
+            "switch the gauge off and on before you try again" if resting else "try again"), file=sys.stderr)
         return 1
     if got < wanted or failure:
-        print("\nOnly part of it came out intact (see above). Try again for the rest.", file=sys.stderr)
+        print("\nOnly part of it came out intact (see above). %s for the rest." % (
+            "Switch the gauge off and on, then try again" if resting else "Try again"), file=sys.stderr)
         return 2
     return 0
 
@@ -2736,7 +2810,12 @@ def rows_from_file(path):
 def _why_not(parser):
     reasons = ["log dump: " + b.verdict()[1] for b in parser.csv_blocks]
     reasons += ["chip image dump: " + b.verdict()[1] for b in parser.raw_blocks]
-    said = ". The gauge's own words in it: \"%s\"" % parser.chip_words if parser.chip_words else ""
+    # What the gauge said of its chip: its status line (as a grab judges it - unless the gauge was switched on
+    # again after that line), and its own words.
+    trouble = None if parser.info_stale else chip_trouble(parser.info or {})
+    said = ". By the gauge's status line in it: " + trouble if trouble else ""
+    if parser.chip_words:
+        said += ". The gauge's own words in it: \"%s\"" % parser.chip_words
     return (": " + "; ".join(reasons) if reasons else " - nothing in it looks like a dump") + said
 
 

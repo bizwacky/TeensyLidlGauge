@@ -514,7 +514,7 @@ table.kv tr:nth-child(even) td { background: none; }
    ===================================================================================== */
 
 const APP_NAME = 'blackbox-web';
-const APP_VERSION = '1.9.0';
+const APP_VERSION = '1.10.0';
 
 // ---- 1. the rules of the wire ----------------------------------------------------------
 
@@ -725,8 +725,10 @@ class CaptureParser {
     this.announced = null;    // N from the last "log: N readable records" line
     this.badMarkers = 0;
     this.orphanEnds = 0;
-    // (notAvailableAt, standdown.at: this.order when the line came - whether a status line stands after it)
-    this.flags = { help: false, notAvailable: false, notAvailableAt: 0, standdown: null, emptyLog: false, logLines: 0, acks: 0 };
+    this.orphan = null;       // the status on the last END line that had no BEGIN before it
+    // (notAvailableAt, trouble.at: this.order when the line came - whether a status line stands after it. bootAt: the
+    // same for the last time the gauge was switched on. refusals: keys answered with "FRAM: not available")
+    this.flags = { help: false, notAvailable: false, notAvailableAt: 0, trouble: null, bootAt: 0, refusals: 0, emptyLog: false, logLines: 0, acks: 0 };
   }
 
   feed(bytes) {
@@ -825,7 +827,7 @@ class CaptureParser {
         break;
       case 'CSV END':
         if (this.cur && this.cur.kind === 'csv' && this.cur.framed) this._close('end', f);
-        else this.orphanEnds++;                       // e.g. the END of a dump we aborted before its BEGIN
+        else { this.orphanEnds++; this.orphan = { status: f.status }; }     // the dump ended before its BEGIN: aborted, or a read failed
         break;
       case 'RAW BEGIN': {
         const size = +f.size, lineLen = +f.line;
@@ -837,7 +839,7 @@ class CaptureParser {
       }
       default:   // RAW END
         if (this.cur && this.cur.kind === 'raw') this._close('end', f);
-        else this.orphanEnds++;
+        else { this.orphanEnds++; this.orphan = { status: f.status }; }
     }
   }
 
@@ -908,14 +910,25 @@ class CaptureParser {
       return;
     }
     if (t.indexOf('FRAM console:') >= 0) { this.flags.help = true; return; }
-    // The gauge's own words for a chip it has left alone since power-up: 'FRAM: not available - <why>' to a key,
-    // 'FRAM: WARNING <why>' when it happened. Without a reason the line means what it always did: no usable chip.
-    const gone = t.indexOf('FRAM: not available') >= 0;
-    if (gone || t.indexOf('FRAM: WARNING') >= 0 || t.indexOf('FRAM: FORMAT FAILED') >= 0) {
-      const why = t.indexOf('format could not be completed') >= 0 || t.indexOf('FRAM: FORMAT FAILED') >= 0 ? 'format'
-        : t.indexOf('could not be read at power-up') >= 0 ? 'read' : null;
-      if (why) this.flags.standdown = { why: why, at: this.order };
-      if (gone) { this.flags.notAvailable = true; this.flags.notAvailableAt = this.order; }
+    if (t.indexOf('=== Rally CAN Gauge ===') >= 0) {
+      // The gauge was switched on (again). What it said of its chip before is of the power-up before this one: a chip
+      // it had left alone or given up on is tried anew now.
+      this.flags.trouble = null;
+      this.flags.notAvailable = false;
+      this.flags.bootAt = ++this.order;
+    }
+    // The gauge's own words for a chip it is not using: 'FRAM: not available - <why>' to a key, and what it said when
+    // it happened. Without a reason the line means what it always did: no usable chip. (A warning about one impact
+    // capture slot also ends "could not be read at power-up". The chip is in use then, and the black box records.)
+    if (t.indexOf('FRAM: ') >= 0) {
+      const has = (words) => t.indexOf(words) >= 0;
+      const gone = has('FRAM: not available');
+      const why = has('format could not be completed') || has('FRAM: FORMAT FAILED') ? 'format'
+        : has('giving up on the chip') || has('the chip has stopped answering (') ? 'gone'
+        : has('FRAM: no response') ? 'none'
+        : has('could not be read at power-up') && (gone || has('No black box')) ? 'read' : null;
+      if (why) this.flags.trouble = { why: why, at: this.order };
+      if (gone) { this.flags.notAvailable = true; this.flags.notAvailableAt = this.order; this.flags.refusals++; }
       if (gone || why) return;
     }
 
@@ -2208,6 +2221,8 @@ function judge(m) {
   if (m.result === 'unplugged') v.lines.push('The gauge was unplugged (or lost power) before the grab finished.');
   else if (m.result === 'stopped') v.lines.push('The grab was stopped before it finished.');
   else if (m.result === 'silent') v.lines.push('The gauge stopped answering.');
+  else if (m.result === CHIP_TROUBLE.gone.result && c && c.header) v.lines.push('The gauge\'s memory chip (FRAM) stopped answering during the grab, and the gauge has given up on it until the next '
+    + 'power-up. Switch the gauge off and on, then grab again for the rest.');
   else if (m.result === 'error') v.lines.push('The grab ended early: the page could not send to the gauge, or something else went wrong on the line. Press Grab again; if this comes back, disconnect and connect again.');
 
   if (!c || !c.header) {
@@ -2216,25 +2231,15 @@ function judge(m) {
       v.level = 'warn';
       v.label = 'EMPTY LOG';
       v.lines.push('The gauge says its log is empty: nothing has been recorded.');
-    } else if (formatFailed(m.info) || toldWhy(p, m) === 'format') {
-      v.label = 'FORMAT FAILED';
-      v.lines.push('The gauge answers, but a format of its memory chip (FRAM) did not complete, and it leaves the chip alone until it is switched off and on again. '
-        + 'So there is no log in this capture. Switch the gauge off and on: it then formats the chip again by itself. If it does not - the old log is back - format again from a serial console (X, then Y).');
-    } else if (chipUnread(m.info) || toldWhy(p, m) === 'read') {
-      v.label = 'CHIP NOT READ';
-      v.lines.push('The gauge answers, but it could not read its memory chip (FRAM) when it was switched on, and has left the chip as it is. '
-        + 'So there is no log in this capture - and nothing on the chip was changed. Switch the gauge off and on, then grab again. ' + STALE_FUEL);
-    } else if (chipLeftAlone(m.info)) {
-      v.label = 'CHIP LEFT ALONE';
-      v.lines.push('The gauge answers, but it has left its memory chip (FRAM) alone since it was switched on: a read of it failed then, or a format did not complete - '
-        + 'this firmware does not say which. So there is no log in this capture. Switch the gauge off and on, then grab again.');
-    } else if (saidNoChip(p, m) || (m.info && (m.info.present === '0' || m.info.mounted === '0'))) {
-      v.label = 'NO MEMORY CHIP';
-      v.lines.push('The gauge answers, but it reports no working memory chip (FRAM). There is no log to read.');
+    } else if (chipTold(p, m)) {
+      const trouble = CHIP_TROUBLE[chipTold(p, m)];
+      v.label = trouble.label;
+      v.lines.push('The gauge answers, but ' + trouble.verdict);
     } else {
       v.label = 'NO LOG';
       v.lines.push(live ? 'No log arrived from the gauge.' : 'There is no log in this file.');
       if (c) v.lines.push('A dump was started, but ' + csvProblems(c).join('; ') + '.');
+      else if (p.orphan && p.orphan.status === 'read-error') v.lines.push('The gauge could not read its own memory chip: it ended its dump before the first record.');
     }
   } else if (c.framed && c.verified) {
     v.csv = 'verified';
@@ -2381,40 +2386,91 @@ function judge(m) {
   return v;
 }
 
-// The chip answers, and the gauge has left it alone since power-up: a read failed then, or a format did not
-// complete, and a chip in either state is not written to. It is back at the next power-up - which is not what
-// "no memory chip" would tell the reader. The status line's standdown field says which of the two it was; only
-// the firmware of a few commits (63d1ebc to 829b1ce) sends such a line without it, and then neither is claimed.
-function chipLeftAlone(info) {
-  return !!info && info.present === '1' && info.mounted === '0';
+// What is the matter with the gauge's memory chip, by its status line: a key of CHIP_TROUBLE below, or null if the
+// chip is in use (or the line does not say).
+//   format  a format did not complete (standdown=format). The chip HAS been written to then. A format mostly fails
+//           because the chip stops answering, and the gauge then also gives up on it (present=0): still this.
+//   read    a read failed at power-up, and the chip was left alone (standdown=read): nothing on it was changed.
+//   alone   one of those two, and the line does not say which: the firmware of a few commits, 63d1ebc to 829b1ce.
+//   gone    in use at power-up, and given up on since: eight transfers in a row failed (present=0, mounted=1).
+//   none    no chip answered at power-up.
+function chipState(info) {
+  if (!info || info.present === undefined || info.mounted === undefined) return null;
+  if (info.present === '1' && info.mounted === '1') return null;
+  if (info.mounted !== '1' && info.standdown === 'format') return 'format';
+  if (info.present === '1') return info.standdown === 'read' ? 'read' : 'alone';
+  return info.mounted === '1' ? 'gone' : 'none';
 }
 
-// ... because a read failed at power-up (standdown=read): nothing on the chip was changed.
-function chipUnread(info) {
-  return chipLeftAlone(info) && info.standdown === 'read';
+// The same by everything a capture says. A terminal log has the gauge's own words for it ("FRAM: not available -
+// <why>"), and they count where no status line stands after them: a later one is the newer word on the chip. A status
+// line from before the gauge was last switched on says nothing of the chip as it is now.
+function chipTold(p, m) {
+  const f = p.flags, at = m.infoOrder || 0;
+  const info = m.info && at > f.bootAt ? m.info : null;
+  if (f.trouble && f.trouble.at >= at) return f.trouble.why;
+  if (chipState(info)) return chipState(info);
+  // "FRAM: not available" and no more: no chip - unless a status line had it in use before (firmware up to a93112b
+  // gives no reason for a chip it gave up on).
+  if (f.notAvailable && f.notAvailableAt >= at) return info && info.mounted === '1' ? 'gone' : 'none';
+  return null;
 }
 
-// ... because a format did not complete (standdown=format). Then the chip HAS been written to, and "nothing on it
-// was changed" would be wrong. A format usually fails because the chip stops answering, and the gauge then also
-// gives up on it (present=0): that is still a failed format, not a gauge without a chip.
-function formatFailed(info) {
-  return !!info && info.mounted === '0' && info.standdown === 'format';
-}
-
-// A terminal log has the gauge's own words for it ("FRAM: not available - <why>"), and they count where no status
-// line stands after them: a later one is the newer word on the chip.
-function toldWhy(p, m) {
-  const s = p.flags.standdown;
-  return s && s.at >= (m.infoOrder || 0) ? s.why : null;
-}
-function saidNoChip(p, m) {
-  const healthy = !!m.info && m.info.present === '1' && m.info.mounted === '1';
-  return p.flags.notAvailable && !(healthy && (m.infoOrder || 0) > p.flags.notAvailableAt);
-}
-
-// What a power-up without the chip costs besides the black box (the same after one with no chip at all).
+// Whatever the reason, the chip stays unused until the gauge's next power-up. That is what the reader has to be told,
+// and what it costs meanwhile. 'say' follows "Connected, but " or stands by itself, 'found' follows "Gauge found, but ",
+// 'verdict' follows "The gauge answers, but ".
 const STALE_FUEL = 'While it runs like this nothing is recorded, and the fuel figure on the chip is not kept up: after the next power-up '
   + 'the gauge\'s calculated fuel is the one from before this one, until the tank is next set full.';
+const GONE_FUEL = 'Until then nothing is recorded, and the fuel figure on the chip is not kept up: after the next power-up '
+  + 'the gauge\'s calculated fuel is the one from when the chip went quiet, until the tank is next set full.';
+const FORMAT_AGAIN = 'Switch the gauge off and on: it then formats the chip again by itself. If it does not - the old log is back - format again from a serial console (X, then Y).';
+const CHIP_TROUBLE = {
+  format: {
+    result: 'format-failed',
+    label: 'FORMAT FAILED',
+    say: 'a format of the gauge\'s memory chip did not complete. Switch it off and on: it then formats the chip again by itself.',
+    found: 'a format of its memory chip (FRAM) did not complete.',
+    facts: (info) => 'It leaves the chip alone, and records nothing, until it is switched off and on again'
+      + (info.present === '1' ? '' : ' - and the chip has stopped answering since') + '. ' + FORMAT_AGAIN,
+    verdict: 'a format of its memory chip (FRAM) did not complete, and it leaves the chip alone until it is switched off and on again. So there is no log in this capture. ' + FORMAT_AGAIN
+  },
+  read: {
+    result: 'chip-unread',
+    label: 'CHIP NOT READ',
+    say: 'the gauge could not read its memory chip when it was switched on. Switch it off and on, then connect again.',
+    found: 'it could not read its memory chip (FRAM) when it was switched on.',
+    facts: () => 'It has left the chip as it is: nothing on it was changed, and nothing is recorded until the gauge is switched off and on again. Do that, then connect again. ' + STALE_FUEL,
+    verdict: 'it could not read its memory chip (FRAM) when it was switched on, and has left the chip as it is. So there is no log in this capture - and nothing on the chip was changed. '
+      + 'Switch the gauge off and on, then grab again. ' + STALE_FUEL
+  },
+  alone: {
+    result: 'chip-alone',
+    label: 'CHIP LEFT ALONE',
+    say: 'the gauge has left its memory chip alone since it was switched on. Switch it off and on, then connect again.',
+    found: 'it has left its memory chip (FRAM) alone since it was switched on.',
+    facts: () => 'A read of the chip failed then, or a format did not complete - this firmware does not say which. Nothing is recorded until the gauge is switched off and on again. Do that, then connect again.',
+    verdict: 'it has left its memory chip (FRAM) alone since it was switched on: a read of it failed then, or a format did not complete - this firmware does not say which. '
+      + 'So there is no log in this capture. Switch the gauge off and on, then grab again.'
+  },
+  gone: {
+    result: 'chip-gone',
+    label: 'CHIP STOPPED ANSWERING',
+    say: 'the gauge\'s memory chip has stopped answering. Switch the gauge off and on, then connect again.',
+    found: 'its memory chip (FRAM) has stopped answering.',
+    facts: () => 'The gauge has given up on it until the next power-up. Switch the gauge off and on, then connect again: if the chip answers then, what was recorded before is still on it. ' + GONE_FUEL,
+    verdict: 'its memory chip (FRAM) has stopped answering, and the gauge has given up on it until the next power-up. So there is no log in this capture. '
+      + 'Switch the gauge off and on, then grab again: if the chip answers then, what was recorded before is still on it. ' + GONE_FUEL
+  },
+  none: {
+    result: 'no-fram',
+    label: 'NO MEMORY CHIP',
+    say: 'the gauge reports no memory chip: there is no log to read.',
+    found: 'it reports no working memory chip (FRAM).',
+    facts: () => 'There is no log to read. If this gauge has one, switch the gauge off and on, then connect again.',
+    verdict: 'it reports no working memory chip (FRAM). There is no log to read. If this gauge has one, switch the gauge off and on, then grab again.'
+  }
+};
+const sentence = (words) => words.charAt(0).toUpperCase() + words.slice(1);
 
 // The log as a .csv file. For a verified dump these are the very bytes the checksum covers - plus, where the chip
 // image holds records the dump lacks, those rows in their places (the page says so). Rows from old firmware
@@ -2824,13 +2880,11 @@ async function connect(given) {
       return;
     }
     app.proto = who.proto;
-    app.noFram = who.proto === 'old' ? !!who.noFram : (who.info.present === '0' || who.info.mounted === '0');
+    const state = who.proto === 'old' ? (who.noFram ? 'none' : null) : chipState(who.info);
+    app.noFram = !!state;
     setState('connected');
     gaugeFacts(who);
-    say(who.proto !== 'old' && formatFailed(who.info) ? 'Connected, but a format of the gauge\'s memory chip did not complete. Switch it off and on: it then formats the chip again by itself.'
-      : who.proto !== 'old' && chipUnread(who.info) ? 'Connected, but the gauge could not read its memory chip when it was switched on. Switch it off and on, then connect again.'
-      : who.proto !== 'old' && chipLeftAlone(who.info) ? 'Connected, but the gauge has left its memory chip alone since it was switched on. Switch it off and on, then connect again.'
-      : app.noFram ? 'Connected, but the gauge reports no memory chip.' : 'Connected. Press "Grab the log".');
+    say(state ? 'Connected, but ' + CHIP_TROUBLE[state].say : 'Connected. Press "Grab the log".');
   } catch (e) {
     if (e instanceof GaugeGone) return;    // linkLost() has already said so
     app.link = null;
@@ -2920,11 +2974,16 @@ async function grab() {
 // carries on regardless - and a wait that listens for bytes would listen to it for ever.
 async function oneDump(link, p, key, list, opening, reading, count) {
   const mine = list.length;                    // the dump this key starts will be list[mine]
-  const acks = p.flags.acks;
+  const acks = p.flags.acks, refusals = p.flags.refusals, ends = p.orphanEnds;
   progress(opening, 0, 0);
   await link.send(key);
-  if (await link.wait(() => list.length > mine || p.flags.acks > acks, { timeout: ACK_MS }) !== 'ok') return null;     // the key never arrived
-  if (await link.wait(() => list.length > mine, { timeout: FIRST_MS }) !== 'ok') return null;
+  if (await link.wait(() => list.length > mine || p.flags.acks > acks || p.flags.refusals > refusals, { timeout: ACK_MS }) !== 'ok') return null;     // the key never arrived
+  if (p.flags.refusals > refusals) { link.dumping = false; return null; }      // "FRAM: not available": no dump is coming
+  // An END with no BEGIN before it is an answer as well: the gauge could not read its chip far enough to begin. (Not the
+  // END of a dump aborted earlier, come late.)
+  const ended = () => p.orphanEnds > ends && p.orphan.status !== 'aborted';
+  if (await link.wait(() => list.length > mine || ended(), { timeout: FIRST_MS }) !== 'ok') return null;
+  if (list.length === mine) { link.dumping = false; return { end: p.orphan, closed: 'end', verified: false }; }
   const b = list[mine];
   const overrun = () => b.kind === 'csv' && b.rows.length > b.announced;      // more rows than it said: this is not coming right
   await link.wait(() => { reading(b); return b.closed !== null || overrun(); }, { idle: IDLE_MS, timeout: DUMP_MAX_MS, progress: () => count(b) });
@@ -2932,23 +2991,37 @@ async function oneDump(link, p, key, list, opening, reading, count) {
   return b;
 }
 
+// After a dump that failed: has the gauge given its chip up in the meantime (eight failed transfers in a row)? Until its
+// next power-up no further try can bring anything then. It shows in the answer to a key, or in a dump that ended because
+// a read failed - and the status line, asked for once more, says for certain. (Asked for here, it also stands in the
+// capture, for whoever opens that later.)
+async function chipLost(link, cap, b, refusals) {
+  const p = cap.parser, refused = p.flags.refusals > refusals;
+  if (!refused && !(b && b.end && b.end.status === 'read-error')) return false;
+  const seen = p.infos.length;
+  await link.send('i');
+  await link.wait(() => p.infos.length > seen, { timeout: PROBE_MS });
+  const state = chipState(p.infos.length > seen ? p.infos[p.infos.length - 1] : null) || (refused ? 'gone' : null);
+  if (!state) return false;
+  cap.result = CHIP_TROUBLE[state].result;
+  return true;
+}
+
 // Current firmware: the log as CSV ('l'), then the whole chip ('r'), each checked and asked for again if it fails.
 async function grabChecked(link, cap) {
-  const p = cap.parser, info = p.infos[0];
-  if (info.present === '0' || info.mounted === '0') {
-    cap.result = formatFailed(info) ? 'format-failed' : chipUnread(info) ? 'chip-unread' : chipLeftAlone(info) ? 'chip-alone' : 'no-fram';
-    return;
-  }
+  const p = cap.parser, state = chipState(p.infos[0]);
+  if (state) { cap.result = CHIP_TROUBLE[state].result; return; }
 
   let ok = false;
   for (let n = 1; n <= TRIES && !ok; n++) {
     cap.logTries = n;
-    const again = n > 1 ? ' (try ' + n + ' of ' + TRIES + ': the last copy did not pass its check)' : '';
+    const again = n > 1 ? ' (try ' + n + ' of ' + TRIES + ': the last copy did not pass its check)' : '', refusals = p.flags.refusals;
     const b = await oneDump(link, p, 'l', p.csv, 'The gauge is looking through its memory…' + again,
       (c) => progress('Reading the log: ' + group(c.rows.length) + ' of ' + group(c.announced) + ' records' + again, c.rows.length, c.announced),
       (c) => c.rows.length + (c.header ? 1 : 0));
     ok = !!b && b.verified;
     if (!ok) await link.settle(link.dumping);
+    if (!ok && await chipLost(link, cap, b, refusals)) return;
   }
   if (!ok) cap.result = 'log-failed';
 
@@ -2957,12 +3030,13 @@ async function grabChecked(link, cap) {
   let imageOk = false;
   for (let n = 1; n <= TRIES && !imageOk; n++) {
     cap.imageTries = n;
-    const again = n > 1 ? ' (try ' + n + ' of ' + TRIES + ')' : '';
+    const again = n > 1 ? ' (try ' + n + ' of ' + TRIES + ')' : '', refusals = p.flags.refusals;
     const b = await oneDump(link, p, 'r', p.raw, 'Asking for the chip image…' + again,
       (r) => progress('Reading the chip image: ' + group(r.good) + ' of ' + group(r.total) + ' lines' + again, r.good, r.total),
       (r) => r.good + r.bad);
     imageOk = !!b && b.verified;
     if (!imageOk) await link.settle(link.dumping);
+    if (!imageOk && await chipLost(link, cap, b, refusals)) return;
   }
   if (!imageOk && cap.result === 'ok') cap.result = 'image-failed';
 }
@@ -2971,10 +3045,10 @@ async function grabChecked(link, cap) {
 // status lines land between the rows. All that can be done is count, and compare with what it announced.
 async function grabOld(link, cap) {
   const p = cap.parser;
-  if (p.flags.notAvailable) { cap.result = 'no-fram'; return; }
+  if (p.flags.notAvailable) { cap.result = CHIP_TROUBLE.none.result; return; }
   for (let n = 1; n <= TRIES; n++) {
     cap.logTries = n;
-    const mine = p.csv.length;
+    const mine = p.csv.length, refusals = p.flags.refusals;
     p.flags.emptyLog = false;
     let rows = -1, changed = performance.now();
     progress('Asking the gauge for its log…' + (n > 1 ? ' (try ' + n + ' of ' + TRIES + ')' : ''), 0, 0);
@@ -2986,10 +3060,11 @@ async function grabOld(link, cap) {
       if (b) progress('Reading the log: ' + group(have) + (b.announced !== null ? ' of ' + group(b.announced) : '') + ' records', have, b.announced || 0);
       // This firmware does not pace itself, so its "dump done" line can be lost like any other: no new row for a
       // while also ends the wait.
-      return p.flags.emptyLog || (!!b && b.closed !== null) || now - changed > (b ? ROW_IDLE_MS : FIRST_MS);
+      return p.flags.emptyLog || p.flags.refusals > refusals || (!!b && b.closed !== null) || now - changed > (b ? ROW_IDLE_MS : FIRST_MS);
     }, {});
     const b = p.csv[mine];
     if (!b && p.flags.emptyLog) { link.dumping = false; return; }      // "log: empty - nothing to dump" is all it says
+    if (p.flags.refusals > refusals) { link.dumping = false; cap.result = CHIP_TROUBLE.gone.result; return; }    // (it had a chip when it was asked who it is)
     if (b && b.closed !== null) link.dumping = false;
     if (b && b.sound) return;
     await link.settle(link.dumping);
@@ -3029,15 +3104,19 @@ async function finishGrab(cap, link) {
 
   const stillThere = app.link === link && !link.gone;
   if (!stillThere) app.link = null;
+  const trouble = Object.values(CHIP_TROUBLE).find((t) => t.result === cap.result) || null;
+  if (trouble && stillThere && !app.noFram) {      // the chip was lost during this grab: what stands above the button is out of date
+    const infos = cap.parser.infos;
+    app.noFram = true;
+    gaugeFacts(infos.length ? { proto: 'bbx', info: infos[infos.length - 1], at: Date.now() } : { proto: 'old', noFram: true });
+  }
   setState(stillThere ? 'connected' : 'idle');
   const v = m ? m.verdict : null;
   if (cap.result === 'unplugged') { say('The gauge was unplugged during the grab.'); advise('unplugged'); }
   else if (cap.result === 'stopped') say('Stopped.');
   else if (cap.result === 'silent') { say('The gauge stopped answering.'); advise('silent'); }
-  else if (cap.result === 'no-fram') say('The gauge reports no memory chip: there is no log to read.');
-  else if (cap.result === 'chip-unread') say('The gauge could not read its memory chip when it was switched on. Switch it off and on, then connect again.');
-  else if (cap.result === 'chip-alone') say('The gauge has left its memory chip alone since it was switched on. Switch it off and on, then connect again.');
-  else if (cap.result === 'format-failed') say('A format of the gauge\'s memory chip did not complete. Switch it off and on: it then formats the chip again by itself.');
+  else if (trouble && v && v.csv === 'verified') say('The log is read and verified: save it below. The chip image is missing - ' + trouble.say);
+  else if (trouble) say(sentence(trouble.say));
   else if (!v) say('Something went wrong reading the log.');
   else if (v.level === 'good') say('Done: the log is read and verified. Save it below.');
   else if (v.level === 'warn') say('Done, with a warning. Read the note below, then save.');
@@ -3199,7 +3278,7 @@ async function openFile(file) {
   }
   const m = buildModel(bytes, { source: 'file', fileName: file.name, fileDate: new Date(file.lastModified || Date.now()) });
   const p = m.parser;
-  if (!p.csv.length && !p.raw.length && !p.infos.length && !p.flags.emptyLog) {
+  if (!p.csv.length && !p.raw.length && !p.infos.length && !p.flags.emptyLog && !chipTold(p, m)) {
     fileNote(file.name + ' does not look like a black-box capture or CSV: no log was found in it.');
     return;
   }
@@ -3354,25 +3433,13 @@ function gaugeFacts(who) {
   if (who.proto === 'old') {
     box.className = 'note warn';
     kids.push(h('p', null, h('b', null, 'Gauge found, on older firmware.'), who.noFram
-      ? ' It reports no working memory chip: there is no log to read.'
+      ? ' It reports no working memory chip: there is no log to read. If this gauge has one, switch the gauge off and on, then connect again.'
       : ' It can send its log, but without a checksum, so the copy cannot be proven complete. This firmware cannot send a chip image.'));
   } else {
-    const f = who.info;
-    if (formatFailed(f)) {
+    const f = who.info, trouble = CHIP_TROUBLE[chipState(f)];
+    if (trouble) {
       box.className = 'note bad';
-      kids.push(h('p', null, h('b', null, 'Gauge found, but a format of its memory chip (FRAM) did not complete.'),
-        ' It leaves the chip alone, and records nothing, until it is switched off and on again' + (f.present === '1' ? '' : ' - and the chip has stopped answering since') + '. Switch the gauge off and on: it then formats the chip again by itself. If it does not - the old log is back - format again from a serial console (X, then Y).'));
-    } else if (chipUnread(f)) {
-      box.className = 'note bad';
-      kids.push(h('p', null, h('b', null, 'Gauge found, but it could not read its memory chip (FRAM) when it was switched on.'),
-        ' It has left the chip as it is: nothing on it was changed, and nothing is recorded until the gauge is switched off and on again. Do that, then connect again. ' + STALE_FUEL));
-    } else if (chipLeftAlone(f)) {
-      box.className = 'note bad';
-      kids.push(h('p', null, h('b', null, 'Gauge found, but it has left its memory chip (FRAM) alone since it was switched on.'),
-        ' A read of the chip failed then, or a format did not complete - this firmware does not say which. Nothing is recorded until the gauge is switched off and on again. Do that, then connect again.'));
-    } else if (f.present === '0' || f.mounted === '0') {
-      box.className = 'note bad';
-      kids.push(h('p', null, h('b', null, 'Gauge found, but it reports no working memory chip (FRAM).'), ' There is no log to read.'));
+      kids.push(h('p', null, h('b', null, 'Gauge found, but ' + trouble.found), ' ' + trouble.facts(f)));
     } else {
       box.className = 'note good';
       const clock = /^\d\d:\d\d:\d\d$/.test(f.rtc) ? 'Its clock reads ' + f.rtc + ', ' + gapWords(clockGap(f.rtc, who.at)) + '.' : 'Its clock is not set.';

@@ -3331,10 +3331,113 @@ class Grab(SimCase):
         self.assertIn("nothing in it looks like a dump. The gauge's own words in it: \"FRAM: not available - the format "
                       "could not be completed (writes did not read back). Switch the gauge off and on, then try again\"", err)
 
+    GIVEN_UP = ("the gauge's memory chip (FRAM) has stopped answering, and the gauge has given up on it until it is switched "
+                "off and on again: nothing can be read from it now. Switch the gauge off and on, then grab again: if the "
+                "chip answers then, what was recorded before is still on it")
+
+    def test_a_chip_the_gauge_has_given_up_on(self):
+        # In use at power-up, then eight failed transfers in a row: present=0, mounted=1. The tool called that "not
+        # available - there is no log to read" and closed with "try again". Before the gauge's next power-up no try can
+        # work - and after it the log is there.
+        car, after = self.car(), self.path("after.bin")
+        gauge = bench.SimGauge(["--image", car, "--save", after, "drive:5", "fail:100000", "drive:20", "serve"])
+        _out, err = self.grab(gauge, expect=1)
+        self.assertIn(self.GIVEN_UP, err)
+        self.assertIn("calculated fuel is the one from when the chip went quiet", err)
+        self.assertIn("switch the gauge off and on before you try again", err)
+        self.assertNotIn("there is no log to read", err)
+        self.assertEqual({k for _t, k in self.bench.keys()}, {b"i"})
+        # The file it saved says the same when it is opened later. (It said "nothing in it looks like a dump".)
+        _out, shown = self.tool("show", self.path("grab/t.txt"), expect=1)
+        self.assertIn("By the gauge's status line in it: " + self.GIVEN_UP, shown)
+        # And the advice is good: the next power-up reads the chip.
+        records = int(info(bench.sim("key:i", "pump:300", image=after)[0])["records"])
+        self.assertGreaterEqual(records, len(blackbox.Image(read(car)).csv().splitlines()) - 1)
+        _out, err = self.grab(bench.SimGauge(["--image", after, "serve"]))
+        self.assertIn("log: %d rows, checksum ok" % records, err)
+
+    def test_a_chip_that_stops_answering_during_a_grab(self):
+        # The status line was healthy when the grab began. Each dump then ends in a read error, until the gauge gives the
+        # chip up; after that it answers every key "not available". The tool went on asking - and closed with "try again".
+        car = self.car()
+        rows = len(blackbox.Image(read(car)).csv().splitlines()) - 1
+        log = 2 * (2 * rows + 1)        # the transfers of the log dump: each record is read twice, each read takes two
+        gauge = bench.SimGauge(["--image", car, "failafter:%d:100000" % (log // 3), "serve"])
+        _out, err = self.grab(gauge, expect=1)
+        self.assertIn("log: attempt 1 failed - the gauge ended it with status 'read-error'", err)
+        self.assertIn(self.GIVEN_UP, err)
+        self.assertIn("switch the gauge off and on before you try again", err)
+        self.assertNotIn(b"r", {k for _t, k in self.bench.keys()})      # the image is not asked for in vain
+        # in the image, with the log already read: the log is kept
+        gauge = bench.SimGauge(["--image", car, "failafter:%d:100000" % (log + 700), "serve"])
+        out, err = self.grab(gauge, expect=2)
+        self.assertIn("log: %d rows, checksum ok" % rows, err)
+        self.assertIn("chip image: attempt 1 failed - the gauge ended it with status 'read-error'", err)
+        self.assertIn(self.GIVEN_UP, err)
+        self.assertIn("Switch the gauge off and on, then try again for the rest", err)
+        self.assertIn(".csv", out.split("Saved: ")[1].split("\n")[0])
+        self.assertNotIn("its own dump reached only", out)              # (the later status line is not held against the dump)
+        # a gauge that answers "not available" at once, by the firmware that gives no reason for it: one status line more
+        # says what it is, and the key is not sent again and again
+        said = bench.sim("key:i", "pump:300", image=car)[0]
+        line = [x for x in said.split(b"\n") if x.startswith(b"#BBX INFO")][-1] + b"\n"
+        answers = {b"i": line, b"l": b"FRAM: not available\r\n", b"r": b"FRAM: not available\r\n"}
+        _out, err = self.grab(bench.FakeGauge(answers), expect=1)
+        self.assertEqual([k for _t, k in self.bench.keys()], [b"i", b"l", b"i"])
+        self.assertIn("the gauge says its FRAM is not available", err)
+        self.assertIn("switch the gauge off and on before you try again", err)
+        # one read that fails in all its tries is no reason to stop asking: the second try brings the log
+        gauge = bench.SimGauge(["--image", car, "failafter:%d:3" % (log // 3), "serve"])
+        _out, err = self.grab(gauge)
+        self.assertIn("log: attempt 1 failed - the gauge ended it with status 'read-error'", err)
+        self.assertIn("log: %d rows, checksum ok" % rows, err)
+
+    def test_what_a_terminal_log_says_of_the_chip_is_from_its_last_power_up(self):
+        # A terminal's log file with no dump in it: the tool quotes the gauge's own words for a chip it is not using - and
+        # went on quoting them when a later power-up in the same file had the chip in use again.
+        car = self.car()
+        def shown(*parts):
+            log = self.path("console.txt")
+            with open(log, "wb") as f:
+                f.write(b"".join(parts))
+            return self.tool("show", log, expect=1)[1]
+        unread = bench.sim("key:i", "pump:300", "key:l", "pump:300", image=car, boot_fail="2:3")[0]
+        words = bench.sim("key:l", "pump:300", image=car, boot_fail="2:3")[0]           # (no status line in it)
+        boot = bench.sim("pump:1500", image=car)[0]                                     # a power-up, and no key pressed
+        well = bench.sim("key:i", "pump:300", image=car)[0]
+        half = self.path("half.bin")
+        failed = bench.sim("key:i", "pump:300", "key:X", "pump:300", "key:Y", "failafter:20:400", "pump:500", "key:l",
+                           "pump:300", image=car, save=half)[0]
+        again = bench.sim("pump:1500", image=half)[0]
+        self.assertIn(b"FRAM: the last format was not finished - doing it again", again)
+        quote = "The gauge's own words in it: \"FRAM: not available - the chip could not be read at power-up"
+        self.assertIn(quote, shown(unread))
+        self.assertIn("By the gauge's status line in it: the gauge could not read its memory chip (FRAM)", shown(unread))
+        self.assertIn(quote, shown(words))
+        self.assertIn(quote, shown(well, words))
+        self.assertNotIn("By the gauge's status line", shown(well, words))              # that line is of the power-up before
+        self.assertIn("\"FRAM: not available - the format could not be completed", shown(failed))
+        for later in ((unread, boot), (unread, well), (words, well), (failed, again)):
+            err = shown(*later)
+            self.assertIn("nothing in it looks like a dump", err)
+            self.assertNotIn("own words", err)
+            self.assertNotIn("status line", err)
+        # A chip given up on, in the gauge's words; no chip at all; and a capture slot that could not be read, which is
+        # not about the chip.
+        gone = bench.sim("drive:5", "fail:100000", "drive:20", "key:l", "pump:300", image=car)[0]
+        self.assertIn("\"FRAM: not available - the chip has stopped answering (8 failed transfers in a row) and is given up "
+                      "on until the gauge is switched off and on again\"", shown(gone))
+        self.assertIn("\"FRAM: no response at 0x50", shown(bench.sim("pump:300", image=car, boot_fail="0:3")[0]))
+        slot = bench.sim("key:e", "pump:300", image=car, boot_fail=["8:6", "56:6"])[0]
+        self.assertIn(b"FRAM: WARNING impact capture slot 0 could not be read at power-up", slot)
+        self.assertNotIn("own words", shown(slot))
+
     def test_previous_firmware_without_a_chip(self):
         gauge = bench.FakeGauge({b"i": b"FRAM: not available\r\n", b"l": b"FRAM: not available\r\n"})
         out, err = self.grab(gauge, expect=1)
         self.assertIn("FRAM is not available", err)
+        self.assertIn("If this gauge has a memory chip, switch the gauge off and on, then grab again", err)
+        self.assertIn("switch the gauge off and on before you try again", err)
 
     def test_the_gauge_is_recording_while_it_is_read(self):
         # An alarm is up, so the recorder runs at 1 Hz - except during a dump.

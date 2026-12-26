@@ -13,6 +13,8 @@
 //   reference.js  an independent reading of the gauge's bytes, to check the page against
 //
 // Options:  --only TEXT   run only the tests whose name contains TEXT
+//           --part K/N    run only every Nth test, beginning with the Kth: N runs with K = 1..N at the same time
+//                         are the whole suite (build the virtual gauge first: sh tools/sim/build.sh)
 //           --shots DIR   where the screenshots go (default: a folder in the system's temp directory)
 //           --list        list the tests and stop
 //
@@ -40,6 +42,8 @@ const PAGE_URL = 'file://' + path.join(PAGE_DIR, 'index.html');
 const ARGS = process.argv.slice(2);
 const argOf = (name) => { const i = ARGS.indexOf(name); return i >= 0 ? ARGS[i + 1] : null; };
 const ONLY = argOf('--only');
+const PART = /^([1-9]\d*)\/([1-9]\d*)$/.exec(argOf('--part') || '1/1');
+if (!PART || +PART[1] > +PART[2]) { console.log('FAIL: --part wants K/N, for example 2/4'); process.exit(1); }
 const TMP = fs.mkdtempSync(path.join(os.tmpdir(), 'bbx-web-'));
 const SHOTS = argOf('--shots') || path.join(os.tmpdir(), 'bbx-web-shots');
 const ANDROID_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36';
@@ -982,17 +986,119 @@ test('a terminal log whose last status line is older than the trouble: the gauge
   let r = await openFile(s, 'a.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + ok + failed, 'latin1'));
   eq(r.label, 'FORMAT FAILED', 'a format that failed after the status line');
   lacks(r.verdict, 'no working memory chip', 'not called a missing chip');
-  // no status line at all in the log, only the answer to a key
-  r = await openFile(s, 'b.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + ok.replace('mounted=1', 'mounted=0').replace('standdown=no', 'standdown=read') + unread, 'latin1'));
-  eq(r.label, 'CHIP NOT READ', 'a chip that was not read');
-  // the trouble, then a power-up that went well and no dump: the newer word counts, and there is simply no log here
-  r = await openFile(s, 'c.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + failed + '=== Rally CAN Gauge ===\r\n' + ok, 'latin1'));
-  eq(r.label, 'NO LOG', 'a later status line that is healthy');
-  // a chip that stopped answering while the gauge ran: the bare line, as ever
-  r = await openFile(s, 'd.txt', Buffer.from('=== Rally CAN Gauge ===\r\n' + ok + 'FRAM: not available\r\n', 'latin1'));
-  eq(r.label, 'NO MEMORY CHIP', 'the bare line after a healthy status line');
+  // a healthy status line from an earlier power-up, then the power-up that could not read the chip: only the gauge's
+  // words say so - when it happened, and in the answer to a key
+  const banner = '\r\n=== Rally CAN Gauge ===\r\n';
+  const standdown = 'FRAM: WARNING the chip could not be read at power-up and is left as it is. No black box and no fuel memory until the gauge is switched off and on again\r\n'
+    + 'FRAM: the fuel figure on the chip is not kept up meanwhile - if the next power-up restores it, it is the one saved before this power-up, with none of this run\'s fuel taken off\r\n';
+  for (const [name, words] of [['b1.txt', standdown + unread], ['b2.txt', standdown], ['b3.txt', unread]]) {
+    r = await openFile(s, name, Buffer.from(banner + ok + banner + words, 'latin1'));
+    eq(r.label, 'CHIP NOT READ', name + ': a chip that was not read, after a healthy status line');
+    has(r.verdict, 'nothing on the chip was changed', name + ': the words');
+  }
+  // ... and the same with no status line anywhere in the file: it is a capture all the same
+  r = await openFile(s, 'b4.txt', Buffer.from(banner + standdown + unread, 'latin1'));
+  eq(r.label, 'CHIP NOT READ', 'no status line at all in the log');
+  // the trouble, then a power-up that went well and no dump: the newer word counts, and there is simply no log here -
+  // with a status line after it, and without one
+  const mounted = 'FRAM: FM24V10 online, 128 KB, I2C at 1000 kHz\r\nFRAM: mounted - log resumes at seq 37 (36/2210 records), session 3\r\n';
+  const reformatted = 'FRAM: FM24V10 online, 128 KB, I2C at 1000 kHz\r\nFRAM: the last format was not finished - doing it again\r\n'
+    + 'FRAM: formatting (header, fuel slots, log pointer, IMU level calibration, impact captures)...\r\nFRAM: formatted - log holds 2210 records (73 min at 1 rec/2s)\r\n';
+  const down = ok.replace('mounted=1', 'mounted=0').replace('standdown=no', 'standdown=read');
+  for (const [name, text] of [['c1.txt', failed + banner + mounted + ok], ['c2.txt', ok + failed + banner + reformatted],
+    ['c3.txt', ok + standdown + unread + banner + mounted], ['c4.txt', down + unread + banner + mounted]]) {
+    r = await openFile(s, name, Buffer.from(banner + text, 'latin1'));
+    eq(r.label, 'NO LOG', name + ': a later power-up that found the chip');
+  }
+  // a chip that stopped answering while the gauge ran: said when it happened, in the answer to a key, and - by older
+  // firmware - in an answer that gives no reason, after a status line that had the chip in use
+  const quit = 'FRAM: 8 consecutive errors (last: nack/bus error) - giving up on the chip\r\n';
+  const given = 'FRAM: not available - the chip has stopped answering (8 failed transfers in a row) and is given up on until the gauge is switched off and on again\r\n';
+  for (const [name, words] of [['d1.txt', quit], ['d2.txt', given], ['d3.txt', 'FRAM: not available\r\n'], ['d4.txt', quit + 'FRAM: not available\r\n']]) {
+    r = await openFile(s, name, Buffer.from(banner + ok + words, 'latin1'));
+    eq(r.label, 'CHIP STOPPED ANSWERING', name + ': a chip the gauge gave up on');
+    has(r.verdict, 'Switch the gauge off and on, then grab again', name + ': what to do');
+    lacks(r.verdict, 'no working memory chip', name + ': not called a missing chip');
+  }
+  // no chip at all: the bare answer with nothing before it, and the line of the power-up itself
+  for (const [name, words] of [['e1.txt', 'FRAM: not available\r\n'], ['e2.txt', 'FRAM: no response at 0x50 - persistence and black box disabled\r\n']]) {
+    r = await openFile(s, name, Buffer.from(banner + words, 'latin1'));
+    eq(r.label, 'NO MEMORY CHIP', name + ': no chip');
+  }
+  // and a file with nothing of the kind in it is still not a capture
+  r = await openFile(s, 'f.txt', Buffer.from(banner + mounted, 'latin1'));
+  has(await s.page.innerText('#fileNote'), 'f.txt does not look like a black-box capture', 'a log of a power-up and no more');
   await rules(s);
 });
+
+test('a capture slot that could not be read is not a chip that was not read: the gauge\'s warning about it changes nothing else', async () => {
+  // The slot of the first capture fails all its tries, twice (the 48 transfers between are the other seven slots). The
+  // black box is not touched by that: the log mounts, records, and the raw dump the gauge suggests for the captures runs.
+  const boot = ['--boot-fail', '8:6', '--boot-fail', '48:6'];
+  const said = simRun(['--image', image('hits'), '--no-debug'].concat(boot, ['key:e', 'pump:300', 'key:r', 'pump:20000']));
+  has(said.toString('latin1'), 'FRAM: WARNING impact capture slot 0 could not be read at power-up', 'the gauge\'s warning');
+  const s = await session(new ScriptedGauge({}), { fake: {} });
+  let r = await openFile(s, 'slot.txt', said);
+  eq(r.label, 'NO LOG', 'a raw dump under the warning, no status line');
+  has(r.verdict, 'matches its checksum', 'the image is used');
+  lacks(r.verdict, 'could not read its memory chip', 'not said of the chip');
+  const before = simRun(['--image', image('hits'), '--no-debug', 'key:i', 'pump:300']);
+  r = await openFile(s, 'slot2.txt', Buffer.concat([before, simRun(['--image', image('hits'), '--no-debug'].concat(boot, ['key:e', 'pump:300']))]));
+  eq(r.label, 'NO LOG', 'the warning after a status line from an earlier power-up');
+  await rules(s);
+});
+
+test('a chip the gauge gave up on while it ran (present=0, mounted=1): not a gauge without a chip, and one power cycle from being read', async () => {
+  // the real thing: the gauge mounts the chip, drives five seconds, and then nothing on the bus answers any more
+  const s = await session(new SimGauge({ image: image('twoDrives'), steps: ['drive:5', 'fail:100000', 'drive:20'] }), { fake: {} });
+  await connect(s);
+  const st = await state(s.page);
+  has(st.facts, 'Gauge found, but its memory chip (FRAM) has stopped answering', 'what the page says');
+  has(st.facts, 'Switch the gauge off and on, then connect again: if the chip answers then, what was recorded before is still on it', 'and what to do');
+  has(st.facts, 'the one from when the chip went quiet', 'and what it costs');
+  lacks(st.facts, 'no working memory chip', 'not called a missing chip');
+  has(st.status, 'Connected, but the gauge\'s memory chip has stopped answering. Switch the gauge off and on, then connect again.', 'status');
+  eq(await s.page.isDisabled('#btnGrab'), true, 'Grab is disabled');
+  eq(s.bridge.keys.map((k) => k.key).join(''), 'i', 'keys sent');
+  await rules(s);
+});
+
+for (const [when, skip, tell] of [
+  ['before the log is found', 100, async (s, r, st) => {
+    eq(r.label, 'CHIP STOPPED ANSWERING', 'label');
+    has(r.verdict, 'So there is no log in this capture. Switch the gauge off and on, then grab again', 'verdict');
+    has(st.status, 'The gauge\'s memory chip has stopped answering. Switch the gauge off and on, then connect again.', 'status');
+  }],
+  ['in the middle of the log', 190, async (s, r, st) => {
+    has(r.label, 'DAMAGED', 'label');
+    has(r.verdict, 'The gauge\'s memory chip (FRAM) stopped answering during the grab', 'verdict');
+    has(st.status, 'The gauge\'s memory chip has stopped answering. Switch the gauge off and on, then connect again.', 'status');
+  }],
+  ['in the chip image', 1500, async (s, r, st) => {
+    eq(r.csv, 'verified', 'the log came first, and is whole');
+    has(r.label, 'VERIFIED, WITH A WARNING', 'label');
+    has(r.verdict, 'The gauge\'s memory chip (FRAM) stopped answering during the grab', 'verdict');
+    has(st.status, 'The log is read and verified: save it below. The chip image is missing - the gauge\'s memory chip has stopped answering.', 'status');
+    // the saved capture says the same when it is opened again
+    const file = await saved(s, '.txt');
+    has(file.bytes.toString('latin1'), '#HOST result=chip-gone', 'the capture\'s own note');
+    const again = await openFile(s, 'again.txt', file.bytes);
+    has(again.verdict, 'The gauge\'s memory chip (FRAM) stopped answering during the grab', 'opened again');
+  }]
+]) {
+  test('the chip stops answering during a grab, ' + when + ': the page stops asking and says what the gauge needs', async () => {
+    const s = await session(new SimGauge({ image: image('twoDrives'), steps: ['failafter:' + skip + ':100000'] }), { fake: {} });
+    await connect(s);
+    eq(await s.page.isDisabled('#btnGrab'), false, 'Grab is offered: the chip is in use');
+    const took = await grab(s);
+    const st = await state(s.page);
+    await tell(s, await result(s.page), st);
+    has(st.facts, 'its memory chip (FRAM) has stopped answering', 'the facts box is brought up to date');
+    eq(await s.page.isDisabled('#btnGrab'), true, 'Grab is not offered again');
+    ok(took < 20000, 'it did not go on asking a gauge that cannot answer (' + took + ' ms)');
+    await rules(s);
+  });
+}
 
 test('old firmware with no FRAM ("FRAM: not available"): reported, nothing grabbed', async () => {
   const s = await session(new ScriptedGauge({ answers: { i: 'FRAM: not available\r\n' } }), { fake: {} });
@@ -2326,7 +2432,8 @@ test('screenshots: phone and laptop, light and dark, with a real multi-session l
     console.log('SKIP: Playwright is installed but its Chromium would not start (' + String(e.message).split('\n')[0] + ').');
     return 0;
   }
-  const chosen = tests.filter((t) => !ONLY || t.name.toLowerCase().includes(ONLY.toLowerCase()));
+  const chosen = tests.filter((t) => !ONLY || t.name.toLowerCase().includes(ONLY.toLowerCase()))
+    .filter((t, i) => i % +PART[2] === +PART[1] - 1);
   const t0 = Date.now();
   let passed = 0;
   const failed = [];
