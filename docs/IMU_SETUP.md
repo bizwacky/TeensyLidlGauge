@@ -130,9 +130,12 @@ were tightened at. To zero it:
 The result is stored in the FRAM and survives power cycles. Until it has
 been done the roll screen says `NOT LEVEL` and roll/pitch include the
 mounting angle. Redo it whenever the gauge has been moved on its bar.
-(One exception, on the console only: `IMU: level calibration NOT saved`
-means the chip's calibration records could not be read at that power-up.
-The setting then holds until power-off; do it again after the next one.)
+(It was not stored if the console says `IMU: level calibration NOT saved`;
+the screens do not show it. Either the chip's calibration records could not
+be read at that power-up, or the gauge is running without its memory chip
+(switched on like that, its roll screen says `NOT LEVEL` whatever the chip
+holds). The setting holds until power-off. After the next power-up the
+stored one is back, so do the LEVEL SET again then.)
 
 Arriving on position 8 also **resets the g-meter's maxima** and the `HIT`
 readout, whether or not a level set follows.
